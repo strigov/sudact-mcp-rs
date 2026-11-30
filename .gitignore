@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+.env
+*.jsonl
+!tests/fixtures/**/*.jsonl
+.DS_Store
