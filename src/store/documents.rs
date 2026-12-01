@@ -194,7 +194,9 @@ pub(super) fn clear(conn: &Connection) -> anyhow::Result<u64> {
     Ok(u64::try_from(n).unwrap_or(u64::MAX))
 }
 
-/// Число актов и их общий сжатый размер.
+/// Число актов и их общий сжатый размер. Считается по индексу
+/// `documents_size`, не читая строк со сжатым HTML: вызывается при каждом
+/// сохранении акта, под мьютексом соединения и блокировкой записи.
 pub(super) fn totals(conn: &Connection) -> anyhow::Result<(u64, u64)> {
     let (count, bytes): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM documents",

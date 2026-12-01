@@ -3,6 +3,8 @@
 //!
 //! Путь каждого запроса: выключатель → место в очереди (полоса приоритета) →
 //! ограничитель частоты → выключатель ещё раз → суточный потолок → отправка.
+//! Ожидание места и ограничителя прерывается, как только выключатель
+//! размыкается: пока он разомкнут, вызовы отвечают сразу (architecture.md, 5.5).
 //! Разбор ответа поиска делают функции, переданные при создании
 //! ([`Interpreters`]): так слой доступа не зависит от `parse`.
 //!
@@ -21,6 +23,7 @@ use chrono::NaiveDate;
 use governor::DefaultDirectRateLimiter;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, REFERER};
 use reqwest::redirect;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::breaker::{Breaker, BreakerConfig, Pass, Rejection};
@@ -51,6 +54,15 @@ const ACCEPT_JSON: &str = "application/json, text/javascript, */*";
 
 /// `Accept` страниц — как у браузера.
 const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+/// С какой длины адрес или заголовок запроса считается длинным: ответ 400 на
+/// такой запрос приписывается его размеру (так nginx отвечает на слишком
+/// длинный заголовок), а не сбою сайта. Обычный запрос в 2–4 слова с фильтрами
+/// занимает несколько сотен байт.
+const LONG_REQUEST_BYTES: usize = 2048;
+
+/// Знаков в параметре `_` адреса `doc_ajax` (миллисекунды Unix).
+const STAMP_DIGITS: usize = 13;
 
 /// Функции разбора ответа адреса поиска.
 #[derive(Debug, Clone, Copy)]
@@ -228,6 +240,30 @@ fn utc_today() -> NaiveDate {
     chrono::Utc::now().date_naive()
 }
 
+/// Отказ сайта из-за размера запроса: 413, 414, 431 — всегда; 400 — если
+/// запрос длинный. Такой отказ говорит о вводе вызывающего, а не о здоровье
+/// сайта, поэтому выключатель его не считает.
+fn rejected_as_too_large(status: u16, longest_line: usize) -> bool {
+    match status {
+        413 | 414 | 431 => true,
+        400 => longest_line >= LONG_REQUEST_BYTES,
+        _ => false,
+    }
+}
+
+/// Ошибка для отказа из-за размера запроса. Код — `upstream_unavailable` (сбой
+/// не выглядит пустым результатом), а текст подсказывает модели сократить
+/// запрос, а не повторять его.
+fn too_large_error(status: u16) -> UpstreamError {
+    UpstreamError::Unavailable {
+        reason: format!(
+            "sudact отклонил слишком длинный запрос (HTTP {status}); \
+             сократите текст запроса до нескольких слов"
+        ),
+        retry_after: None,
+    }
+}
+
 async fn cancellable<F: Future>(
     cancel: &CancellationToken,
     fut: F,
@@ -285,6 +321,9 @@ struct Inner {
     queue: LaneQueue,
     limiter: DefaultDirectRateLimiter,
     breaker: Mutex<Breaker>,
+    /// Будит ожидающих места и ограничителя при каждом сбое и блокировке:
+    /// они проверяют выключатель заново и, если он разомкнут, отказывают сразу.
+    breaker_tripped: Notify,
     budget: Mutex<DailyBudget>,
     flights: Flights<SearchPage>,
     searches: SearchLanes,
@@ -316,8 +355,11 @@ impl SudactClient {
         let quota = cfg.quota()?;
 
         let host = urls.host().to_string();
+        let https = urls.is_https();
         let policy = redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() > MAX_REDIRECTS || !redirect_allowed(&host, attempt.url()) {
+            if attempt.previous().len() > MAX_REDIRECTS
+                || !redirect_allowed(&host, https, attempt.url())
+            {
                 // Ответ 3xx вернётся вызывающему и станет ошибкой `Unavailable`.
                 attempt.stop()
             } else {
@@ -355,6 +397,7 @@ impl SudactClient {
             queue: LaneQueue::new(cfg.max_connections),
             limiter: DefaultDirectRateLimiter::direct(quota),
             breaker: Mutex::new(breaker),
+            breaker_tripped: Notify::new(),
             budget: Mutex::new(DailyBudget::new(cfg.daily_cap, utc_today())),
             flights: Flights::new(),
             searches: SearchLanes::new(cfg.page_pause),
@@ -542,6 +585,7 @@ impl Inner {
     fn failure(&self, note: String) {
         lock(&self.breaker).on_failure(Instant::now());
         lock(&self.stats).last_error = Some(note);
+        self.breaker_tripped.notify_waiters();
     }
 
     /// Сбой, считающийся выключателем; возвращает ту же ошибку.
@@ -555,7 +599,31 @@ impl Inner {
         let retry_after = lock(&self.breaker).on_block(Instant::now());
         let e = UpstreamError::Blocked { retry_after };
         lock(&self.stats).last_error = Some(describe(&e));
+        self.breaker_tripped.notify_waiters();
         e
+    }
+
+    /// Ждёт `fut`, пока выключатель пропускает `pass`. Разомкнулся — ожидание
+    /// бросается (место в очереди возвращается, ячейка ограничителя не
+    /// тратится) и возвращается отказ выключателя.
+    async fn unless_tripped<F: Future>(
+        &self,
+        pass: Pass,
+        fut: F,
+    ) -> Result<F::Output, UpstreamError> {
+        tokio::pin!(fut);
+        loop {
+            // Подписка до проверки: размыкание между ними не теряется.
+            let tripped = self.breaker_tripped.notified();
+            tokio::pin!(tripped);
+            tripped.as_mut().enable();
+            self.gate(pass)?;
+            tokio::select! {
+                biased;
+                v = &mut fut => return Ok(v),
+                () = &mut tripped => {}
+            }
+        }
     }
 
     fn note_class(&self, kind: RequestKind, label: String) {
@@ -636,10 +704,15 @@ impl Inner {
         pass: Pass,
         attempt: u32,
     ) -> Result<(Reply, Duration), UpstreamError> {
-        self.gate(pass)?;
-        let _slot = self.queue.acquire(prio, cancel).await?;
-        cancellable(cancel, self.limiter.until_ready()).await?;
-        // Пока ждали, выключатель мог разомкнуться.
+        let _slot = self
+            .unless_tripped(pass, self.queue.acquire(prio, cancel))
+            .await??;
+        cancellable(
+            cancel,
+            self.unless_tripped(pass, self.limiter.until_ready()),
+        )
+        .await??;
+        // Место или ячейка могли достаться одновременно с размыканием.
         self.gate(pass)?;
         if let Err(e) = lock(&self.budget).consume(utc_today()) {
             lock(&self.stats).last_error = Some(describe(&e));
@@ -674,10 +747,30 @@ impl Inner {
         }
     }
 
+    /// Самая длинная строка запроса — адрес или значение заголовка, в байтах.
+    fn longest_line(&self, call: &Call) -> usize {
+        let url = match &call.addr {
+            Addr::Fixed(url) => url.len(),
+            Addr::DocAjax { query } => {
+                self.urls.doc_ajax(call.section, query, 0).len() + STAMP_DIGITS - 1
+            }
+        };
+        call.headers
+            .values()
+            .map(HeaderValue::len)
+            .fold(url, usize::max)
+    }
+
     /// Запрос с повторами и распознаванием кода ответа. Успешное тело
     /// превращает `classify`; он же даёт класс для журнала (иначе — код HTTP).
-    /// Сбои сети и 5xx после повторов, прочие 4xx и перенаправления за пределы
-    /// сайта считаются сбоями выключателя; 403 и 429 — блокировкой; 404 — ничем.
+    /// Сбои сети и 5xx после повторов, прочие 4xx и недопустимые
+    /// перенаправления считаются сбоями выключателя; 403 и 429 — блокировкой.
+    /// 404 — ничем: страницы не существует (для адресов поиска 404 переводит в
+    /// сбой [`Self::search_endpoint`]). Отказ из-за размера запроса (413, 414,
+    /// 431 и 400 на длинный запрос) — тоже ничем: его вызвал ввод одного
+    /// вызывающего, и выключатель не должен из-за него останавливать запросы
+    /// всех остальных. Ошибка тогда — `Unavailable` с советом сократить запрос,
+    /// без повторов.
     async fn exchange<T>(
         &self,
         call: &Call,
@@ -708,6 +801,10 @@ impl Inner {
                     record(Outcome::Http(404), Some(404));
                     return Err(UpstreamError::NotFound);
                 }
+                Reply::Status(status) if rejected_as_too_large(status, self.longest_line(call)) => {
+                    record(Outcome::Http(status), Some(status));
+                    return Err(too_large_error(status));
+                }
                 Reply::Status(status) if status >= 500 => {
                     record(Outcome::Http(status), Some(status));
                     UpstreamError::Unavailable {
@@ -718,7 +815,8 @@ impl Inner {
                 Reply::Status(status) => {
                     record(Outcome::Http(status), Some(status));
                     let reason = if (300..400).contains(&status) {
-                        "перенаправление за пределы sudact".to_string()
+                        "недопустимое перенаправление: за пределы sudact или с https на http"
+                            .to_string()
                     } else {
                         format!("sudact ответил HTTP {status}")
                     };
@@ -818,7 +916,9 @@ impl Inner {
             headers: xhr_headers(Some(&self.urls.search_referer(section, query))),
         };
         let interp = self.interp.ajax;
-        let mut wait = self.cfg.poll_initial;
+        // Первая пауза опроса — она же наименьшая.
+        let min_pause = self.cfg.poll_initial;
+        let mut wait = min_pause;
         // Срок ожидания считается от первого ответа «поиск принят».
         let mut deadline: Option<Instant> = None;
         loop {
@@ -828,7 +928,8 @@ impl Inner {
                     let label = ajax_outcome(&o);
                     (o, Some(label))
                 })
-                .await?;
+                .await;
+            let outcome = self.search_endpoint(outcome)?;
             match outcome {
                 AjaxOutcome::Page(mut found) => {
                     found.path = SearchPath::Ajax;
@@ -839,7 +940,10 @@ impl Inner {
                     let now = Instant::now();
                     let deadline = *deadline
                         .get_or_insert_with(|| super::instant_after(now, self.cfg.poll_max_wait));
-                    if now >= deadline {
+                    let left = deadline.saturating_duration_since(now);
+                    // До срока не уложить даже наименьшую паузу: ожидание
+                    // заканчивается, а пауза перед последним опросом не сокращается.
+                    if left < min_pause {
                         self.note_class(
                             RequestKind::DocAjax,
                             ResponseClass::Incomplete.as_str().to_string(),
@@ -849,8 +953,8 @@ impl Inner {
                             human(self.cfg.poll_max_wait)
                         ))));
                     }
-                    pause(cancel, wait.min(deadline - now)).await?;
-                    wait = next_poll_wait(wait);
+                    pause(cancel, wait.min(left)).await?;
+                    wait = next_poll_wait(wait).max(min_pause);
                 }
                 AjaxOutcome::NotJson => return Err(self.block()),
                 AjaxOutcome::Landing => return Err(self.fail(landing_error())),
@@ -886,7 +990,8 @@ impl Inner {
                 };
                 (o, Some(label))
             })
-            .await?;
+            .await;
+        let outcome = self.search_endpoint(outcome)?;
         match outcome {
             AjaxOutcome::Page(mut found) => {
                 found.path = SearchPath::Sync;
@@ -899,6 +1004,19 @@ impl Inner {
             AjaxOutcome::Pending => {
                 Err(self.fail(mismatch("запасной путь ответил «поиск принят»".to_string())))
             }
+        }
+    }
+
+    /// 404 на адресе поиска — не «нет такой страницы»: адрес строит сервер, и
+    /// 404 значит, что сайт сменил схему (architecture.md, 5.4). Это сбой
+    /// выключателя, а ошибка `Unavailable` допускает запасной путь.
+    fn search_endpoint<T>(&self, r: Result<T, UpstreamError>) -> Result<T, UpstreamError> {
+        match r {
+            Err(UpstreamError::NotFound) => Err(self.fail(UpstreamError::Unavailable {
+                reason: "адрес поиска sudact ответил HTTP 404".to_string(),
+                retry_after: None,
+            })),
+            other => other,
         }
     }
 

@@ -14,6 +14,11 @@
 //!
 //! Текстов запросов, выдач обычного поиска и журнала вызовов здесь нет.
 //!
+//! Удалённое не остаётся на диске: соединение работает с `secure_delete = ON`
+//! (освобождённое место затирается нулями), а журнал WAL, где лежат прежние
+//! копии страниц, обнуляется контрольной точкой `TRUNCATE` при каждой очистке
+//! ([`Store::evict_expired`]) и после удаления актов при выключенном кэше.
+//!
 //! Соединение одно и защищено мьютексом. Каждая операция выполняется в пуле
 //! блокирующих задач `tokio` ([`Store::call`]) и не останавливает асинхронные
 //! потоки. Время в базе — миллисекунды Unix, UTC ([`db_time`]).
@@ -184,6 +189,20 @@ fn open_file(path: &Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
+/// Переносит журнал WAL в файл базы и обрезает журнал до нуля: прежние копии
+/// страниц с удалёнными строками не остаются в его хвосте. Если журнал занят
+/// другим соединением, обнулит следующая очистка. Для базы в памяти ничего не
+/// делает.
+fn checkpoint_truncate(conn: &Connection) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(0) => {}
+        Ok(_) => tracing::debug!("журнал WAL занят: обнулится при следующей очистке"),
+        Err(e) => tracing::warn!(error = %e, "не удалось обнулить журнал WAL"),
+    }
+}
+
 impl Store {
     /// Открывает хранилище: `None` — в памяти, иначе файл (каталог создаётся).
     /// Применяет недостающие миграции схемы.
@@ -202,11 +221,15 @@ impl Store {
             Some(p) => open_file(p)?,
         };
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+        // secure_delete — до миграций: их удаления тоже затираются.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;",
+        )?;
         let version = schema::migrate(&mut conn)?;
         if !cfg.doc_cache_enabled {
             let removed = documents::clear(&conn)?;
             if removed > 0 {
+                checkpoint_truncate(&conn);
                 tracing::info!(removed, "кэш документов выключен: сохранённые акты удалены");
             }
         }
@@ -333,6 +356,8 @@ impl Store {
     /// Очистка: акты с истёкшим сроком и сверх потолка размера, затем все
     /// зарегистрированные обработчики. Ошибка обработчика не прерывает очистку:
     /// она пишется в журнал и учитывается в [`EvictStats::hook_failures`].
+    /// В конце журнал WAL обнуляется — и после удалений этой очистки, и после
+    /// удалений, сделанных с прошлой очистки другими операциями.
     pub async fn evict_expired(&self) -> anyhow::Result<EvictStats> {
         let now = self.now();
         let cutoff = self.doc_cutoff(now);
@@ -353,6 +378,7 @@ impl Store {
                     }
                 }
             }
+            checkpoint_truncate(conn);
             Ok(stats)
         })
         .await
@@ -366,8 +392,8 @@ impl Store {
     // ---- справочник судов ----
 
     /// Учитывает встречи судов в выдаче раздела: запись по паре «раздел,
-    /// название» создаётся или получает `seen + 1` и новое `last_seen`;
-    /// идентификатор страницы суда записывается, если стал известен.
+    /// название» создаётся или получает `seen + 1`; идентификатор страницы суда
+    /// записывается, если стал известен. Время встречи не записывается.
     pub async fn record_courts(
         &self,
         section: Section,
@@ -376,8 +402,7 @@ impl Store {
         if sightings.is_empty() {
             return Ok(());
         }
-        let now = db_time(self.now());
-        self.call(move |conn| courts::record(conn, section, &sightings, now))
+        self.call(move |conn| courts::record(conn, section, &sightings))
             .await
     }
 
