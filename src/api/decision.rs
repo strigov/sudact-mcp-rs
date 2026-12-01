@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{DocId, Header, PageLinks, RelatedDoc, Section};
 
-/// Режим чтения акта (architecture.md, 8.4).
+/// Режим чтения акта.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum View {

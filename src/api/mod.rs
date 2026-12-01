@@ -1,7 +1,7 @@
 //! Вход и выход инструментов MCP: общий контракт слоёв `services`, `sampling` и `mcp`.
 //!
 //! Входные структуры дают `inputSchema`, выходные — `outputSchema` и
-//! `structuredContent` (architecture.md, 8.2). Текстовое представление ответа
+//! `structuredContent`. Текстовое представление ответа
 //! строит слой `mcp` из этих же структур.
 //!
 //! Поля и их смысл согласованы с `casuslegal-synergy.md`, 4.1: идентификатор
@@ -27,7 +27,7 @@ use crate::domain::Section;
 /// Источник записей — для модели, работающей с несколькими коннекторами.
 pub const SOURCE: &str = "sudact";
 
-/// Уровень доказательности фрагмента выдачи (casuslegal-synergy.md, 4.4).
+/// Уровень доказательности фрагмента выдачи.
 pub const EVIDENCE_RAW_SNIPPET: &str = "raw_snippet";
 
 /// Область поиска: все практические разделы или один раздел.
@@ -58,7 +58,7 @@ impl Scope {
     }
 }
 
-/// Раздел, пропущенный из-за строгих фильтров (architecture.md, 8.3).
+/// Раздел, пропущенный из-за строгих фильтров.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SkippedSection {
     pub section: Section,

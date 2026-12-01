@@ -1,4 +1,4 @@
-//! `sudact_sample_start`, `sudact_sample_status`, `sudact_sample_rows` (architecture.md, 9).
+//! `sudact_sample_start`, `sudact_sample_status`, `sudact_sample_rows`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -160,7 +160,7 @@ pub struct JobProgress {
     pub eta_minutes: Option<u32>,
 }
 
-/// Отчёт по части выборки (architecture.md, 9.2–9.3).
+/// Отчёт по части выборки.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PartReport {
     /// Метка части: «2025», «Город Москва / апелляция / 2025-01-01..2025-06-30».
@@ -205,7 +205,7 @@ pub struct Unallocated {
     pub difference: i64,
 }
 
-/// Отчёт о методике: всё, что нужно перенести в справку (architecture.md, 9.4).
+/// Отчёт о методике: всё, что нужно перенести в справку.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SampleReport {
     pub section: Section,

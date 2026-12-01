@@ -159,7 +159,7 @@ impl ToolKind {
             I: JsonSchema + 'static,
             O: JsonSchema + 'static,
         {
-            (input::<I>(), schema_for_output::<O>())
+            (input::<I>(), compact_output(schema_for_output::<O>()))
         }
         match self {
             ToolKind::Search => pair::<SearchInput, SearchOutput>(),
@@ -195,6 +195,40 @@ fn input<T: JsonSchema + 'static>() -> Arc<JsonObject> {
         o.insert("type".into(), "object".into());
         Arc::new(o)
     })
+}
+
+/// Схема выхода без описаний и заголовков полей: структура сохраняется, а
+/// `tools/list` не раздувается (описания полей видны модели в тексте ответа).
+/// Ключ `description` внутри `properties` — имя поля, а не описание: его не трогаем.
+fn compact_output(schema: Arc<JsonObject>) -> Arc<JsonObject> {
+    fn strip(v: &mut serde_json::Value, in_properties: bool) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if !in_properties {
+                    map.remove("description");
+                    map.remove("title");
+                }
+                for (k, child) in map.iter_mut() {
+                    strip(
+                        child,
+                        !in_properties && (k == "properties" || k == "$defs" || k == "definitions"),
+                    );
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    strip(child, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut v = serde_json::Value::Object((*schema).clone());
+    strip(&mut v, false);
+    match v {
+        serde_json::Value::Object(map) => Arc::new(map),
+        _ => schema,
+    }
 }
 
 /// Набор включённых групп в виде битовой маски.
@@ -312,5 +346,25 @@ mod tests {
                 assert!(s[i + 8..].starts_with("#/"), "{}: внешняя ссылка", k.name());
             }
         }
+    }
+
+    #[test]
+    fn tools_list_is_compact() {
+        let all: Vec<Tool> = ToolKind::ALL.iter().map(|k| k.definition()).collect();
+        let size = serde_json::to_string(&all).unwrap().chars().count();
+        let out: usize = all
+            .iter()
+            .map(|t| {
+                serde_json::to_string(&t.output_schema)
+                    .unwrap()
+                    .chars()
+                    .count()
+            })
+            .sum();
+        eprintln!("tools/list: {size} символов, из них схемы выхода {out}");
+        // Схемы выхода без описаний; поле с именем description сохраняется.
+        let s = serde_json::to_string(&ToolKind::Guide.definition().output_schema).unwrap();
+        assert!(s.contains("\"content\""));
+        assert!(size < 45_000, "tools/list слишком велик: {size}");
     }
 }

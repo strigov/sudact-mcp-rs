@@ -111,7 +111,7 @@ pub struct GuideOutput {
     pub topics: Vec<GuideTopicInfo>,
 }
 
-/// Результат последней канарейки (`doctor --record`, architecture.md, 13).
+/// Результат последней канарейки (`doctor --record`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CanaryRecord {
     /// Время проверки (RFC 3339).
@@ -124,7 +124,7 @@ pub struct CanaryRecord {
     pub parser_version: u32,
 }
 
-/// Ответ `sudact_status` (architecture.md, 13).
+/// Ответ `sudact_status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StatusOutput {
     /// Версия сервера.

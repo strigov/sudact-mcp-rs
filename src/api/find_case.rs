@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{CompanionHint, Scope, SkippedSection};
 use crate::domain::{Card, DocId, Header};
 
-/// Параметры `sudact_find_case` (architecture.md, 8.5).
+/// Параметры `sudact_find_case`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FindCaseInput {

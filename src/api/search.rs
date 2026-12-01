@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{CompanionHint, Scope, SectionStatus, SkippedSection};
 use crate::domain::{Card, SearchPath, Section, ToolError};
 
-/// Параметры `sudact_search` (architecture.md, 8.3).
+/// Параметры `sudact_search`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchInput {
@@ -105,7 +105,7 @@ pub struct SearchOutput {
     pub truncated: bool,
 }
 
-/// Параметры `sudact_find_candidates` (architecture.md, 9.6).
+/// Параметры `sudact_find_candidates`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FindCandidatesInput {
