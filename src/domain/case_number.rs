@@ -30,7 +30,13 @@ fn latin_to_cyrillic(c: char) -> char {
 fn is_dash(c: char) -> bool {
     matches!(
         c,
-        '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2212}'
+        '-' | '\u{2010}'
+            | '\u{2011}'
+            | '\u{2012}'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '\u{2015}'
+            | '\u{2212}'
     )
 }
 
@@ -55,7 +61,9 @@ pub fn normalize_case_number(input: &str) -> Option<String> {
             out.push(latin_to_cyrillic(u));
         }
     }
-    let out = out.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '(' | ')')).to_string();
+    let out = out
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '(' | ')'))
+        .to_string();
     if out.chars().any(|c| c.is_ascii_digit()) {
         Some(out)
     } else {
@@ -131,10 +139,22 @@ mod tests {
 
     #[test]
     fn normalizes_latin_and_spaces() {
-        assert_eq!(normalize_case_number("A60-5533/2025").unwrap(), "А60-5533/2025");
-        assert_eq!(normalize_case_number(" а60 – 5533 / 2025 ").unwrap(), "А60-5533/2025");
-        assert_eq!(normalize_case_number("№ 2-12729/2025").unwrap(), "2-12729/2025");
-        assert_eq!(normalize_case_number("Дело № А40-1/2024").unwrap(), "А40-1/2024");
+        assert_eq!(
+            normalize_case_number("A60-5533/2025").unwrap(),
+            "А60-5533/2025"
+        );
+        assert_eq!(
+            normalize_case_number(" а60 – 5533 / 2025 ").unwrap(),
+            "А60-5533/2025"
+        );
+        assert_eq!(
+            normalize_case_number("№ 2-12729/2025").unwrap(),
+            "2-12729/2025"
+        );
+        assert_eq!(
+            normalize_case_number("Дело № А40-1/2024").unwrap(),
+            "А40-1/2024"
+        );
         assert!(normalize_case_number("без номера").is_none());
     }
 

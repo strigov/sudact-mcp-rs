@@ -150,7 +150,10 @@ mod tests {
         assert!(p.contains(&("page".into(), "2".into())));
         let v = SearchRequest::new(Section::Vsrf, q.clone(), 1).query_pairs();
         assert!(!v.iter().any(|(k, _)| k.ends_with("area")));
-        assert_eq!(q.unsupported_in(Section::Vsrf), vec![FilterKind::Area, FilterKind::Instance]);
+        assert_eq!(
+            q.unsupported_in(Section::Vsrf),
+            vec![FilterKind::Area, FilterKind::Instance]
+        );
     }
 
     #[test]

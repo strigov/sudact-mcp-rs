@@ -20,8 +20,11 @@ pub type AjaxInterpreter = fn(Section, u32, &str) -> AjaxOutcome;
 #[async_trait]
 pub trait Upstream: Send + Sync + 'static {
     /// Одна страница выдачи поиска.
-    async fn search(&self, req: &SearchRequest, prio: Priority)
-    -> Result<SearchPage, UpstreamError>;
+    async fn search(
+        &self,
+        req: &SearchRequest,
+        prio: Priority,
+    ) -> Result<SearchPage, UpstreamError>;
 
     /// Акт целиком (через кэш документов, если он есть).
     async fn decision(&self, doc: &DocRef, prio: Priority) -> Result<Decision, UpstreamError>;
@@ -52,6 +55,9 @@ pub trait Upstream: Send + Sync + 'static {
     ) -> Result<SearchPage, UpstreamError>;
 
     /// Страница суда: судьи и свежие акты.
-    async fn court_page(&self, court: &EntityRef, prio: Priority)
-    -> Result<CourtPage, UpstreamError>;
+    async fn court_page(
+        &self,
+        court: &EntityRef,
+        prio: Priority,
+    ) -> Result<CourtPage, UpstreamError>;
 }

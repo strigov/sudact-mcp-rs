@@ -28,7 +28,9 @@ pub struct Dicts {
 pub enum Lookup {
     Found(DictEntry),
     /// Значение не найдено; ближайшие варианты (до 5).
-    NotFound { suggestions: Vec<String> },
+    NotFound {
+        suggestions: Vec<String>,
+    },
 }
 
 fn norm(s: &str) -> String {
@@ -66,8 +68,12 @@ fn alias(n: &str) -> Option<&'static str> {
         }
         "севастополь" | "г. севастополь" => "город севастополь",
         "первая" | "1" | "первая инстанция" | "first" => "первая инстанция",
-        "апелляционная" | "апелляционная инстанция" | "appeal" => "апелляция",
-        "кассационная" | "кассационная инстанция" | "cassation" => "кассация",
+        "апелляционная" | "апелляционная инстанция" | "appeal" => {
+            "апелляция"
+        }
+        "кассационная" | "кассационная инстанция" | "cassation" => {
+            "кассация"
+        }
         _ => return None,
     })
 }
@@ -103,7 +109,11 @@ fn lookup_in(entries: &[DictEntry], value: &str) -> Lookup {
         .collect();
     scored.sort_by_key(|(d, e)| (*d, e.name.clone()));
     Lookup::NotFound {
-        suggestions: scored.into_iter().take(5).map(|(_, e)| e.name.clone()).collect(),
+        suggestions: scored
+            .into_iter()
+            .take(5)
+            .map(|(_, e)| e.name.clone())
+            .collect(),
     }
 }
 

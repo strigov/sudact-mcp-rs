@@ -4,6 +4,7 @@
 //! `services` / `sampling` → `mcp` → `http`. Правило зависимостей: `domain`,
 //! `parse`, `sampling` не зависят от `rmcp`, `axum`, `reqwest`.
 
+pub mod api;
 pub mod assets;
 pub mod domain;
 pub mod parse;

@@ -238,8 +238,9 @@ mod tests {
 
     #[test]
     fn locator_full_url() {
-        let l = parse_doc_locator("https://sudact.ru/regular/doc/T13cdsfA411P/?regular-txt=x#snippet")
-            .unwrap();
+        let l =
+            parse_doc_locator("https://sudact.ru/regular/doc/T13cdsfA411P/?regular-txt=x#snippet")
+                .unwrap();
         assert_eq!(
             l,
             DocLocator::Ref(DocRef::new(
@@ -279,8 +280,11 @@ mod tests {
 
     #[test]
     fn entity_url() {
-        let e = parse_entity_url("https://sudact.ru/regular/judge/JrU1fRRNMwrt/", EntityKind::Judge)
-            .unwrap();
+        let e = parse_entity_url(
+            "https://sudact.ru/regular/judge/JrU1fRRNMwrt/",
+            EntityKind::Judge,
+        )
+        .unwrap();
         assert_eq!(e.url(), "https://sudact.ru/regular/judge/JrU1fRRNMwrt/");
     }
 }

@@ -1,0 +1,94 @@
+//! `sudact_get_decision`.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{DocId, Header, PageLinks, RelatedDoc, Section};
+
+/// Режим чтения акта (architecture.md, 8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    /// Текст с `offset`, не больше `max_chars`.
+    #[default]
+    Full,
+    /// Шапка: первые строки до описательной части.
+    Head,
+    /// Шапка и резолютивная часть.
+    Operative,
+}
+
+/// Параметры `sudact_get_decision`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInput {
+    /// Ссылка на акт sudact или его `doc_id`.
+    pub url_or_id: String,
+    /// Раздел, если передан только `doc_id`; без него разделы перебираются.
+    #[serde(default)]
+    pub section: Option<Section>,
+    #[serde(default)]
+    pub view: Option<View>,
+    /// Смещение в символах для `view=full`.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Не больше символов текста: по умолчанию 30 000.
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    /// Найти в тексте: вернуть фрагменты вокруг совпадений (до 10) вместо текста.
+    #[serde(default)]
+    pub find: Option<String>,
+}
+
+/// Фрагмент вокруг совпадения.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TextFragment {
+    /// Смещение начала фрагмента в символах.
+    pub offset: usize,
+    pub text: String,
+}
+
+/// Ответ `sudact_get_decision`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionOutput {
+    pub source: String,
+    pub doc_id: DocId,
+    pub section: Section,
+    /// Открытая постоянная ссылка.
+    pub url: String,
+    /// Заголовок сайта. Не реквизиты.
+    pub sudact_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub court: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub court_canonical: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Реквизиты из шапки с дословными цитатами.
+    pub header: Header,
+    /// Длина текста акта в символах.
+    pub char_count: usize,
+    pub view: View,
+    /// Смещение возвращённого текста.
+    pub offset: usize,
+    /// Текст (для `full`, `head`, `operative`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Смещение продолжения, если текст не закончился.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    /// Фрагменты (если задан `find`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fragments: Vec<TextFragment>,
+    /// Другие акты того же дела со страницы акта.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedDoc>,
+    /// Страницы суда, судей и участников.
+    pub links: PageLinks,
+    /// Акт взят из кэша без обращения к сайту.
+    pub from_cache: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}

@@ -140,8 +140,7 @@ pub struct ToolError {
 }
 
 /// Фраза для всех ошибок источника: сбой не означает отсутствия практики.
-pub const NOT_ABSENCE: &str =
-    "Источник временно недоступен; это не означает отсутствия практики.";
+pub const NOT_ABSENCE: &str = "Источник временно недоступен; это не означает отсутствия практики.";
 
 impl ToolError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {

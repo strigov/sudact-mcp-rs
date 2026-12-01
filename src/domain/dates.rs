@@ -182,7 +182,10 @@ mod tests {
             NaiveDate::from_ymd_opt(2025, 10, 1)
         );
         assert!(parse_user_date("1 октября").is_none());
-        assert_eq!(site_date(NaiveDate::from_ymd_opt(2025, 1, 2).unwrap()), "02.01.2025");
+        assert_eq!(
+            site_date(NaiveDate::from_ymd_opt(2025, 1, 2).unwrap()),
+            "02.01.2025"
+        );
     }
 
     #[test]
@@ -219,6 +222,9 @@ mod tests {
         assert_eq!(a.from, NaiveDate::from_ymd_opt(2025, 1, 1).unwrap());
         assert_eq!(b.to, NaiveDate::from_ymd_opt(2025, 12, 31).unwrap());
         assert_eq!(a.to.succ_opt().unwrap(), b.from);
-        assert_eq!(w.days_outside(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()), 5);
+        assert_eq!(
+            w.days_outside(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()),
+            5
+        );
     }
 }
