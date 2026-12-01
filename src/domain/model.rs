@@ -85,6 +85,24 @@ pub struct SearchPage {
     /// Есть ли следующая страница по листанию сайта.
     pub has_next: bool,
     pub path: SearchPath,
+    /// Сайт сообщил «По Вашему запросу документов не найдено. Возможно Вы искали
+    /// документы, представленные ниже» и показал выдачу по ослабленному запросу.
+    /// Такие карточки — не результат поиска: по точному запросу ничего не найдено,
+    /// а `total` относится к ослабленному запросу. Пример —
+    /// `tests/fixtures/sudact/2026-12-01/doc_ajax_regular_date_filter_ignored.json`.
+    #[serde(default)]
+    pub relaxed_fallback: bool,
+}
+
+impl SearchPage {
+    /// Класс ответа: `ok` — есть карточки по точному запросу, иначе `empty`.
+    pub fn class(&self) -> super::error::ResponseClass {
+        if self.cards.is_empty() || self.relaxed_fallback {
+            super::error::ResponseClass::Empty
+        } else {
+            super::error::ResponseClass::Ok
+        }
+    }
 }
 
 /// Значение реквизита с дословной цитатой из шапки, из которой оно получено.
