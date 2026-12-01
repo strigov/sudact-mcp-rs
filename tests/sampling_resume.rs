@@ -51,6 +51,8 @@ async fn job_resumes_after_restart_without_refetching() {
         drop(s);
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
+    // аренда упавшего процесса истекает, и задание берёт новый
+    clock.set(t0() + chrono::Duration::minutes(3));
 
     let store = open_store(Some(&path), &clock);
     let fake = Arc::new(FakeUpstream::new(docs(), Quirks::default()).with_salt(5));
@@ -240,4 +242,230 @@ async fn unfinished_job_is_not_evicted() {
         .unwrap();
     assert_eq!(st.state, JobState::Running);
     h.sampler.cancel(&id).await.unwrap();
+}
+
+/// Короткая аренда и частая проверка очереди: тесты не ждут минутами.
+fn lease_cfg() -> SamplerConfig {
+    SamplerConfig {
+        lease_ttl: Duration::from_millis(400),
+        poll_interval: Duration::from_millis(20),
+        ..SamplerConfig::default()
+    }
+}
+
+async fn state_of(s: &sudact_mcp::sampling::Sampler, id: &str) -> JobState {
+    s.status(SampleStatusInput { job_id: id.into() })
+        .await
+        .unwrap()
+        .state
+}
+
+#[tokio::test]
+async fn two_processes_do_not_run_one_job() {
+    // Два процесса `serve` на одной базе (по сеансу клиента на каждый).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sudact.db");
+    let clock = TestClock::new(t0());
+    let docs = || corpus(&[(2025, 300)]);
+    let mut i = input();
+    i.n = Some(10);
+    // Процесс A: разведка при запуске — запрос 1; первая страница отбора зависает.
+    let fake_a = Arc::new(FakeUpstream::new(
+        docs(),
+        Quirks {
+            hang_after: Some(1),
+            ..Quirks::default()
+        },
+    ));
+    let a = sampler_on(
+        open_store(Some(&path), &clock),
+        fake_a.clone(),
+        lease_cfg(),
+        &clock,
+        3000,
+    );
+    let id = a.start(i.clone(), token()).await.unwrap().job_id.unwrap();
+    wait_until(|| fake_a.search_calls() >= 2).await;
+    // Время уходит дальше срока первой аренды: A продлевает её, пока работает.
+    clock.set(t0() + chrono::Duration::seconds(10));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Процесс B открывает ту же базу и продолжает «прерванные» задания.
+    let fake_b = Arc::new(FakeUpstream::new(docs(), Quirks::default()));
+    let b = sampler_on(
+        open_store(Some(&path), &clock),
+        fake_b.clone(),
+        lease_cfg(),
+        &clock,
+        3000,
+    );
+    drop(b.resume_pending());
+    // Своё задание B ставит в очередь, но не начинает, пока A выполняет своё.
+    let mut j = i.clone();
+    j.seed = Some(2);
+    let id_b = b.start(j, token()).await.unwrap().job_id.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // у B — только разведка при запуске своего задания; задание A он не трогал
+    assert_eq!(fake_b.search_calls(), 1);
+    assert_eq!(fake_b.decision_calls(), 0);
+    assert_eq!(state_of(&b, &id).await, JobState::Running);
+    assert_eq!(state_of(&b, &id_b).await, JobState::Queued);
+
+    // A «упал»: его аренда истекает, B продолжает задание A с места остановки,
+    // затем выполняет своё.
+    drop(a);
+    clock.set(t0() + chrono::Duration::seconds(20));
+    let st = wait_finished(&b, &id).await;
+    assert_eq!(st.state, JobState::Done, "{st:?}");
+    let r = st.report.unwrap();
+    assert_eq!(r.selected_sum, 10);
+    assert!(r.requests_used <= r.budget);
+    let st_b = wait_finished(&b, &id_b).await;
+    assert_eq!(st_b.state, JobState::Done, "{st_b:?}");
+    // первую страницу (разведка при запуске A) B не запрашивал повторно:
+    // единственный запрос — разведка своего задания
+    assert_eq!(fake_b.page_requests(None, 1), 1);
+}
+
+#[tokio::test]
+async fn runner_that_lost_its_lease_stops() {
+    let q = Quirks {
+        text_delay: Some(Duration::from_secs(30)),
+        ..Quirks::default()
+    };
+    let h = harness_with(FakeUpstream::new(corpus(&[(2025, 300)]), q), lease_cfg());
+    let mut i = input();
+    i.n = Some(3);
+    let id = h.sampler.start(i, token()).await.unwrap().job_id.unwrap();
+    let fake = h.fake.clone();
+    wait_until(|| fake.decision_calls() >= 1).await;
+    // Аренду взял другой процесс (её срок у него — минута).
+    let until = sudact_mcp::store::db_time(t0() + chrono::Duration::seconds(60));
+    let jid = id.clone();
+    h.store
+        .call(move |c| {
+            c.execute(
+                "UPDATE jobs SET lease_owner = 'other', lease_until = ?2 WHERE job_id = ?1",
+                rusqlite::params![jid, until],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Исполнитель заметил потерю аренды и остановился, не дожидаясь текста;
+    // пока чужая аренда действует, задание не берёт.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.fake.decision_calls(), 1);
+    // Чужая аренда истекла (тот процесс упал): задание снова берётся и
+    // продолжается — с того же текста.
+    h.clock.set(t0() + chrono::Duration::seconds(120));
+    let fake = h.fake.clone();
+    wait_until(|| fake.decision_calls() >= 2).await;
+    assert_eq!(state_of(&h.sampler, &id).await, JobState::Running);
+    h.sampler.cancel(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_from_another_process_writes_report() {
+    // Сервер выполняет задание (тексты идут медленно); `jobs cancel` — другой
+    // процесс на той же базе.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sudact.db");
+    let clock = TestClock::new(t0());
+    let fake = Arc::new(FakeUpstream::new(
+        corpus(&[(2025, 300)]),
+        Quirks {
+            text_delay: Some(Duration::from_secs(30)),
+            ..Quirks::default()
+        },
+    ));
+    let server = sampler_on(
+        open_store(Some(&path), &clock),
+        fake.clone(),
+        lease_cfg(),
+        &clock,
+        3000,
+    );
+    let mut i = input();
+    i.n = Some(6);
+    let id = server.start(i, token()).await.unwrap().job_id.unwrap();
+    let f = fake.clone();
+    wait_until(|| f.decision_calls() >= 1).await;
+
+    let cli_fake = Arc::new(FakeUpstream::new(Vec::new(), Quirks::default()));
+    let cli = sampler_on(
+        open_store(Some(&path), &clock),
+        cli_fake.clone(),
+        SamplerConfig::default(),
+        &clock,
+        3000,
+    );
+    let c = cli.cancel(&id).await.unwrap();
+    assert_eq!(c.state, JobState::Cancelled);
+    let r = c.report.expect("отчёт по собранному до отмены");
+    assert!(r.caveats[0].contains("не генеральная"));
+    assert!(r.caveats.iter().any(|c| c.contains("Задание отменено")));
+    assert_eq!(r.selected_sum, 6);
+    // отчёт построен по сохранённым страницам, без запросов к сайту
+    assert_eq!(cli_fake.search_calls() + cli_fake.decision_calls(), 0);
+    // сервер видит то же; исполнитель сервера остановился и тексты не запрашивает
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.decision_calls(), 1);
+    let st = server
+        .status(SampleStatusInput { job_id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(st.state, JobState::Cancelled);
+    assert_eq!(st.report, Some(r));
+    let rows = server
+        .rows(SampleRowsInput {
+            job_id: id.clone(),
+            offset: None,
+            with_text: Some(true),
+        })
+        .await
+        .unwrap();
+    assert!(rows.rows.iter().all(|r| r.text_error.is_some()));
+    assert!(rows.notes.is_empty(), "{:?}", rows.notes);
+}
+
+#[tokio::test]
+async fn cancelled_rows_without_report_carry_caveats() {
+    // Отчёт отменённого задания не построен (например, сервер был выключен и
+    // строки не сошлись): при чтении — обязательные оговорки.
+    let h = harness(FakeUpstream::new(corpus(&[(2025, 300)]), Quirks::default()));
+    let mut i = input();
+    i.n = Some(4);
+    let (_, st) = run(&h.sampler, i).await;
+    let id = st.job_id.clone();
+    h.store
+        .call(move |c| {
+            c.execute(
+                "UPDATE jobs SET state = 'cancelled', report_json = NULL WHERE job_id = ?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let st = h
+        .sampler
+        .status(SampleStatusInput {
+            job_id: st.job_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(st.report.is_none());
+    assert!(st.notes.iter().any(|n| n.contains("не генеральная")));
+    let rows = h
+        .sampler
+        .rows(SampleRowsInput {
+            job_id: st.job_id.clone(),
+            offset: None,
+            with_text: Some(false),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.total_rows, 4);
+    assert!(rows.notes.iter().any(|n| n.contains("не генеральная")));
 }

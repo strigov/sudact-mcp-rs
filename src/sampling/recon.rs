@@ -430,20 +430,41 @@ fn page1_ids(node: &Node, f: &Fetcher) -> BTreeSet<String> {
 
 /// Сбой фильтра дат среди детей узла `parent` (Д9): дети сравниваются между
 /// собой и с родителем, а не только с общим числом без дат.
+///
+/// Окно, законно покрывающее весь родительский корпус, не подозревается и
+/// тогда, когда соседнее окно сбойное: сосед, у которого даты первой страницы
+/// вне окна (признак (в)) или число больше родительского (у настоящей части
+/// так не бывает), свидетелем для признака (а) не считается, а в паре (б),
+/// где даты указывают на одно окно, подозревается только оно.
 fn detect_suspects(tree: &mut Tree, parent: usize, f: &Fetcher) {
     let kids = tree.nodes[parent].children.clone();
     let pt = tree.nodes[parent].found();
+    // (в) даты в заголовках вне окна — прямое свидетельство против окна
+    let dated: Vec<(usize, String)> = kids
+        .iter()
+        .filter_map(|&k| dates_outside(&tree.nodes[k], f).map(|why| (k, why)))
+        .collect();
+    let bad = |k: usize| dated.iter().any(|(i, _)| *i == k);
     let mut marks: Vec<(usize, String)> = Vec::new();
     // (а) в окне столько же, сколько у родителя, а соседние окна не пусты
     if let Some(pt) = pt.filter(|t| !t.lower_bound && t.count > 0) {
+        // сосед, который мог бы быть настоящей частью родителя
+        let fits = |t: TotalFound| {
+            if t.lower_bound {
+                t.count < pt.count
+            } else {
+                t.count <= pt.count
+            }
+        };
         for &k in &kids {
             let Some(kt) = tree.nodes[k].found() else {
                 continue;
             };
-            let others_nonzero = kids
-                .iter()
-                .filter(|&&o| o != k)
-                .any(|&o| tree.nodes[o].found().is_some_and(|t| t.count > 0));
+            let others_nonzero = kids.iter().filter(|&&o| o != k && !bad(o)).any(|&o| {
+                tree.nodes[o]
+                    .found()
+                    .is_some_and(|t| t.count > 0 && fits(t))
+            });
             if !kt.lower_bound && kt.count == pt.count && others_nonzero {
                 marks.push((
                     k,
@@ -464,6 +485,11 @@ fn detect_suspects(tree: &mut Tree, parent: usize, f: &Fetcher) {
             if ta.lower_bound || tb.lower_bound || ta.count == 0 || ta.count != tb.count {
                 continue;
             }
+            // Даты указывают на одно из окон — оно и сбойное (его отметит (в)),
+            // другое законно содержит те же акты.
+            if bad(a) != bad(b) {
+                continue;
+            }
             let ia = page1_ids(&tree.nodes[a], f);
             if !ia.is_empty() && ia == page1_ids(&tree.nodes[b], f) {
                 let why = format!(
@@ -475,12 +501,7 @@ fn detect_suspects(tree: &mut Tree, parent: usize, f: &Fetcher) {
             }
         }
     }
-    // (в) даты в заголовках вне окна
-    for &k in &kids {
-        if let Some(why) = dates_outside(&tree.nodes[k], f) {
-            marks.push((k, why));
-        }
-    }
+    marks.extend(dated);
     for (k, why) in marks {
         if tree.nodes[k].suspect.is_none() {
             tree.nodes[k].suspect = Some(why);
@@ -1053,5 +1074,128 @@ mod tests {
         // окно 2025 законно содержит 500 — не подозрительно и не дробится
         let y2025 = tree.nodes.iter().find(|n| n.label == "2025").unwrap();
         assert!(y2025.suspect.is_none() && y2025.children.is_empty());
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn page_dated(prefix: &str, date: NaiveDate) -> Vec<(String, Option<NaiveDate>)> {
+        (0..10)
+            .map(|i| (format!("{prefix}{i:04}"), Some(date)))
+            .collect()
+    }
+
+    /// Первая страница окна: свои акты, датированные началом окна.
+    fn own_page(w: DateWindow) -> Vec<(String, Option<NaiveDate>)> {
+        page_dated(&format!("W{}", compact(w.from)), w.from)
+    }
+
+    fn suspects_of(tree: &Tree) -> Vec<String> {
+        tree.suspects()
+            .into_iter()
+            .map(|i| tree.nodes[i].label.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn whole_corpus_window_is_kept_when_sibling_ignores_dates() {
+        // Всё найденное — 2025 год; окно «ранее» сайт отдаёт без фильтра дат:
+        // столько же, сколько у корня, и та же первая страница. Признаки (а) и
+        // (б) раньше отбрасывали оба окна — выборка выходила пустой.
+        let earlier = DateWindow::new(d(1990, 1, 1), d(2016, 12, 31)).unwrap();
+        let all = page_dated("Real", d(2025, 5, 1));
+        let stub = Arc::new(Stub {
+            delay: Duration::ZERO,
+            page: Box::new(move |req| match window_of(req) {
+                None => (900, all.clone()),
+                Some(w) if w == earlier || w == DateWindow::year(2025).unwrap() => {
+                    (900, all.clone())
+                }
+                Some(w) if w.from.year() == 2025 => (450, own_page(w)),
+                Some(_) => (0, vec![]),
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let mut f = Fetcher::for_plan(
+            stub,
+            Section::Regular,
+            2,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            CancellationToken::new(),
+        );
+        let tree = reconnoitre(&params(), Dicts::embedded(), &mut f).await;
+        assert_eq!(suspects_of(&tree), vec![earlier.label()]);
+        // 2025 не подозрителен и дробится дальше как обычное окно больше 500
+        let y2025 = tree.nodes.iter().find(|n| n.label == "2025").unwrap();
+        assert!(y2025.suspect.is_none());
+        assert_eq!(y2025.children.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn broken_half_does_not_discredit_its_sibling() {
+        // Окно пользователя — 2025 год, все 900 актов в первом полугодии; второе
+        // полугодие сайт отдаёт без дат: «найдено 40 000», карточки 2026 года.
+        let (h1, h2) = DateWindow::year(2025).unwrap().halves().unwrap();
+        let stub = Arc::new(Stub {
+            delay: Duration::ZERO,
+            page: Box::new(move |req| match window_of(req) {
+                Some(w) if w == DateWindow::year(2025).unwrap() || w == h1 => {
+                    (900, page_dated("Real", d(2025, 3, 1)))
+                }
+                Some(w) if w == h2 => (40_000, page_dated("Undated", d(2026, 11, 1))),
+                Some(w) => (450, own_page(w)),
+                None => (40_000, page_dated("Undated", d(2026, 11, 1))),
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let mut f = Fetcher::for_plan(
+            stub,
+            Section::Regular,
+            2,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            CancellationToken::new(),
+        );
+        let mut p = params();
+        p.query.date_from = Some(d(2025, 1, 1));
+        p.query.date_to = Some(d(2025, 12, 31));
+        let tree = reconnoitre(&p, Dicts::embedded(), &mut f).await;
+        assert_eq!(suspects_of(&tree), vec![h2.label()]);
+        let first = tree.nodes.iter().find(|n| n.window == Some(h1)).unwrap();
+        assert!(first.suspect.is_none());
+        assert_eq!(first.children.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn identical_windows_without_dates_stay_suspect() {
+        // Без дат в заголовках не понять, какое из двух окон, равных корню,
+        // сбойное: подозреваются оба (осторожное правило).
+        let same: Vec<(String, Option<NaiveDate>)> =
+            (0..10).map(|i| (format!("Same{i:04}"), None)).collect();
+        let stub = Arc::new(Stub {
+            delay: Duration::ZERO,
+            page: Box::new(move |req| match window_of(req) {
+                None => (900, same.clone()),
+                Some(w) if w == DateWindow::year(2024).unwrap() => (900, same.clone()),
+                Some(w) if w == DateWindow::year(2025).unwrap() => (900, same.clone()),
+                Some(_) => (0, vec![]),
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let mut f = Fetcher::for_plan(
+            stub,
+            Section::Regular,
+            2,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            CancellationToken::new(),
+        );
+        let tree = reconnoitre(&params(), Dicts::embedded(), &mut f).await;
+        assert_eq!(
+            suspects_of(&tree),
+            vec!["2024".to_string(), "2025".to_string()]
+        );
     }
 }

@@ -100,6 +100,8 @@ pub struct Quirks {
     pub failing_texts: Vec<String>,
     /// Задержка ответа поиска.
     pub search_delay: Option<Duration>,
+    /// Задержка ответа текста акта.
+    pub text_delay: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -361,6 +363,9 @@ impl Upstream for FakeUpstream {
             return Err(UpstreamError::BudgetExceeded(
                 "суточный потолок 3000 запросов".into(),
             ));
+        }
+        if let Some(d) = self.quirks.text_delay {
+            tokio::time::sleep(d).await;
         }
         if self
             .quirks

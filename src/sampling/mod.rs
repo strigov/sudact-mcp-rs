@@ -34,8 +34,11 @@
 //! - **Сбой фильтра дат (Д9):** окно подозрительно, если (а) в нём найдено
 //!   столько же, сколько у родителя, а соседние окна не пусты; (б) два соседних
 //!   окна дали одинаковое N и одинаковую первую страницу; (в) больше половины
-//!   карточек первой страницы датированы вне окна больше чем на 7 дней. Окно,
-//!   законно покрывающее весь корпус (соседи пусты), не подозревается.
+//!   карточек первой страницы датированы вне окна (раньше больше чем на 7 дней
+//!   или позже больше чем на полгода). Окно, законно покрывающее весь корпус,
+//!   не подозревается: соседи пусты, а соседи, сбойные по признаку (в) или с
+//!   числом больше родительского, свидетелями для (а) не считаются; в паре (б)
+//!   при датах, указывающих на одно окно, подозревается только оно.
 //!   Подозрительные окна получают квоту 0 и перечисляются в отчёте.
 //!
 //! **4. Квоты (Д6)** ([`quota`]) — пропорционально N_h методом наибольшего
@@ -50,11 +53,19 @@
 //! ослабленной выдачей не учитывается. Сбойная страница повторяется один раз
 //! в конце; не получилась — часть не завершена (Д1), это не пустота.
 //!
+//! Если квоте нужны все страницы части (k = P: при m = 2 — когда N_h не больше
+//! примерно 5·n_h), часть получается целиком, и предел m актов со страницы теряет
+//! смысл (он нужен, когда страницы выбираются: акты одной страницы близки по
+//! дате). Тогда акты берутся из общего пула карточек полученных страниц,
+//! отсортированного по идентификатору: t = min(n_h, R') случайных из R'.
+//! Поэтому потолок квоты части — все её достижимые карточки min(N_h, 500).
+//!
 //! **Вес строки** = 1/π, π = (k/P)·(m/c), где k — сколько выбранных страниц
-//! получено. Σw оценивает число актов достижимой выдачи части; взвешенная доля
-//! признака = Σw·x / Σw. В усечённой части (N_h > 500) вес относится к
-//! достижимым ~500 актам. **Охват** = Σ R_h / Σ N_h по частям с точным N_h
-//! (R_h — получено карточек).
+//! получено; в части, полученной целиком, π = (k/P)·(t/R'), при всех
+//! полученных страницах вес = R'/t ≈ N_h/t. Σw оценивает число актов
+//! достижимой выдачи части; взвешенная доля признака = Σw·x / Σw. В усечённой
+//! части (N_h > 500) вес относится к достижимым ~500 актам. **Охват** =
+//! Σ R_h / Σ N_h по частям с точным N_h (R_h — получено карточек).
 //!
 //! **6. Полное листание** (`random`, `stratified`, `by_region`) — страницы
 //! подряд до страницы без новых актов, двух пустых подряд, повтора первого акта,
@@ -69,13 +80,24 @@
 //! первую страницу (или берёт разведку недавнего плана из памяти), сохраняет
 //! задание и сразу отвечает `queued`. Работа идёт в одном фоновом обработчике
 //! (задания по очереди), все запросы — фоновой полосой; к токену отмены вызова
-//! задание не привязано. Получение останавливается, когда следующая операция
-//! превысила бы бюджет (`budget_exhausted`, задание `done` с собранным), при
-//! блокировке (`failed`, `upstream_blocked`, отчёт по собранному) и при
-//! исчерпании суточного потолка. Страницы, строки и тексты пишутся в SQLite
+//! задание не привязано: запись задания и сигнал обработчику идут отдельной
+//! задачей, а обработчик и сам проверяет очередь раз в 30 с. Получение
+//! останавливается, когда следующая операция превысила бы бюджет
+//! (`budget_exhausted`, задание `done` с собранным), при блокировке (`failed`,
+//! `upstream_blocked`, отчёт по собранному) и при исчерпании суточного
+//! потолка. Отменённое задание со строками получает отчёт по собранному до
+//! отмены (без запросов к сайту). Страницы, строки и тексты пишутся в SQLite
 //! сразу; после перезапуска [`Sampler::resume_pending`] продолжает задание, не
 //! запрашивая сохранённое повторно. Через срок хранения (24 ч) после завершения
 //! задание удаляется целиком, вместе с параметрами.
+//!
+//! **Несколько процессов на одной базе** (по `serve` на сеанс клиента, команды
+//! `jobs`): задание выполняется под арендой в таблице `jobs` — владелец и срок
+//! (2 мин), продлеваемый каждые 30 с. Пока аренда действует, другой процесс
+//! это задание не берёт и не начинает другое: задания базы идут по очереди и
+//! между процессами, бюджет задания не тратится дважды. Аренда упавшего
+//! процесса истекает, и задание продолжает любой процесс; исполнитель,
+//! потерявший аренду, больше ничего не пишет и останавливается.
 //!
 //! Запросы считаются по операциям: страница выдачи — `page_cost` (2), текст —
 //! 1; это оценка, отчёт об этом говорит. В журнал не попадают ни запрос, ни
@@ -122,6 +144,12 @@ const PLAN_CACHE_MAX: usize = 16;
 /// Строк на страницу ответа `sudact_sample_rows`.
 const ROWS_WITH_TEXT: u32 = 5;
 const ROWS_WITHOUT_TEXT: u32 = 50;
+/// Строки с весами есть, а отчёта нет (задание остановлено до него и отчёт
+/// по сохранённому не построен): обязательные оговорки — здесь.
+const NO_REPORT: &str = "Отчёта о методике нет: задание остановлено до него. Строки с весами — \
+     оценочная статистика по доступной выборке, не генеральная; усечение частей, охват и формула \
+     веса неизвестны. Для статистики соберите заново: sudact_sample_start с fresh: true; строки \
+     доступны до expires_at.";
 
 /// Настройки сбора выборки.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +168,12 @@ pub struct SamplerConfig {
     pub per_page: u32,
     /// Запросов на страницу выдачи — для оценки и учёта (2).
     pub page_cost: u32,
+    /// Срок аренды задания (2 мин): владелец продлевает её каждую четверть
+    /// срока; аренда упавшего процесса истекает, и задание берёт другой.
+    pub lease_ttl: Duration,
+    /// Как часто свободный обработчик сам проверяет очередь (30 с): задания,
+    /// поставленные другим процессом или с истёкшей арендой.
+    pub poll_interval: Duration,
 }
 
 impl Default for SamplerConfig {
@@ -152,6 +186,8 @@ impl Default for SamplerConfig {
             rate_per_sec: 1.0,
             per_page: 2,
             page_cost: 2,
+            lease_ttl: Duration::from_secs(120),
+            poll_interval: Duration::from_secs(30),
         }
     }
 }
@@ -187,6 +223,9 @@ pub(crate) struct Shared {
     dicts: Arc<Dicts>,
     daily_remaining: DailyRemainingFn,
     clock: ClockFn,
+    /// Владелец аренды заданий — этот экземпляр (случайный номер; о запросах
+    /// ничего не говорит).
+    owner: String,
     /// Будит обработчик: появилось задание.
     wake: Notify,
     /// Обработчик закончил задание.
@@ -348,7 +387,9 @@ fn status_output(rec: &JobRecord, with_report: bool) -> SampleStatusOutput {
         JobState::Running => notes.push("Идёт отбор: случайные страницы частей.".to_string()),
         _ => {}
     }
-    if state.is_finished() {
+    if state.is_finished() && rec.report_json.is_none() && progress.rows_selected > 0 {
+        notes.push(NO_REPORT.to_string());
+    } else if state.is_finished() {
         notes.push(
             "Заберите отчёт и строки (sudact_sample_rows) до expires_at: затем задание удаляется целиком."
                 .to_string(),
@@ -413,6 +454,24 @@ fn row_output(r: jobs::RowRecord, with_text: bool) -> Option<SampleRow> {
     })
 }
 
+/// Случайный номер экземпляра обработчика — владельца аренды заданий.
+/// Различает процессы на одном файле базы и экземпляры в одном процессе.
+fn new_owner_id() -> String {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut h = Sha256::new();
+    h.update(std::process::id().to_le_bytes());
+    h.update(nanos.to_le_bytes());
+    h.update(SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let mut id = hex::encode(h.finalize());
+    id.truncate(16);
+    id
+}
+
 /// Монотонный номер исполнения задания.
 fn new_run_id(now: DateTime<Utc>) -> i64 {
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -447,6 +506,7 @@ impl Sampler {
                     dicts: deps.dicts,
                     daily_remaining: deps.daily_remaining,
                     clock,
+                    owner: new_owner_id(),
                     wake: Notify::new(),
                     job_done: Notify::new(),
                     active: Mutex::new(None),
@@ -470,10 +530,13 @@ impl Sampler {
     }
 
     /// После перезапуска: запускает фоновый обработчик, который продолжит
-    /// задания в состоянии `queued` и `running` с места остановки. Возвращённая
-    /// задача завершается, когда все задания, ждавшие на момент вызова,
-    /// завершены или удалены (или фасад удалён); её можно не ждать.
-    /// Вызывать внутри среды tokio.
+    /// задания в состоянии `queued` и `running` с места остановки. Задание,
+    /// которое выполняет другой процесс на той же базе (действующая аренда),
+    /// не берётся; аренда упавшего процесса истекает через `lease_ttl`, и
+    /// обработчик подхватывает задание при очередной проверке очереди.
+    /// Возвращённая задача завершается, когда все задания, ждавшие на момент
+    /// вызова, завершены или удалены (кем угодно; или фасад удалён); её можно
+    /// не ждать. Вызывать внутри среды tokio.
     pub fn resume_pending(&self) -> JoinHandle<()> {
         self.ensure_worker();
         self.sh().wake.notify_one();
@@ -586,6 +649,12 @@ impl Sampler {
         if let Some(rec) = &existing
             && !v.fresh
         {
+            if rec.is_active() {
+                // Запуск, создавший задание, мог оборваться до сигнала обработчику:
+                // повтор будит его (лишний сигнал безвреден).
+                self.ensure_worker();
+                sh.wake.notify_one();
+            }
             return Ok(existing_output(rec, &v.params, daily));
         }
         self.launch(v, id, existing, daily, cancel).await
@@ -767,11 +836,27 @@ impl Sampler {
             .into_iter()
             .map(|(k, pg, sp)| sp.to_record(&k, pg))
             .collect();
-        let inserted = sh
-            .store
-            .call(move |c| jobs::insert_job(c, &rec, &pages))
-            .await
-            .map_err(store_error)?;
+        // Запись задания и сигнал обработчику — одной отдельной задачей: если
+        // вызов оборвут (отмена клиентом, срок диалога) после записи, сигнал
+        // всё равно будет отправлен, и задание не останется без исполнителя.
+        let this = self.clone();
+        let insert_id = id.clone();
+        let inserted = tokio::spawn(async move {
+            let sh = this.sh();
+            let inserted = sh
+                .store
+                .call(move |c| jobs::insert_job(c, &rec, &pages))
+                .await?;
+            if inserted {
+                sh.forget_plan(&insert_id);
+                this.ensure_worker();
+                sh.wake.notify_one();
+            }
+            Ok::<bool, anyhow::Error>(inserted)
+        })
+        .await
+        .map_err(|e| store_error(anyhow::anyhow!("запись задания прервалась: {e}")))?
+        .map_err(store_error)?;
         if !inserted {
             // Одновременный запуск с теми же параметрами уже создал задание.
             if let Some(rec) = self.load(&id).await? {
@@ -779,9 +864,6 @@ impl Sampler {
             }
             return Err(ToolError::internal("Задание не создано: повторите запуск."));
         }
-        sh.forget_plan(&id);
-        self.ensure_worker();
-        sh.wake.notify_one();
         if est.rough || tree.interrupted || matches!(tree.root().recon, Recon::NotFetched) {
             notes.push(
                 "План предварительный: разведка продолжится в задании; уточнённый план — в sudact_sample_status."
@@ -817,7 +899,12 @@ impl Sampler {
             .load(&input.job_id)
             .await?
             .ok_or_else(|| job_not_found(input.job_id.trim()))?;
-        let with_text = input.with_text.unwrap_or(true);
+        // Задание без текстов (`with_texts: false`) их и не получит: по
+        // умолчанию — строки без текста, по 50.
+        let job_texts = serde_json::from_str::<JobParams>(&rec.params_json)
+            .map(|p| p.with_texts)
+            .unwrap_or(true);
+        let with_text = input.with_text.unwrap_or(job_texts);
         let limit = if with_text {
             ROWS_WITH_TEXT
         } else {
@@ -846,24 +933,46 @@ impl Sampler {
         let state = state_of(&rec.state);
         let mut notes = Vec::new();
         if !state.is_finished() {
-            notes.push(
+            notes.push(if job_texts {
                 "Задание ещё выполняется: строки и тексты могут дополниться; состояние — sudact_sample_status."
-                    .to_string(),
-            );
+                    .to_string()
+            } else {
+                "Задание ещё выполняется: строки могут дополниться; состояние — sudact_sample_status."
+                    .to_string()
+            });
+        }
+        if state.is_finished() && rec.report_json.is_none() && total > 0 {
+            notes.push(NO_REPORT.to_string());
         }
         if total == 0 {
-            notes.push("Строк нет.".to_string());
+            notes.push(match state {
+                JobState::Cancelled | JobState::Failed => {
+                    "Строк нет: задание остановлено до отбора (причина — sudact_sample_status); это не значит, что актов нет."
+                        .to_string()
+                }
+                _ => "Строк нет.".to_string(),
+            });
         } else if offset >= total {
             notes.push(format!(
                 "offset = {offset} за пределами: всего строк {total}."
             ));
         }
-        if with_text
+        if with_text && !job_texts && total > 0 {
+            notes.push(
+                "Задание собрано без текстов (with_texts: false): текстов в строках не будет; акт — sudact_get_decision."
+                    .to_string(),
+            );
+        } else if with_text
             && rows
                 .iter()
                 .any(|r| r.text_excerpt.is_none() && r.text_error.is_none())
         {
-            notes.push("У части строк текста ещё нет.".to_string());
+            notes.push(if state.is_finished() {
+                "У части строк текста нет: задание завершилось, не получив его; акт — sudact_get_decision."
+                    .to_string()
+            } else {
+                "У части строк текста ещё нет.".to_string()
+            });
         }
         Ok(SampleRowsOutput {
             job_id: rec.job_id,
@@ -892,12 +1001,22 @@ impl Sampler {
         let now = self.sh().now();
         let (finished, expires) = (db_time(now), db_time(now + self.sh().retention()));
         let id = job_id.to_string();
+        // Текстов отменённого задания больше не будет: у строк без текста — причина.
+        let with_texts = serde_json::from_str::<JobParams>(&rec.params_json)
+            .map(|p| p.with_texts)
+            .unwrap_or(true);
+        let reason = with_texts.then_some(runner::CANCELLED_TEXT);
         self.sh()
             .store
-            .call(move |c| jobs::cancel_job(c, &id, finished, expires))
+            .call(move |c| jobs::cancel_job(c, &id, finished, expires, reason))
             .await
             .map_err(store_error)?;
         self.sh().cancel_active(job_id);
+        // Отчёт по собранному до отмены: без него у строк с весами нет
+        // обязательных оговорок. Не вышло — оговорки при чтении (NO_REPORT).
+        if let Err(e) = runner::report_cancelled(self.sh(), job_id).await {
+            tracing::warn!(error = %e, "отчёт отменённого задания не записан");
+        }
         let rec = self
             .load(job_id)
             .await?
@@ -906,7 +1025,12 @@ impl Sampler {
         if rec.state == "cancelled" {
             out.notes.insert(
                 0,
-                "Задание отменено; уже отобранные строки доступны до expires_at.".to_string(),
+                if rec.report_json.is_some() {
+                    "Задание отменено; отчёт и уже отобранные строки — по собранному до отмены, доступны до expires_at."
+                } else {
+                    "Задание отменено; уже отобранные строки доступны до expires_at."
+                }
+                .to_string(),
             );
         }
         Ok(out)
