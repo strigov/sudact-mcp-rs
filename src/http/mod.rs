@@ -215,7 +215,6 @@ pub async fn serve(app: Router, listen: SocketAddr, ct: CancellationToken) -> an
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

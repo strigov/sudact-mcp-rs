@@ -110,3 +110,42 @@ pub struct GuideOutput {
     pub content: Option<String>,
     pub topics: Vec<GuideTopicInfo>,
 }
+
+/// Результат последней канарейки (`doctor --record`, architecture.md, 13).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CanaryRecord {
+    /// Время проверки (RFC 3339).
+    pub at: String,
+    pub ok: bool,
+    /// Итог известного поиска.
+    pub search: String,
+    /// Итог чтения известного акта.
+    pub decision: String,
+    pub parser_version: u32,
+}
+
+/// Ответ `sudact_status` (architecture.md, 13).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StatusOutput {
+    /// Версия сервера.
+    pub version: String,
+    pub parser_version: u32,
+    pub dicts_built_at: String,
+    /// Профиль совместной работы.
+    pub profile: String,
+    /// Включённые инструменты.
+    pub tools: Vec<String>,
+    /// Текущая схема поиска: `ajax` или `sync`.
+    pub search_path: String,
+    /// Состояние доступа к sudact: выключатель, очередь, суточный счётчик.
+    pub upstream: serde_json::Value,
+    /// Состояние хранилища: кэш документов, справочник судов, задания.
+    pub store: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canary: Option<CanaryRecord>,
+    /// Задания сбора выборки по состояниям.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
