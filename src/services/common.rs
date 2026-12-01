@@ -30,10 +30,6 @@ pub(crate) const PAGE_SIZE: u32 = 10;
 /// Последняя достижимая страница выдачи: дальше 50-й сайт не листает.
 pub(crate) const MAX_PAGE: u32 = 50;
 
-/// Насколько дата заголовка может выйти за окно, прежде чем фильтр дат
-/// считается подозрительным.
-pub(crate) const DATE_SLACK_DAYS: i64 = 7;
-
 /// Фрагмент карточки не длиннее [`SNIPPET_CHARS`] символов вместе с «…».
 pub(crate) fn trim_snippet(s: &str) -> String {
     if s.chars().count() <= SNIPPET_CHARS {
@@ -459,20 +455,15 @@ pub(crate) async fn collect_pages(
     out
 }
 
-/// Окно дат фильтра выходит за даты заголовков карточек больше чем на неделю.
+/// Признак сбоя фильтра дат: больше половины дат в заголовках карточек вне
+/// окна с учётом того, что дата заголовка обычно позже даты акта
+/// (`domain::dates::title_dates_suspect`).
 pub(crate) fn date_suspect(cards: &[Card], dates: &DateRange) -> bool {
-    if dates.from.is_none() && dates.to.is_none() {
-        return false;
-    }
-    cards.iter().filter_map(|c| c.title_date).any(|d| {
-        let before = dates
-            .from
-            .is_some_and(|f| (f - d).num_days() > DATE_SLACK_DAYS);
-        let after = dates
-            .to
-            .is_some_and(|t| (d - t).num_days() > DATE_SLACK_DAYS);
-        before || after
-    })
+    crate::domain::dates::title_dates_suspect(
+        dates.from,
+        dates.to,
+        cards.iter().filter_map(|c| c.title_date),
+    )
 }
 
 /// Нормализация названия суда для сравнения: нижний регистр, «ё» → «е»,
@@ -633,9 +624,22 @@ mod tests {
             to: d(2026, 9, 30),
         };
         assert!(!date_suspect(&[card(d(2026, 9, 15))], &w));
-        assert!(!date_suspect(&[card(d(2026, 10, 7))], &w));
-        assert!(date_suspect(&[card(d(2026, 10, 8))], &w));
+        // Дата заголовка позже окна — обычное отставание от даты акта.
+        assert!(!date_suspect(&[card(d(2026, 10, 8))], &w));
+        assert!(!date_suspect(&[card(d(2026, 12, 20))], &w));
+        // Сильно позже окна или раньше него — подозрение.
+        assert!(date_suspect(&[card(d(2027, 6, 1))], &w));
+        assert!(!date_suspect(&[card(d(2026, 8, 25))], &w));
         assert!(date_suspect(&[card(d(2026, 5, 1))], &w));
+        // Большинство в окне — не подозрение.
+        assert!(!date_suspect(
+            &[
+                card(d(2026, 5, 1)),
+                card(d(2026, 9, 2)),
+                card(d(2026, 9, 3))
+            ],
+            &w
+        ));
         assert!(!date_suspect(&[card(None)], &w));
         assert!(!date_suspect(&[card(d(2020, 1, 1))], &DateRange::default()));
     }

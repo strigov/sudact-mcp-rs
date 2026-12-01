@@ -30,8 +30,6 @@ pub(crate) const MAX_PAGES: u32 = 50;
 pub(crate) const PAGE_SIZE: u64 = 10;
 /// Окно короче этого числа дней дальше не дробится («до месяца»).
 const MIN_SPLIT_DAYS: i64 = 31;
-/// На сколько дней дата в заголовке может выходить за окно без подозрения.
-const SUSPECT_DAYS: i64 = 7;
 /// Доля бюджета задания на разведку.
 const RECON_SHARE: f64 = 0.4;
 /// Метка корня.
@@ -399,27 +397,24 @@ fn single_part(p: &JobParams, total: TotalFound) -> bool {
 }
 
 /// Признак (в): больше половины карточек первой страницы датированы вне окна
-/// больше чем на 7 дней.
+/// с учётом отставания даты заголовка от даты акта
+/// (`domain::dates::title_dates_suspect`: раньше окна — больше 7 дней, позже —
+/// больше 180 дней).
 fn dates_outside(node: &Node, f: &Fetcher) -> Option<String> {
     let w = node.window?;
     let sp = f.cached(&node.key, 1)?;
-    if sp.cards.is_empty() {
-        return None;
-    }
-    let outside = sp
-        .cards
-        .iter()
-        .filter(|c| {
-            c.title_date
-                .is_some_and(|d| w.days_outside(d) > SUSPECT_DAYS)
+    let dates: Vec<_> = sp.cards.iter().filter_map(|c| c.title_date).collect();
+    crate::domain::dates::title_dates_suspect(Some(w.from), Some(w.to), dates.iter().copied())
+        .then(|| {
+            let outside = dates
+                .iter()
+                .filter(|d| crate::domain::dates::title_date_outside(Some(w.from), Some(w.to), **d))
+                .count();
+            format!(
+                "даты в заголовках {outside} из {} карточек первой страницы лежат вне окна (раньше больше чем на неделю или позже больше чем на полгода)",
+                dates.len()
+            )
         })
-        .count();
-    (outside * 2 > sp.cards.len()).then(|| {
-        format!(
-            "даты в заголовках {outside} из {} карточек первой страницы выходят за окно больше чем на {SUSPECT_DAYS} дней",
-            sp.cards.len()
-        )
-    })
 }
 
 fn page1_ids(node: &Node, f: &Fetcher) -> BTreeSet<String> {

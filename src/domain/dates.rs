@@ -110,6 +110,47 @@ pub fn first_date(text: &str) -> Option<NaiveDate> {
     find_dates(text).into_iter().next().map(|d| d.date)
 }
 
+/// На сколько дней дата заголовка карточки может быть РАНЬШЕ окна фильтра,
+/// не вызывая подозрений (погрешность разбора и часовых поясов).
+pub const TITLE_DATE_EARLY_SLACK_DAYS: i64 = 7;
+
+/// На сколько дней дата заголовка может быть ПОЗЖЕ окна фильтра. Дата в
+/// заголовке sudact — не дата акта: обычно это дата изготовления полного
+/// текста или публикации, и она отстаёт от даты, по которой фильтрует сайт,
+/// иногда на месяцы (эталонный акт: резолютивная часть 16.04.2026, заголовок
+/// «от 22 сентября 2026 г.»; живая проверка 1 декабря 2026: окно 01–23.10.2025
+/// дало 815 актов из 3 320 за квартал, а заголовки — ноябрь и декабрь).
+pub const TITLE_DATE_LATE_SLACK_DAYS: i64 = 180;
+
+/// Выходит ли дата заголовка за окно фильтра так, что это нельзя объяснить
+/// отставанием даты заголовка от даты акта.
+pub fn title_date_outside(from: Option<NaiveDate>, to: Option<NaiveDate>, d: NaiveDate) -> bool {
+    let early = from.is_some_and(|f| (f - d).num_days() > TITLE_DATE_EARLY_SLACK_DAYS);
+    let late = to.is_some_and(|t| (d - t).num_days() > TITLE_DATE_LATE_SLACK_DAYS);
+    early || late
+}
+
+/// Признак сбоя фильтра дат по одной странице выдачи: больше половины карточек
+/// с датой в заголовке датированы вне окна (с учётом отставания, см.
+/// [`title_date_outside`]). Без дат фильтра — `false`.
+pub fn title_dates_suspect(
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    title_dates: impl IntoIterator<Item = NaiveDate>,
+) -> bool {
+    if from.is_none() && to.is_none() {
+        return false;
+    }
+    let (mut total, mut outside) = (0usize, 0usize);
+    for d in title_dates {
+        total += 1;
+        if title_date_outside(from, to, d) {
+            outside += 1;
+        }
+    }
+    total > 0 && outside * 2 > total
+}
+
 /// Окно дат (включительно).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DateWindow {
@@ -212,6 +253,33 @@ mod tests {
             first_date("«05» мая 2024 г."),
             NaiveDate::from_ymd_opt(2024, 5, 5)
         );
+    }
+
+    #[test]
+    fn title_date_lag_is_not_suspect() {
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        let (from, to) = (Some(d(2025, 10, 1)), Some(d(2025, 10, 23)));
+        // Живая проверка: окно октября, заголовки ноября и декабря — это отставание.
+        let titles = [
+            d(2025, 10, 23),
+            d(2025, 11, 24),
+            d(2025, 11, 19),
+            d(2025, 12, 16),
+        ];
+        assert!(!title_dates_suspect(from, to, titles));
+        // Акты мая в окне сентября — раньше окна: подозрение.
+        let (from, to) = (Some(d(2026, 9, 1)), Some(d(2026, 9, 30)));
+        let titles = [d(2026, 5, 14), d(2026, 5, 20), d(2026, 9, 10)];
+        assert!(title_dates_suspect(from, to, titles));
+        // Заголовки на год позже окна — подозрение.
+        let (from, to) = (Some(d(2024, 1, 1)), Some(d(2024, 1, 31)));
+        assert!(title_dates_suspect(
+            from,
+            to,
+            [d(2025, 11, 1), d(2025, 11, 2)]
+        ));
+        assert!(!title_dates_suspect(None, None, [d(2025, 11, 1)]));
+        assert!(!title_dates_suspect(from, to, []));
     }
 
     #[test]

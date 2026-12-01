@@ -17,9 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{
-    Article, Clock, CollectSpec, Collected, DATE_SLACK_DAYS, Listing, MAX_PAGE, PAGE_SIZE, Pos,
-    brief, call_timeout, canonical_article, clean, collect_pages, date_suspect, params,
-    resolve_sections, scope_sections, search_companion, strict_sections, trim_card, with_cancel,
+    Article, Clock, CollectSpec, Collected, Listing, MAX_PAGE, PAGE_SIZE, Pos, brief, call_timeout,
+    canonical_article, clean, collect_pages, date_suspect, params, resolve_sections,
+    scope_sections, search_companion, strict_sections, trim_card, with_cancel,
 };
 use crate::api::{
     EVIDENCE_RAW_SNIPPET, SOURCE, Scope, SearchInput, SearchOutput, SectionResult, SectionStatus,
@@ -208,7 +208,7 @@ pub(crate) fn section_result(
     let suspect = date_suspect(&c.cards, dates);
     if suspect {
         notes.push(format!(
-            "раздел {s}: даты в заголовках карточек выходят за окно date_from–date_to больше чем на {DATE_SLACK_DAYS} дней — sudact мог проигнорировать фильтр дат; даты проверяйте по шапке акта."
+            "раздел {s}: даты в заголовках большинства карточек лежат вне окна date_from–date_to (раньше больше чем на неделю или позже больше чем на полгода) — sudact мог проигнорировать фильтр дат; даты проверяйте по шапке акта."
         ));
     }
     if c.relaxed {
