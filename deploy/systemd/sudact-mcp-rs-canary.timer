@@ -1,0 +1,20 @@
+# Раз в сутки запускает sudact-mcp-rs-canary.service.
+#   systemctl enable --now sudact-mcp-rs-canary.timer
+#   systemctl list-timers sudact-mcp-rs-canary.timer
+
+[Unit]
+Description=sudact-mcp-rs: ежедневная канарейка
+Documentation=https://github.com/strigov/sudact-mcp-rs/blob/main/docs/operations.md
+
+[Timer]
+# Утром по времени сервера, со случайной задержкой до двух часов: провал разбора
+# виден до начала рабочего дня, а запрос не приходит к sudact в одну и ту же минуту.
+OnCalendar=*-*-* 05:00:00
+RandomizedDelaySec=2h
+FixedRandomDelay=yes
+# Пропущенный из-за выключения запуск выполняется после загрузки.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
