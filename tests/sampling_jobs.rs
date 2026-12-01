@@ -3,6 +3,8 @@
 
 mod sampling_common;
 
+use std::time::Duration;
+
 use sampling_common::*;
 use sudact_mcp::api::*;
 use sudact_mcp::domain::ErrorCode;
@@ -128,7 +130,9 @@ async fn failing_page_marks_part_incomplete() {
     let p = &r.parts[0];
     assert!(p.incomplete);
     assert_eq!(p.pages_fetched, 29);
-    assert_eq!(p.selected, 58);
+    // выбраны все 30 страниц — отбор из общего пула 290 полученных карточек
+    assert_eq!(p.retrieved, 290);
+    assert_eq!(p.selected, 60);
     assert!(p.notes.iter().any(|n| n.contains("7")));
     assert!(r.caveats.iter().any(|c| c.contains("Не завершены части")));
     // повтор — ровно один
@@ -469,4 +473,202 @@ async fn cancel_running_and_queued_jobs() {
         status(&a_id).await.unwrap_err().code,
         ErrorCode::JobNotFound
     );
+}
+
+#[tokio::test]
+async fn small_part_fills_quota_from_whole_part() {
+    // Квоте нужны все страницы части: по два акта со страницы её не набрать,
+    // поэтому отбор идёт из общего пула части.
+    for (found, want) in [(30usize, 30u32), (60, 50), (100, 50), (200, 50)] {
+        let h = harness(FakeUpstream::new(
+            corpus(&[(2025, found)]),
+            Quirks::default(),
+        ));
+        let (_, st) = run(&h.sampler, no_texts(input())).await;
+        assert_eq!(st.state, JobState::Done);
+        let r = st.report.unwrap();
+        assert_eq!(r.selected_sum, want, "найдено {found}");
+        let p = &r.parts[0];
+        assert_eq!(p.pages_fetched, p.pages_reachable);
+        assert_eq!(p.retrieved as usize, found);
+        assert!(!p.incomplete && !p.truncated);
+        // каждая страница — один раз, первая взята из разведки
+        assert_eq!(h.fake.search_calls() as u32, p.pages_reachable);
+        let rows = all_rows(&h.sampler, &st.job_id).await;
+        assert_eq!(rows.len(), want as usize);
+        let sum: f64 = rows.iter().map(|r| r.weight).sum();
+        assert!(
+            (sum - found as f64).abs() < 1e-6,
+            "Σw = {sum}, найдено {found}"
+        );
+        let mut ids: Vec<String> = rows.iter().map(|r| r.card.doc_id.to_string()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), want as usize);
+        // квота части — не больше её достижимых актов, и она набрана целиком
+        assert_eq!(p.quota, want);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        if want < 50 {
+            // в части всего 30 актов — недобор до n назван в отчёте
+            assert!(
+                r.caveats
+                    .iter()
+                    .any(|c| c.contains("Отобрано 30 актов из запрошенных 50"))
+            );
+        } else {
+            assert!(!r.caveats.iter().any(|c| c.contains("из запрошенных")));
+        }
+    }
+    // тот же seed — та же выборка
+    let ids = |fake| async move {
+        let h = harness(fake);
+        let (_, st) = run(&h.sampler, no_texts(input())).await;
+        all_rows(&h.sampler, &st.job_id)
+            .await
+            .into_iter()
+            .map(|r| r.card.doc_id.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(FakeUpstream::new(corpus(&[(2025, 100)]), Quirks::default())).await,
+        ids(FakeUpstream::new(corpus(&[(2025, 100)]), Quirks::default()).with_salt(9)).await
+    );
+}
+
+#[tokio::test]
+async fn rows_of_job_without_texts_default_to_50_without_text() {
+    let h = harness(FakeUpstream::new(corpus(&[(2025, 300)]), Quirks::default()));
+    let mut i = no_texts(input());
+    i.n = Some(12);
+    let (_, st) = run(&h.sampler, i).await;
+    let rows = |with_text: Option<bool>| {
+        let s = h.sampler.clone();
+        let id = st.job_id.clone();
+        async move {
+            s.rows(SampleRowsInput {
+                job_id: id,
+                offset: None,
+                with_text,
+            })
+            .await
+            .unwrap()
+        }
+    };
+    // по умолчанию — как собрано задание: без текста, по 50
+    let p = rows(None).await;
+    assert_eq!(p.rows.len(), 12);
+    assert_eq!(p.next_offset, None);
+    assert!(
+        !p.notes.iter().any(|n| n.contains("ещё нет")),
+        "{:?}",
+        p.notes
+    );
+    // текст запрошен явно — честно: его не будет
+    let p = rows(Some(true)).await;
+    assert_eq!(p.rows.len(), 5);
+    assert!(p.notes.iter().any(|n| n.contains("без текстов")));
+    assert!(!p.notes.iter().any(|n| n.contains("ещё нет")));
+    assert_eq!(h.fake.decision_calls(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_job_with_rows_gets_report() {
+    // Строки отобраны, первый текст идёт долго — задание отменяют.
+    let q = Quirks {
+        text_delay: Some(Duration::from_secs(30)),
+        ..Quirks::default()
+    };
+    let h = harness(FakeUpstream::new(corpus(&[(2025, 300)]), q));
+    let mut i = input();
+    i.n = Some(10);
+    let id = h.sampler.start(i, token()).await.unwrap().job_id.unwrap();
+    let fake = h.fake.clone();
+    wait_until(|| fake.decision_calls() >= 1).await;
+    let searches = h.fake.search_calls();
+    let c = h.sampler.cancel(&id).await.unwrap();
+    assert_eq!(c.state, JobState::Cancelled);
+    assert!(c.notes[0].contains("отчёт"), "{:?}", c.notes);
+    // отчёт по собранному: обязательные оговорки, формула веса, части
+    let r = c.report.expect("отчёт отменённого задания");
+    assert!(r.caveats[0].contains("Оценочная статистика по доступной выборке, не генеральная."));
+    assert!(r.caveats.iter().any(|c| c.contains("Задание отменено")));
+    assert!(r.weight_formula.contains("π = (k/P)·(m/c)"));
+    assert_eq!(r.selected_sum, 10);
+    assert_eq!(r.parts.len(), 1);
+    assert!(!r.budget_exhausted);
+    // отчёт построен по сохранённым страницам, без запросов к сайту
+    assert_eq!(h.fake.search_calls(), searches);
+    let st = h
+        .sampler
+        .status(SampleStatusInput { job_id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(st.report, Some(r));
+    // строки: веса те же, у строк без текста — причина, а не «ещё нет»
+    let rows = all_rows(&h.sampler, &id).await;
+    assert_eq!(rows.len(), 10);
+    let sum: f64 = rows.iter().map(|r| r.weight).sum();
+    assert!((sum - 300.0).abs() < 1e-6, "{sum}");
+    let p = h
+        .sampler
+        .rows(SampleRowsInput {
+            job_id: id.clone(),
+            offset: None,
+            with_text: Some(true),
+        })
+        .await
+        .unwrap();
+    assert!(p.rows.iter().all(|r| {
+        r.text_error
+            .as_deref()
+            .is_some_and(|e| e.contains("отменено"))
+    }));
+    assert!(p.notes.is_empty(), "{:?}", p.notes);
+}
+
+#[tokio::test]
+async fn job_of_dropped_start_call_still_runs() {
+    // Разведка при запуске — 300 мс; пока она идёт, хранилище занято на 1,5 с,
+    // и запись задания ждёт. Вызов обрывается (срок клиента) во время записи.
+    let q = Quirks {
+        search_delay: Some(Duration::from_millis(300)),
+        ..Quirks::default()
+    };
+    let h = harness(FakeUpstream::new(corpus(&[(2025, 300)]), q));
+    let mut i = no_texts(input());
+    i.n = Some(4);
+    let store = h.store.clone();
+    let hold = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store
+            .call(|_| {
+                std::thread::sleep(Duration::from_millis(1500));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    let r = tokio::time::timeout(
+        Duration::from_millis(700),
+        h.sampler.start(i.clone(), token()),
+    )
+    .await;
+    assert!(r.is_err(), "вызов оборван до ответа");
+    hold.await.unwrap();
+    // задание записано и выполняется без повторного запуска
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let id = loop {
+        if let Some(j) = h.sampler.list().await.unwrap().into_iter().next() {
+            break j.job_id;
+        }
+        assert!(std::time::Instant::now() < deadline, "задание не записано");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let st = wait_finished(&h.sampler, &id).await;
+    assert_eq!(st.state, JobState::Done);
+    assert_eq!(st.report.unwrap().selected_sum, 4);
+    // повтор запуска возвращает то же задание
+    let again = h.sampler.start(i, token()).await.unwrap();
+    assert!(again.existing);
+    assert_eq!(again.job_id.as_deref(), Some(id.as_str()));
 }

@@ -276,6 +276,42 @@ async fn ignored_date_filter_is_detected_and_excluded() {
 }
 
 #[tokio::test]
+async fn window_with_whole_corpus_survives_broken_sibling() {
+    // Д9: весь корпус — 2025 год (900 актов); окно «ранее» сайт отдаёт без
+    // фильтра дат: 900 и та же первая страница. Сбойное — только «ранее»
+    // (даты его карточек на годы позже окна); 2025 законно содержит всё.
+    let earlier = sudact_mcp::domain::dates::DateWindow::new(
+        chrono::NaiveDate::from_ymd_opt(1990, 1, 1).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2016, 12, 31).unwrap(),
+    )
+    .unwrap();
+    let q = Quirks {
+        ignore_dates: vec![earlier],
+        ..Quirks::default()
+    };
+    let h = harness(FakeUpstream::new(corpus(&[(2025, 900)]), q));
+    let mut i = input();
+    i.with_texts = Some(false);
+    let (_, st) = run(&h.sampler, i).await;
+    let r = st.report.unwrap();
+    assert_eq!(r.date_filter_suspect, vec![earlier.label()]);
+    assert_eq!(r.found_exact_sum, 900);
+    assert_eq!(r.selected_sum, 50);
+    // 2025 (900 > 500) раздроблен на полугодия, все строки — из них
+    let rows = all_rows(&h.sampler, &st.job_id).await;
+    assert_eq!(rows.len(), 50);
+    assert!(
+        rows.iter().all(|row| row.part.starts_with("2025-")),
+        "{rows:?}"
+    );
+    assert!(
+        r.parts
+            .iter()
+            .all(|p| p.label == earlier.label() || !p.date_filter_suspect)
+    );
+}
+
+#[tokio::test]
 async fn truncated_and_lower_bound_parts() {
     // 2000 актов за 20 дней: окна до месяца всё равно больше 500
     let from = chrono::NaiveDate::from_ymd_opt(2025, 3, 1).unwrap();

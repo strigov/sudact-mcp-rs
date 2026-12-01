@@ -222,7 +222,15 @@ async fn random_pages(p: &JobParams, m: u32, parts: &mut [PartRun], f: &mut Fetc
         if k_eff == 0 {
             continue;
         }
+        if pt.pages.len() as u32 == pt.reachable {
+            // Квоте нужны все достижимые страницы: часть получена целиком, и
+            // предел m актов со страницы (он нужен, когда страницы выбираются)
+            // только недобирал бы квоту. Отбор — из общего пула части.
+            duplicates += whole_part(p, idx, pt, &usable, f, &mut taken, &mut rows);
+            continue;
+        }
         let mut remaining = pt.quota;
+        let mut dups = 0u32;
         for &pg in &usable {
             let Some(sp) = f.cached(&pt.key, pg) else {
                 continue;
@@ -234,7 +242,7 @@ async fn random_pages(p: &JobParams, m: u32, parts: &mut [PartRun], f: &mut Fetc
             let mut cards: BTreeMap<DocId, Card> = BTreeMap::new();
             for c in &sp.cards {
                 if taken.contains(&c.card.doc_id) || cards.contains_key(&c.card.doc_id) {
-                    duplicates += 1;
+                    dups += 1;
                     continue;
                 }
                 cards.insert(c.card.doc_id.clone(), c.to_card());
@@ -261,12 +269,103 @@ async fn random_pages(p: &JobParams, m: u32, parts: &mut [PartRun], f: &mut Fetc
             pt.selected += t as u32;
             remaining -= t as u32;
         }
+        duplicates += dups;
+        if shortfall(pt) {
+            pt.notes.push(format!(
+                "отобрано {} из квоты {}: на выбранных страницах ({}) оказалось меньше подходящих актов, \
+                 а с одной страницы берётся не больше {m}{}",
+                pt.selected,
+                pt.quota,
+                usable.len(),
+                dup_note(dups)
+            ));
+        }
     }
     Collection {
         parts: Vec::new(),
         rows,
         duplicates,
         full_listing: false,
+    }
+}
+
+/// Часть получена целиком (выбраны все P достижимых страниц): t = min(квота,
+/// R') актов из пула R' карточек полученных страниц, отсортированного по
+/// идентификатору (Д5). π = (k/P)·(t/R'), вес = 1/π; при всех полученных
+/// страницах вес = R'/t. Возвращает число повторов.
+fn whole_part(
+    p: &JobParams,
+    idx: usize,
+    pt: &mut PartRun,
+    usable: &[u32],
+    f: &Fetcher,
+    taken: &mut HashSet<DocId>,
+    rows: &mut Vec<Row>,
+) -> u32 {
+    let mut dups = 0u32;
+    let mut pool: BTreeMap<DocId, Card> = BTreeMap::new();
+    for &pg in usable {
+        let Some(sp) = f.cached(&pt.key, pg) else {
+            continue;
+        };
+        pt.retrieved = pt
+            .retrieved
+            .saturating_add(u32::try_from(sp.cards.len()).unwrap_or(u32::MAX));
+        for c in &sp.cards {
+            if taken.contains(&c.card.doc_id) || pool.contains_key(&c.card.doc_id) {
+                dups += 1;
+                continue;
+            }
+            pool.insert(c.card.doc_id.clone(), c.to_card());
+        }
+    }
+    let r = pool.len();
+    let t = (pt.quota as usize).min(r);
+    if t > 0 {
+        let picks = Rng::derive(p.seed, &pt.key, "pool").choose(r, t);
+        let cards: Vec<Card> = pool.into_values().collect();
+        // π = (k/P)·(t/R'); вес = 1/π
+        let weight = (pt.reachable as f64 / usable.len() as f64) * (r as f64 / t as f64);
+        for i in picks {
+            let card = cards[i].clone();
+            taken.insert(card.doc_id.clone());
+            rows.push(Row {
+                part: idx,
+                card,
+                weight,
+            });
+            pt.weights.push(weight);
+        }
+        pt.selected = t as u32;
+    }
+    if shortfall(pt) {
+        pt.notes.push(format!(
+            "отобрано {} из квоты {}: получены все достижимые страницы части, подходящих актов на них {r}{}",
+            pt.selected,
+            pt.quota,
+            dup_note(dups)
+        ));
+    }
+    dups
+}
+
+/// Квота части не набрана, хотя все её выбранные страницы получены: причину
+/// пишет отбор (недобор из-за сбоев и остановки объясняют другие примечания).
+fn shortfall(pt: &PartRun) -> bool {
+    pt.eligible()
+        && pt.selected < pt.quota
+        && pt.failed.is_empty()
+        && pt.missing.is_empty()
+        && pt.relaxed.is_empty()
+}
+
+fn dup_note(dups: u32) -> String {
+    if dups == 0 {
+        String::new()
+    } else {
+        format!(
+            " ({dups} карточек повторяли акты, уже отобранные в других частях или на других страницах)"
+        )
     }
 }
 
@@ -381,8 +480,16 @@ async fn listing(p: &JobParams, parts: &mut [PartRun], f: &mut Fetcher) -> Colle
             .into_values()
             .filter(|c| !taken.contains(&c.doc_id))
             .collect();
-        duplicates += (before - cands.len()) as u32;
+        let dups = (before - cands.len()) as u32;
+        duplicates += dups;
         let t = (q as usize).min(cands.len());
+        if t < q as usize && pt.failed.is_empty() && pt.missing.is_empty() {
+            pt.notes.push(format!(
+                "отобрано {t} из квоты {q}: из {before} полученных актов части подходящих {}{}",
+                cands.len(),
+                dup_note(dups)
+            ));
+        }
         if t == 0 {
             continue;
         }
@@ -461,12 +568,8 @@ fn annotate(pt: &mut PartRun) {
             list(&pt.relaxed)
         ));
     }
-    if pt.eligible() && pt.selected < pt.quota && pt.failed.is_empty() && pt.missing.is_empty() {
-        notes.push(format!(
-            "отобрано {} из квоты {}: на страницах оказалось меньше актов",
-            pt.selected, pt.quota
-        ));
-    }
+    // Недобор квоты при полученных страницах объясняет сам отбор (в pt.notes):
+    // причина у случайных страниц, части целиком и листания разная.
     notes.append(&mut pt.notes);
     pt.notes = notes;
 }

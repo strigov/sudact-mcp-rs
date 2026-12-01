@@ -175,11 +175,10 @@ impl Halt {
     }
 }
 
-/// Куда записывать полученное задание.
+/// Куда записывать полученное задание: хранилище и исполнение под арендой.
 pub(crate) struct JobSink {
     pub store: Store,
-    pub job_id: String,
-    pub run_id: i64,
+    pub run: jobs::JobRun,
 }
 
 /// Получение страниц и текстов с учётом бюджета и остановок.
@@ -239,6 +238,25 @@ impl Fetcher {
             estimate_total: 0,
             fetched_now: 0,
         }
+    }
+
+    /// Без запросов к источнику: только страницы, добавленные через
+    /// [`Self::insert`] (отчёт отменённого задания по сохранённому). Любая
+    /// попытка запроса сразу останавливает получение ([`Halt::Cancelled`]).
+    pub(crate) fn replay(upstream: Arc<dyn Upstream>, section: Section, page_cost: u32) -> Fetcher {
+        let offline = CancellationToken::new();
+        offline.cancel();
+        let mut f = Fetcher::for_plan(
+            upstream,
+            section,
+            page_cost,
+            Duration::ZERO,
+            Duration::ZERO,
+            offline,
+        );
+        f.soft_deadline = None;
+        f.hard_deadline = None;
+        f
     }
 
     /// Для задания: фоновая полоса, бюджет, запись страниц в хранилище.
@@ -525,10 +543,10 @@ impl Fetcher {
         let Some(sink) = &self.sink else {
             return true;
         };
-        let (id, run) = (sink.job_id.clone(), sink.run_id);
+        let run = sink.run.clone();
         let r = sink
             .store
-            .call(move |c| jobs::update_progress(c, &id, run, &json))
+            .call(move |c| jobs::update_progress(c, &run, &json))
             .await;
         self.after_write(r)
     }
@@ -539,10 +557,10 @@ impl Fetcher {
             return true;
         };
         let rec = sp.to_record(key, page);
-        let (id, run) = (sink.job_id.clone(), sink.run_id);
+        let run = sink.run.clone();
         let r = sink
             .store
-            .call(move |c| jobs::put_page(c, &id, run, &rec, &json))
+            .call(move |c| jobs::put_page(c, &run, &rec, &json))
             .await;
         self.after_write(r)
     }

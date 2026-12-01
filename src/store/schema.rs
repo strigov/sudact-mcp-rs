@@ -117,6 +117,16 @@ CREATE TABLE job_rows (
 );
 ";
 
+/// Аренда заданий (`store::jobs`): несколько процессов на одном файле базы
+/// не выполняют одно задание одновременно. `lease_owner` — случайный номер
+/// экземпляра обработчика (о запросах ничего не говорит), `lease_until` —
+/// срок аренды, миллисекунды Unix. У прежних заданий аренды нет: их может
+/// взять любой процесс.
+const V3_JOB_LEASE: &str = "
+ALTER TABLE jobs ADD COLUMN lease_owner TEXT;
+ALTER TABLE jobs ADD COLUMN lease_until INTEGER;
+";
+
 /// Все миграции по возрастанию версии, без пропусков, начиная с 1.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -126,6 +136,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: V2_JOBS,
+    },
+    Migration {
+        version: 3,
+        sql: V3_JOB_LEASE,
     },
 ];
 
