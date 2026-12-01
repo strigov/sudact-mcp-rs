@@ -532,6 +532,56 @@ async fn section_errors_are_isolated() {
 }
 
 #[tokio::test]
+async fn section_failed_on_first_page_is_retried_by_cursor() {
+    // Сбой раздела на первой странице — не исчерпанная выдача: раздел остаётся
+    // в курсоре и опрашивается при продолжении.
+    let fake = FakeUpstream::new(|r| match r.section {
+        Section::Arbitral => Err(UpstreamError::Unavailable {
+            reason: "HTTP 502".into(),
+            retry_after: None,
+        }),
+        _ => Ok(paged(r, 200)),
+    });
+    let svc = services(&fake, Profile::Casuslegal);
+    let input = q("неустойка");
+    let out = svc.search(input.clone(), token()).await.unwrap();
+    let arb = out
+        .sections
+        .iter()
+        .find(|s| s.section == Section::Arbitral)
+        .unwrap();
+    assert_eq!(arb.status, SectionStatus::Error);
+    assert_eq!(fake.pages_of(Section::Arbitral), vec![1]);
+    let cursor = out.next_cursor.clone().expect("есть продолжение");
+
+    let more = svc
+        .search(
+            SearchInput {
+                cursor: Some(cursor),
+                ..input
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    // Раздел опрошен снова с первой страницы, а не назван исчерпанным.
+    assert_eq!(fake.pages_of(Section::Arbitral), vec![1, 1]);
+    assert!(more.notes.iter().all(|n| !n.contains("исчерпана")));
+    let arb = more
+        .sections
+        .iter()
+        .find(|s| s.section == Section::Arbitral)
+        .unwrap();
+    assert_eq!(arb.status, SectionStatus::Error);
+    let reg = more
+        .sections
+        .iter()
+        .find(|s| s.section == Section::Regular)
+        .unwrap();
+    assert_eq!(reg.results[0].doc_id.as_str(), "RegP02C00xx");
+}
+
+#[tokio::test]
 async fn deadline_returns_partial_results() {
     let fake = FakeUpstream::new(|r| Ok(page(r.section, r.page, 3, 3, false)));
     fake.with_delay(Section::Arbitral, Duration::from_secs(10));
