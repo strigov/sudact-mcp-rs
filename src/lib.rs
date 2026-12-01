@@ -1,0 +1,11 @@
+//! `sudact-mcp-rs` — MCP-сервер для поиска судебной практики РФ на sudact.ru.
+//!
+//! Слои (architecture.md, 4): `domain` → `parse` → `upstream` → `store` →
+//! `services` / `sampling` → `mcp` → `http`. Правило зависимостей: `domain`,
+//! `parse`, `sampling` не зависят от `rmcp`, `axum`, `reqwest`.
+
+pub mod assets;
+pub mod domain;
+pub mod parse;
+pub mod store;
+pub mod upstream;
