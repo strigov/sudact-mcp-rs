@@ -1,5 +1,10 @@
 //! Открытые страницы со списками актов: судья (`/раздел/judge/ID/?page=N`)
 //! и суд (`/раздел/court/ID/`). Карточки — по тем же правилам, что и в выдаче поиска.
+//!
+//! Пустой список актов признаётся только при положительном признаке: на странице
+//! есть сам список (`ul.results`, пусть пустой или из снятых с публикации актов)
+//! или сообщение сайта «не найдено». Без него — [`ParseError`] (класс `mismatch`):
+//! сменившаяся вёрстка не должна выглядеть как «у судьи нет актов».
 
 use std::sync::LazyLock;
 
@@ -8,13 +13,19 @@ use scraper::{Html, Selector};
 use super::ParseError;
 use super::ajax::total_in_page;
 use super::links::{check_entity_page, entity_link};
-use super::results::{cards_in, has_next_page, landing_feed, sel};
-use super::text::inline_text;
+use super::results::{
+    card_items_present, card_list_present, cards_in, has_next_page, landing_feed, not_found_notice,
+    sel,
+};
+use super::text::{fold, inline_text};
 use crate::domain::ids::EntityKind;
 use crate::domain::{CourtPage, EntityLink, SearchPage, SearchPath, Section};
 
 static H1: LazyLock<Selector> = LazyLock::new(|| sel("h1"));
 static LINKS: LazyLock<Selector> = LazyLock::new(|| sel("a[href]"));
+/// Блок «Судебная практика» на странице суда: якорь `doc_list` и заголовок `h2`.
+static DOC_LIST_ANCHOR: LazyLock<Selector> = LazyLock::new(|| sel("a[name=\"doc_list\"]"));
+static H2: LazyLock<Selector> = LazyLock::new(|| sel("h2"));
 
 fn page_name(doc: &Html, what: &str) -> Result<String, ParseError> {
     doc.root_element()
@@ -37,12 +48,27 @@ pub fn parse_judge_page(section: Section, page: u32, html: &str) -> Result<Searc
             "вместо страницы судьи пришла лента свежих актов раздела",
         ));
     }
+    let cards = cards_in(section, root)?;
+    let has_next = has_next_page(root);
+    // Пункты без карточек — снятые с публикации акты: список есть, страница законна.
+    if cards.is_empty() && !card_items_present(root) {
+        if has_next {
+            return Err(ParseError::new(
+                "на странице судьи есть листание дальше, но нет карточек актов",
+            ));
+        }
+        if !card_list_present(root) && !not_found_notice(root) {
+            return Err(ParseError::new(
+                "на странице судьи нет ни списка актов (ul.results), ни сообщения «не найдено»",
+            ));
+        }
+    }
     Ok(SearchPage {
         section,
         page,
         total: total_in_page(root),
-        cards: cards_in(section, root)?,
-        has_next: has_next_page(root),
+        cards,
+        has_next,
         path: SearchPath::JudgePage,
         relaxed_fallback: false,
     })
@@ -76,11 +102,31 @@ pub fn parse_court_page(section: Section, html: &str) -> Result<CourtPage, Parse
             target,
         });
     }
+    let recent = cards_in(section, root)?;
+    // На странице суда `ul.results` — ещё и навигация и список судей (`li.wos`),
+    // поэтому список свежих актов проверяется, только если объявлен блок практики.
+    if recent.is_empty()
+        && practice_block(root)
+        && !card_list_present(root)
+        && !not_found_notice(root)
+    {
+        return Err(ParseError::new(
+            "на странице суда есть блок «Судебная практика», но нет списка актов",
+        ));
+    }
     Ok(CourtPage {
         name,
         judges,
-        recent: cards_in(section, root)?,
+        recent,
     })
+}
+
+/// Объявлен ли на странице суда блок свежих актов («Судебная практика»).
+fn practice_block(root: scraper::ElementRef<'_>) -> bool {
+    root.select(&DOC_LIST_ANCHOR).next().is_some()
+        || root
+            .select(&H2)
+            .any(|h| fold(&inline_text(h)).starts_with("судебная практика"))
 }
 
 #[cfg(test)]

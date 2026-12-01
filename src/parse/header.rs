@@ -4,6 +4,12 @@
 //! получает только текст акта. Каждое значение сопровождается дословной цитатой
 //! (точной подстрокой текста, не длиннее 200 символов). Неуверенно — пусто:
 //! два разных номера дела в шапке, две разные даты изготовления и т. п. дают `None`.
+//!
+//! Даты — только этого акта. Шапка апелляционного акта часто пересказывает
+//! реквизиты обжалуемого: «на решение … от 05.05.2025 (резолютивная часть объявлена
+//! 28.04.2025, мотивированное решение изготовлено 20.05.2025)». Ключевая фраза,
+//! перед которой в той же строке стоит ссылка на другой акт «<вид акта> … от <дата>»,
+//! не учитывается.
 
 use std::sync::LazyLock;
 
@@ -46,9 +52,25 @@ static COURT_COMPOSITION: LazyLock<Regex> = LazyLock::new(|| {
 static COURT_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:суд|суда|коллегия|президиум)\b").expect("regex"));
 
+/// «Резолютивная часть решения объявлена / оглашена / принята / вынесена / подписана /
+/// изготовлена …» — до даты. Ленивый промежуток берёт первый глагол в строке.
 static RESOLUTIVE_ANNOUNCED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)резолютивн[а-яё]*\s+част[а-яё]*[^.\n]{0,80}?\bобъявлен[а-яё]*[\p{Zs}\t]*[:\-–—]?[\p{Zs}\t]*",
+        r"(?i)резолютивн[а-яё]*\s+част[а-яё]*[^.\n]{0,80}?\b(?:объявлен|оглашен|принят|вынесен|подписан|изготовлен)[а-яё]*[\p{Zs}\t]*[:\-–—]?[\p{Zs}\t]*",
+    )
+    .expect("regex")
+});
+
+/// Признак фразы о полном тексте: фраза о резолютивной части через него не тянется
+/// («(резолютивная часть), мотивированное решение изготовлено …»).
+static FULL_TEXT_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)мотивированн|полн[а-яё]*\s+(?:объ?[её]м|текст)|окончательн").expect("regex")
+});
+
+/// Ссылка на другой акт с датой: «на решение Арбитражного суда … от 05.05.2025».
+static OTHER_ACT_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b(?:решени|определени|постановлени|приговор)[а-яё]*\b[^\n]{0,300}?\bот\s+[«"]?\d"#,
     )
     .expect("regex")
 });
@@ -93,12 +115,22 @@ pub fn extract_header(text: &str) -> Header {
         start: tail_start,
         end: text.len(),
     };
+    let mut date_resolutive = find_date_resolutive(&head, &tail);
+    let mut date_full = find_date_full(&head, &tail);
+    // Полный текст не изготавливается раньше объявления резолютивной части: одна
+    // из дат чужая, а какая — неизвестно.
+    if let (Some(r), Some(f)) = (&date_resolutive, &date_full)
+        && f.value < r.value
+    {
+        date_resolutive = None;
+        date_full = None;
+    }
     Header {
         court: find_court(head.as_str()),
         case_number: find_case_number(head.as_str()),
         act_kind: find_act_kind(head.as_str()),
-        date_resolutive: find_date_resolutive(&head, &tail),
-        date_full: find_date_full(&head, &tail),
+        date_resolutive,
+        date_full,
     }
 }
 
@@ -250,40 +282,91 @@ fn date_at(text: &str, pos: usize) -> Option<(NaiveDate, usize)> {
     Some((d.date, end + year_word))
 }
 
-/// Даты после ключевых фраз в участках текста. Разные даты — неуверенно, `None`.
-fn dated_phrase(regions: &[&Region<'_>], patterns: &[&Regex]) -> Option<Option<Quoted<NaiveDate>>> {
-    let mut found: Vec<(NaiveDate, &str)> = Vec::new();
+/// Ключевая фраза в участке текста: сам участок и границы совпадения.
+struct Phrase<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+}
+
+/// Стоит ли перед позицией `pos` в той же строке ссылка на другой акт с датой.
+fn refers_to_other_act(s: &str, pos: usize) -> bool {
+    let line_start = s[..pos].rfind('\n').map_or(0, |i| i + 1);
+    OTHER_ACT_REF.is_match(&s[line_start..pos])
+}
+
+/// Ключевые фразы этого акта в участках текста: без фраз из ссылки на другой акт
+/// и без отвергнутых `reject`.
+fn own_phrases<'a>(
+    regions: &[&Region<'a>],
+    patterns: &[&Regex],
+    reject: fn(&str) -> bool,
+) -> Vec<Phrase<'a>> {
+    let mut found = Vec::new();
     for region in regions {
         let s = region.as_str();
         for re in patterns {
             for m in re.find_iter(s) {
-                if let Some((date, end)) = date_at(s, m.end()) {
-                    found.push((date, &s[m.start()..end]));
+                if reject(m.as_str()) || refers_to_other_act(s, m.start()) {
+                    continue;
                 }
+                found.push(Phrase {
+                    text: s,
+                    start: m.start(),
+                    end: m.end(),
+                });
             }
         }
     }
+    found
+}
+
+/// Дата сразу после ключевых фраз. Ни одной даты или разные даты — неуверенно, `None`.
+fn phrase_date(phrases: &[Phrase<'_>]) -> Option<Quoted<NaiveDate>> {
+    let found: Vec<(NaiveDate, &str)> = phrases
+        .iter()
+        .filter_map(|p| {
+            let (date, end) = date_at(p.text, p.end)?;
+            Some((date, &p.text[p.start..end]))
+        })
+        .collect();
     let (first_date, first_quote) = *found.first()?;
-    Some(
-        found
-            .iter()
-            .all(|(d, _)| *d == first_date)
-            .then(|| quoted(first_date, first_quote)),
-    )
+    found
+        .iter()
+        .all(|(d, _)| *d == first_date)
+        .then(|| quoted(first_date, first_quote))
 }
 
 fn find_date_full(head: &Region<'_>, tail: &Region<'_>) -> Option<Quoted<NaiveDate>> {
-    dated_phrase(&[head, tail], &[&FULL_KEY_FIRST, &FULL_VERB_FIRST]).flatten()
+    phrase_date(&own_phrases(
+        &[head, tail],
+        &[&FULL_KEY_FIRST, &FULL_VERB_FIRST],
+        |_| false,
+    ))
 }
 
 fn find_date_resolutive(head: &Region<'_>, tail: &Region<'_>) -> Option<Quoted<NaiveDate>> {
-    // «Резолютивная часть … объявлена DATE» (арбитраж); найдено, но неоднозначно — пусто.
-    if let Some(announced) = dated_phrase(&[head, tail], &[&RESOLUTIVE_ANNOUNCED]) {
-        return announced;
+    // «Резолютивная часть … объявлена DATE»: если такая фраза этого акта есть, дата —
+    // только из неё; без даты сразу после глагола или с разными датами — пусто, а не
+    // первая дата шапки (у арбитража это дата полного текста).
+    let phrases = own_phrases(&[head, tail], &[&RESOLUTIVE_ANNOUNCED], |m| {
+        FULL_TEXT_KEY.is_match(m)
+    });
+    if !phrases.is_empty() {
+        return phrase_date(&phrases);
     }
-    // Иначе — первая дата шапки, кроме дат других документов и сроков («договор от …»).
+    // Иначе — первая дата шапки, кроме дат других документов и сроков («договор от …»),
+    // дат в строке после ссылки на другой акт («на решение … от …») и дат сразу после
+    // фразы о полном тексте («мотивированное решение изготовлено …»).
     let s = head.as_str();
+    let full_text_dates: Vec<usize> = [&*FULL_KEY_FIRST, &*FULL_VERB_FIRST]
+        .iter()
+        .flat_map(|re| re.find_iter(s).map(|m| m.end()))
+        .collect();
     find_dates(s).into_iter().find_map(|d| {
+        if full_text_dates.contains(&d.start) || refers_to_other_act(s, d.start) {
+            return None;
+        }
         let before =
             s[..d.start].trim_end_matches(|c: char| c.is_whitespace() || c == '«' || c == '"');
         let word = before
@@ -375,6 +458,116 @@ mod tests {
             f.quote,
             "Полный текст решения изготовлен 17 декабря 2025 года"
         );
+    }
+
+    #[test]
+    fn resolutive_verbs() {
+        let base = "АРБИТРАЖНЫЙ СУД СВЕРДЛОВСКОЙ ОБЛАСТИ\nР Е Ш Е Н И Е\n\
+                    17 декабря 2025 года Дело №А60-5533/2025\n\
+                    Резолютивная часть решения объявлена 10 декабря 2025 года\n\
+                    Полный текст решения изготовлен 17 декабря 2025 года.\n\
+                    УСТАНОВИЛ:\nтекст\nР Е Ш И Л:\nиск удовлетворить";
+        for verb in [
+            "оглашена",
+            "принята",
+            "вынесена",
+            "подписана",
+            "изготовлена",
+        ] {
+            let t = base.replace("объявлена", verb);
+            let h = extract_header(&t);
+            let r = h.date_resolutive.unwrap_or_else(|| panic!("{verb}"));
+            assert_eq!(r.value, ymd(2025, 12, 10), "{verb}");
+            assert_eq!(
+                r.quote,
+                format!("Резолютивная часть решения {verb} 10 декабря 2025 года")
+            );
+            assert_eq!(h.date_full.unwrap().value, ymd(2025, 12, 17), "{verb}");
+        }
+        // Фраза о резолютивной части есть, но дата не сразу после неё: не подменять
+        // её первой датой шапки (это дата изготовления полного текста).
+        let t = base.replace(
+            "объявлена 10 декабря 2025 года",
+            "принята путем подписания 10.12.2025",
+        );
+        let h = extract_header(&t);
+        assert_eq!(h.date_resolutive, None);
+        assert_eq!(h.date_full.unwrap().value, ymd(2025, 12, 17));
+        // Резолютивная часть в общей юрисдикции — в концовке.
+        let t = "Дело № 2-1/2025\nРЕШЕНИЕ\nИменем Российской Федерации\n17 декабря 2025 года г. Москва\n\
+                 УСТАНОВИЛ:\nтекст\nРЕШИЛ:\nиск удовлетворить.\n\
+                 Резолютивная часть решения оглашена 10 декабря 2025 года.\n\
+                 Мотивированное решение изготовлено 17 декабря 2025 года.";
+        let h = extract_header(t);
+        assert_eq!(h.date_resolutive.unwrap().value, ymd(2025, 12, 10));
+        assert_eq!(h.date_full.unwrap().value, ymd(2025, 12, 17));
+        // «(резолютивная часть), мотивированное решение изготовлено …» — дата полного текста.
+        let t = "РЕШЕНИЕ\nРезолютивная часть решения, мотивированное решение изготовлено 17.12.2025\nУСТАНОВИЛ:";
+        let h = extract_header(t);
+        assert_eq!(h.date_full.unwrap().value, ymd(2025, 12, 17));
+        assert_ne!(
+            h.date_resolutive.map(|r| r.value),
+            Some(ymd(2025, 12, 17)),
+            "дата полного текста — не дата резолютивной части"
+        );
+        // Отдельный акт «РЕЗОЛЮТИВНАЯ ЧАСТЬ РЕШЕНИЯ» без глагола сохраняет дату шапки.
+        let t =
+            "РЕЗОЛЮТИВНАЯ ЧАСТЬ РЕШЕНИЯ\n10 декабря 2025 года г. Москва\nРЕШИЛ:\nиск удовлетворить";
+        assert_eq!(
+            extract_header(t).date_resolutive.unwrap().value,
+            ymd(2025, 12, 10)
+        );
+    }
+
+    #[test]
+    fn dates_of_appealed_act_are_not_this_acts() {
+        // Апелляция по делу упрощённого производства: в шапке — реквизиты обжалуемого решения.
+        let t = "ДЕВЯТЫЙ АРБИТРАЖНЫЙ АПЕЛЛЯЦИОННЫЙ СУД\nПОСТАНОВЛЕНИЕ\n№ 09АП-1234/2026\nг. Москва\n\
+                 20 января 2026 года Дело № А40-1111/2025\n\
+                 Девятый арбитражный апелляционный суд в составе судьи Иванова И.И., рассмотрев без вызова \
+                 сторон апелляционную жалобу ООО «Ромашка» на решение Арбитражного суда г. Москвы \
+                 от 05.05.2025 (резолютивная часть объявлена 28.04.2025, мотивированное решение \
+                 изготовлено 20.05.2025) по делу № А40-1111/2025, рассмотренному в порядке \
+                 упрощенного производства,\nУСТАНОВИЛ:\nтекст\nПОСТАНОВИЛ:\nрешение оставить без изменения.";
+        let h = extract_header(t);
+        assert_eq!(h.date_full, None);
+        let r = h.date_resolutive.unwrap();
+        assert_eq!(r.value, ymd(2026, 1, 20), "дата шапки этого акта");
+        // Без «объявлена» и без своей даты в шапке.
+        let t2 = t.replace("20 января 2026 года Дело", "Дело").replace(
+            "(резолютивная часть объявлена 28.04.2025, ",
+            "(резолютивная часть), ",
+        );
+        let h = extract_header(&t2);
+        assert_eq!(h.date_full, None);
+        assert_eq!(h.date_resolutive, None);
+        // Общая юрисдикция: «на решение … от …, мотивированное решение составлено …».
+        let t = "Судья Петров П.П. Дело № 33-1/2026\nАПЕЛЛЯЦИОННОЕ ОПРЕДЕЛЕНИЕ\n\
+                 судебная коллегия рассмотрела апелляционную жалобу на решение Московского районного \
+                 суда от 05 мая 2025 года, мотивированное решение составлено 20 мая 2025 года,\n\
+                 УСТАНОВИЛА:\nтекст";
+        let h = extract_header(t);
+        assert_eq!(h.date_full, None);
+        assert_eq!(h.date_resolutive, None);
+        // Свои реквизиты и реквизиты обжалуемого акта вместе: свои не теряются.
+        let t = "ДЕВЯТЫЙ АРБИТРАЖНЫЙ АПЕЛЛЯЦИОННЫЙ СУД\nПОСТАНОВЛЕНИЕ\n\
+                 Резолютивная часть постановления объявлена 14 января 2026 года\n\
+                 Постановление изготовлено в полном объеме 21 января 2026 года\n\
+                 рассмотрев апелляционную жалобу на решение Арбитражного суда г. Москвы от 05.05.2025 \
+                 (резолютивная часть объявлена 28.04.2025, мотивированное решение изготовлено 20.05.2025),\n\
+                 УСТАНОВИЛ:\nтекст";
+        let h = extract_header(t);
+        assert_eq!(h.date_resolutive.unwrap().value, ymd(2026, 1, 14));
+        assert_eq!(h.date_full.unwrap().value, ymd(2026, 1, 21));
+    }
+
+    #[test]
+    fn full_date_before_resolutive_is_uncertain() {
+        let t = "РЕШЕНИЕ\n20 января 2026 года г. Москва\nУСТАНОВИЛ:\nтекст\nРЕШИЛ:\nитог\n\
+                 Мотивированное решение изготовлено 10.01.2026";
+        let h = extract_header(t);
+        assert_eq!(h.date_resolutive, None);
+        assert_eq!(h.date_full, None);
     }
 
     #[test]
