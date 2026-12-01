@@ -78,6 +78,7 @@ async fn find(
     }
     let mut notes: Vec<String> = Vec::new();
     let mut courts: Vec<CourtCandidate> = Vec::new();
+    let mut directory_read = true;
     match inner
         .store
         .find_courts(input.section, &name, DIRECTORY_LIMIT)
@@ -100,6 +101,7 @@ async fn find(
         }
         Err(e) => {
             tracing::warn!(error = %e, "справочник судов не прочитан");
+            directory_read = false;
             notes.push(
                 "справочник судов сервера не прочитан; названия взяты только из выдачи sudact."
                     .to_string(),
@@ -112,9 +114,12 @@ async fn find(
     }
     courts.truncate(MAX_COURTS);
     if courts.is_empty() {
-        notes.push(
-            "суд с такими словами в названии не встретился ни в справочнике сервера, ни в выдаче sudact; проверьте написание или передайте меньшую часть названия.".to_string(),
-        );
+        notes.push(if directory_read {
+            "суд с такими словами в названии не встретился ни в справочнике сервера, ни в выдаче sudact; проверьте написание или передайте меньшую часть названия.".to_string()
+        } else {
+            // Справочник не прочитан: о нём ничего утверждать нельзя.
+            "суд с такими словами в названии не встретился в выдаче sudact; справочник сервера не прочитан — повторите вызов позже или передайте меньшую часть названия.".to_string()
+        });
     }
     Ok(FindCourtOutput { courts, notes })
 }
@@ -174,7 +179,6 @@ async fn site(
     // (раздел, название, встреч в выдаче) в порядке первой встречи
     let mut found: Vec<(Section, String, u64)> = Vec::new();
     let mut sightings: Vec<(Section, CourtSighting)> = Vec::new();
-    let queried = collected.len();
     for c in collected {
         if let Some(e) = c.error {
             errors.push((c.section, e));
@@ -197,10 +201,12 @@ async fn site(
             }
         }
     }
-    if errors.len() == queried
-        && courts.is_empty()
+    if courts.is_empty()
+        && found.is_empty()
         && let Some((_, e)) = errors.first()
     {
+        // Сбой раздела нельзя выдать за «суд не найден»: суд мог быть именно
+        // в разделе, который не ответил.
         return Err(e.clone());
     }
     for (s, e) in &errors {

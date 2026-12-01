@@ -3,27 +3,46 @@
 mod services_common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use services_common::*;
-use sudact_mcp::api::{FindCaseInput, MatchedBy, Scope};
+use sudact_mcp::api::{FindCaseInput, FindCaseOutput, MatchedBy, Scope};
 use sudact_mcp::assets::Profile;
-use sudact_mcp::domain::{ErrorCode, Section, UpstreamError};
+use sudact_mcp::domain::{Card, ErrorCode, Section, UpstreamError};
+use sudact_mcp::services::ServicesConfig;
 
 const CASE: &str = "А60-5533/2025";
 const ACT: &str = "Xvp5mILFKRHb";
 const FIRST: &str = "FirstInst01";
 const COURT: &str = "Семнадцатый арбитражный апелляционный суд";
 
+const OTHER: &str = "zhUOWuBZl5Zg";
+
 /// Арбитраж отдаёт эталонную выдачу по номеру дела, остальные разделы пусты.
 /// У акта апелляции в блоке документов дела — решение первой инстанции.
 fn fake(case_in_header: &str) -> Arc<FakeUpstream> {
-    let fake = FakeUpstream::new(|r| {
+    fake_with(Some(case_in_header), false)
+}
+
+/// Как [`fake`]; `blank` — у карточки акта апелляции пустой фрагмент, и номер
+/// дела виден только в шапке текста (заголовок арбитражного акта без номера).
+fn fake_with(case_in_header: Option<&str>, blank: bool) -> Arc<FakeUpstream> {
+    let fake = FakeUpstream::new(move |r| {
         Ok(match r.section {
-            Section::Arbitral => fixture_page(
-                Section::Arbitral,
-                r.page,
-                "doc_ajax_arbitral_case_number.json",
-            ),
+            Section::Arbitral => {
+                let mut p = fixture_page(
+                    Section::Arbitral,
+                    r.page,
+                    "doc_ajax_arbitral_case_number.json",
+                );
+                if blank {
+                    for c in p.cards.iter_mut().filter(|c| c.doc_id.as_str() == ACT) {
+                        c.snippet.clear();
+                        c.case_number = None;
+                    }
+                }
+                p
+            }
             s => empty(s, r.page),
         })
     });
@@ -32,7 +51,7 @@ fn fake(case_in_header: &str) -> Arc<FakeUpstream> {
         ACT,
         "Определение от 16 декабря 2025 г. 17 ААС",
         header_with(
-            Some(case_in_header),
+            case_in_header,
             Some(ymd(2025, 12, 10)),
             Some(ymd(2025, 12, 17)),
             Some(COURT),
@@ -44,6 +63,27 @@ fn fake(case_in_header: &str) -> Arc<FakeUpstream> {
         )],
     ));
     fake
+}
+
+/// Арбитражная выдача из заданных карточек; остальные разделы пусты.
+fn fake_cards(cards: Vec<Card>) -> Arc<FakeUpstream> {
+    FakeUpstream::new(move |r| {
+        Ok(match r.section {
+            Section::Arbitral => {
+                let mut p = page(Section::Arbitral, r.page, 0, cards.len() as u64, false);
+                p.cards = cards.clone();
+                p
+            }
+            s => empty(s, r.page),
+        })
+    })
+}
+
+fn similar_ids(out: &FindCaseOutput) -> Vec<&str> {
+    out.similar_numbers
+        .iter()
+        .map(|c| c.doc_id.as_str())
+        .collect()
 }
 
 fn input(case_number: &str) -> FindCaseInput {
@@ -312,4 +352,288 @@ async fn companion_hint_in_casuslegal_profile() {
     let h = out.companion_hint.expect("подсказка");
     assert_eq!(h.tool, "casuslegal_search_practice");
     assert_eq!(h.arguments["query"], "2-12729/2025");
+}
+
+#[tokio::test]
+async fn number_only_in_header_is_found() {
+    // Заголовок арбитражного акта без номера, фрагмент пуст: номер дела есть
+    // только в шапке. Такой акт — акт дела (architecture.md, 8.5), а не
+    // «похожий номер».
+    let fake = fake_with(Some(CASE), true);
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert_eq!(out.status, "found");
+    let act = out
+        .acts
+        .iter()
+        .find(|a| a.card.doc_id.as_str() == ACT)
+        .expect("акт дела");
+    assert_eq!(act.matched_by, MatchedBy::Header);
+    assert!(act.header.is_some());
+    // Блок документов дела у такого акта тоже учитывается.
+    assert!(out.acts.iter().any(|a| a.card.doc_id.as_str() == FIRST));
+    // Карточка с номером другого дела не читается.
+    assert_eq!(similar_ids(&out), vec![OTHER]);
+    assert_eq!(fake.decision_refs().len(), 1);
+    assert!(!out.notes.iter().any(|n| n.contains("в sudact не найден")));
+
+    // С реквизитами — сверка по шапке.
+    let fake = fake_with(Some(CASE), true);
+    let out = services(&fake, Profile::None)
+        .find_case(
+            FindCaseInput {
+                date: Some("17.12.2025".into()),
+                court: Some(COURT.into()),
+                ..input(CASE)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let act = out
+        .acts
+        .iter()
+        .find(|a| a.card.doc_id.as_str() == ACT)
+        .unwrap();
+    assert_eq!(act.matched_by, MatchedBy::Header);
+    assert_eq!(act.requisite_match, Some(true));
+}
+
+#[tokio::test]
+async fn number_only_in_head_text_is_found() {
+    // Шапка без распознанного номера, но строка шапки называет номер дела.
+    let fake = fake_with(None, true);
+    let mut d = decision(
+        Section::Arbitral,
+        ACT,
+        "Определение от 16 декабря 2025 г. 17 ААС",
+        header_with(None, None, None, None),
+        Vec::new(),
+    );
+    d.text = format!("17 декабря 2025 года Дело № {CASE}\nУСТАНОВИЛ:\nописание");
+    d.parts = sudact_mcp::parse::mark_parts(&d.text);
+    fake.with_decision(d);
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert_eq!(out.status, "found");
+    assert_eq!(out.acts.len(), 1);
+    assert_eq!(out.acts[0].matched_by, MatchedBy::Header);
+}
+
+#[tokio::test]
+async fn header_of_unnumbered_card_with_other_number_is_similar() {
+    // Прочитанная шапка показала другое дело: акт — среди похожих номеров,
+    // ответ — строгое «в sudact не найден» (непроверенных карточек нет).
+    let fake = fake_with(Some("А60-9999/2025"), true);
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert_eq!(out.status, "not_found");
+    assert!(out.acts.is_empty());
+    assert_eq!(out.notes, vec!["в sudact не найден".to_string()]);
+    let similar = similar_ids(&out);
+    assert!(similar.contains(&ACT) && similar.contains(&OTHER));
+    assert!(!similar.contains(&FIRST));
+}
+
+#[tokio::test]
+async fn unchecked_unnumbered_card_is_not_bare_not_found() {
+    // Шапку карточки без номера прочитать не удалось: голое «не найден»
+    // выдало бы непроверенный акт за отсутствие дела.
+    let fake = fake_with(Some(CASE), true);
+    fake.with_decision_error(
+        Section::Arbitral,
+        ACT,
+        UpstreamError::Unavailable {
+            reason: "HTTP 502".into(),
+            retry_after: None,
+        },
+    );
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert_eq!(out.status, "not_found");
+    assert!(out.acts.is_empty());
+    assert_eq!(out.notes[0], "в sudact не найден");
+    assert!(out.notes.len() > 1, "{:?}", out.notes);
+    assert!(
+        out.notes[1].contains(ACT) && out.notes[1].contains("не проверен"),
+        "{:?}",
+        out.notes
+    );
+    assert!(similar_ids(&out).contains(&ACT));
+}
+
+#[tokio::test]
+async fn unnumbered_card_past_deadline_is_unchecked() {
+    // Срок ответа исчерпан до чтения шапок: карточка без номера не проверена,
+    // и это сказано рядом с «не найден».
+    let fake = fake_with(Some(CASE), true);
+    let cfg = ServicesConfig {
+        deadline: Duration::ZERO,
+        ..config(Profile::None)
+    };
+    let out = services_with(&fake, cfg, memory_store())
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert!(fake.decision_refs().is_empty());
+    assert_eq!(out.status, "not_found");
+    assert_eq!(out.notes[0], "в sudact не найден");
+    assert!(out.notes[1].contains(ACT), "{:?}", out.notes);
+    assert!(
+        out.notes.iter().any(|n| n.contains("не осталось времени")),
+        "{:?}",
+        out.notes
+    );
+}
+
+#[tokio::test]
+async fn unnumbered_cards_are_read_within_budget() {
+    // Шесть карточек без номера: шапки читаются в пределах бюджета, остальные
+    // названы непроверенными.
+    let ids = [
+        "NoNum0000001",
+        "NoNum0000002",
+        "NoNum0000003",
+        "NoNum0000004",
+        "NoNum0000005",
+        "NoNum0000006",
+    ];
+    let cards = ids
+        .iter()
+        .map(|d| {
+            card(
+                Section::Arbitral,
+                d,
+                "Определение от 16 декабря 2025 г. 17 ААС",
+                "",
+            )
+        })
+        .collect();
+    let fake = fake_cards(cards);
+    for d in ids {
+        fake.with_decision(decision(
+            Section::Arbitral,
+            d,
+            "Определение",
+            header_with(Some("А60-1/2025"), None, None, None),
+            Vec::new(),
+        ));
+    }
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    let reads = fake.decision_refs().len();
+    assert!((1..ids.len()).contains(&reads), "прочитано {reads}");
+    assert_eq!(out.status, "not_found");
+    assert_eq!(out.similar_numbers.len(), ids.len());
+    assert_eq!(out.notes[0], "в sudact не найден");
+    let unchecked = &out.notes[1];
+    let listed = ids.iter().filter(|d| unchecked.contains(*d)).count();
+    assert_eq!(listed, ids.len() - reads, "{unchecked}");
+}
+
+#[tokio::test]
+async fn arbitral_number_spellings_match_the_same_case() {
+    let title = "Решение от 1 октября 2019 г. по делу № А40-251346/2019";
+    let mut c = card(Section::Arbitral, "Moscow000001", title, "");
+    c.case_number = Some("А40-251346/2019".into());
+    // Тот же номер: двузначный год, суффикс судьи и регистрационный номер.
+    for asked in [
+        "А40-251346/2019",
+        "А40-251346/19",
+        "A40-251346/2019-45-1234",
+        "А40-251346/19-45-1234",
+        "А40-251346/19-71-123Б",
+    ] {
+        let fake = fake_cards(vec![c.clone()]);
+        let out = services(&fake, Profile::None)
+            .find_case(input(asked), token())
+            .await
+            .unwrap();
+        assert_eq!(out.status, "found", "{asked}");
+        assert_eq!(out.acts[0].matched_by, MatchedBy::Title, "{asked}");
+    }
+    // Другие дела не совпадают: другой год, другой номер, другой суд.
+    for asked in [
+        "А40-251346/2018",
+        "А40-251346/18",
+        "А40-251346/18-45-1234",
+        "А40-25134/2019",
+        "А41-251346/2019",
+    ] {
+        let fake = fake_cards(vec![c.clone()]);
+        let out = services(&fake, Profile::None)
+            .find_case(input(asked), token())
+            .await
+            .unwrap();
+        assert_eq!(out.status, "not_found", "{asked}");
+        assert_eq!(similar_ids(&out), vec!["Moscow000001"], "{asked}");
+        assert!(fake.decision_refs().is_empty(), "{asked}");
+    }
+
+    // Номер с суффиксом во фрагменте совпадает с тем же номером в запросе.
+    let c = card(
+        Section::Arbitral,
+        "Moscow000002",
+        "Определение от 2 октября 2019 г. АС города Москвы",
+        "Дело № А40-251346/19-45-1234 рассмотрев",
+    );
+    let fake = fake_cards(vec![c]);
+    let out = services(&fake, Profile::None)
+        .find_case(input("А40-251346/19-45-1234"), token())
+        .await
+        .unwrap();
+    assert_eq!(out.status, "found");
+    assert_eq!(out.acts[0].matched_by, MatchedBy::Snippet);
+}
+
+#[tokio::test]
+async fn header_with_short_year_and_suffix_keeps_the_act() {
+    // Шапка пишет номер с двузначным годом и суффиксом — это то же дело.
+    let fake = fake("А60-5533/25-45-1234");
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert_eq!(out.status, "found");
+    assert!(out.acts.iter().any(|a| a.card.doc_id.as_str() == ACT));
+    assert!(!similar_ids(&out).contains(&ACT));
+}
+
+#[tokio::test]
+async fn general_jurisdiction_numbers_are_not_folded() {
+    // У номеров общей юрисдикции группы после косой черты — не обязательно
+    // год: «05-0300/15/2026» и «05-0300/2015/2026» — разные номера.
+    let mut c = card(
+        Section::Magistrate,
+        "MagNum000001",
+        "Постановление № 05-0300/2015/2026",
+        "",
+    );
+    c.case_number = Some("05-0300/2015/2026".into());
+    let fake = FakeUpstream::new(move |r| {
+        Ok(match r.section {
+            Section::Magistrate => {
+                let mut p = page(Section::Magistrate, r.page, 0, 1, false);
+                p.cards = vec![c.clone()];
+                p
+            }
+            s => empty(s, r.page),
+        })
+    });
+    let out = services(&fake, Profile::None)
+        .find_case(input("05-0300/15/2026"), token())
+        .await
+        .unwrap();
+    assert_eq!(out.status, "not_found");
+    assert_eq!(similar_ids(&out), vec!["MagNum000001"]);
 }

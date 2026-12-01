@@ -445,9 +445,10 @@ pub(crate) async fn collect_pages(
             break;
         }
     }
-    let failed_at_start =
-        (out.error.is_some() || out.stopped) && out.cards.is_empty() && spec.start == Pos::FIRST;
-    out.next = if exhausted || pos.page > MAX_PAGE || failed_at_start {
+    // Раздел, листание которого оборвал сбой или срок (в том числе на первой
+    // странице), остаётся в продолжении со своей позиции: `None` — только
+    // когда сайт сам показал конец выдачи.
+    out.next = if exhausted || pos.page > MAX_PAGE {
         None
     } else {
         Some(pos)

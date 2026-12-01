@@ -198,6 +198,89 @@ async fn find_court_validation_and_area() {
     assert_eq!(e.code, ErrorCode::UpstreamTimeout);
 }
 
+#[tokio::test]
+async fn find_court_partial_failure_is_not_not_found() {
+    // Пусто в общей юрисдикции, сбой в арбитраже: суда могло не оказаться
+    // именно из-за сбоя — это ошибка, а не «не найден, проверьте написание».
+    let fake = FakeUpstream::new(|r| match r.section {
+        Section::Arbitral => Err(UpstreamError::Unavailable {
+            reason: "HTTP 502".into(),
+            retry_after: None,
+        }),
+        s => Ok(empty(s, r.page)),
+    });
+    let e = services(&fake, Profile::None)
+        .find_court(
+            FindCourtInput {
+                name: "Арбитражный суд Свердловской области".into(),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::UpstreamUnavailable);
+
+    // Суд найден в рабочем разделе — список с примечанием о сбое другого.
+    let fake = FakeUpstream::new(|r| match r.section {
+        Section::Arbitral => Err(UpstreamError::Unavailable {
+            reason: "HTTP 502".into(),
+            retry_after: None,
+        }),
+        Section::Regular => Ok(court_page(r.section, r.page)),
+        s => Ok(empty(s, r.page)),
+    });
+    let out = services(&fake, Profile::None)
+        .find_court(
+            FindCourtInput {
+                name: "никулинский".into(),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.courts.len(), 1);
+    assert!(out.notes.iter().any(|n| n.contains("раздел arbitral")));
+    assert!(out.notes.iter().all(|n| !n.contains("проверьте написание")));
+}
+
+#[tokio::test]
+async fn find_court_unread_directory_is_not_claimed_empty() {
+    // Справочник не прочитан, выдача пуста: о справочнике ничего не утверждаем.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sudact.db");
+    let store = sudact_mcp::store::Store::open(Some(&path), Default::default()).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE courts;")
+        .unwrap();
+    let fake = FakeUpstream::empty();
+    let out = services_with(&fake, config(Profile::None), store)
+        .find_court(
+            FindCourtInput {
+                name: "Никулинский".into(),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(out.courts.is_empty());
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("справочник судов сервера не прочитан"))
+    );
+    assert!(
+        out.notes
+            .iter()
+            .all(|n| !n.contains("ни в справочнике сервера")),
+        "{:?}",
+        out.notes
+    );
+}
+
 // ---------------------------------------------------------------- list_filters
 
 #[test]
