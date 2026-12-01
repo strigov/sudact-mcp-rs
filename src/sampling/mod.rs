@@ -427,6 +427,7 @@ fn status_output(rec: &JobRecord, with_report: bool) -> SampleStatusOutput {
         },
         error: parse_json(&rec.error_json),
         notes,
+        truncated: false,
     }
 }
 

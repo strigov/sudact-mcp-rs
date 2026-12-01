@@ -361,6 +361,7 @@ fn sample_status_output(parts: Vec<PartReport>) -> SampleStatusOutput {
         }),
         error: None,
         notes: vec![],
+        truncated: false,
     }
 }
 
@@ -437,6 +438,7 @@ fn small_outputs_render() {
     let courts = FindCourtOutput {
         courts: vec![],
         notes: vec![],
+        truncated: false,
     };
     assert_eq!(courts.render(), "Суды по запросу не найдены.");
 }

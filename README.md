@@ -60,10 +60,10 @@ sudact-mcp-rs doctor
 |---|---|
 | `serve --transport stdio\|http` | MCP-сервер |
 | `search`, `get` | Поиск и чтение акта из командной строки |
-| `doctor [--record]` | Канарейка: известный поиск и известный акт на живом сайте |
+| `doctor [--record]` | Канарейка: известный поиск и известный акт на живом сайте; `--record` требует `--data-dir` |
 | `build-dicts` | Пересборка справочников фильтров с форм разделов сайта |
 | `capture-fixtures --out DIR` | Снятие эталонных страниц (только открытые адреса) |
-| `jobs list\|cancel\|delete` | Задания сбора выборки |
+| `jobs list\|cancel\|delete` | Задания сбора выборки (нужен `--data-dir` сервера) |
 | `hash-token` | SHA-256 токена для `SUDACT_TOKEN_HASHES` |
 
 Настройки — флагами или переменными окружения (`sudact-mcp-rs --help`, `docs/operations.md`, раздел 6).

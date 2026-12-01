@@ -477,9 +477,18 @@ impl SudactClient {
             addr: Addr::Fixed(inner.urls.autocomplete(section, kind, term, extra)),
             headers: xhr_headers(None),
         };
-        inner
+        // Адрес автодополнения строит сервер: 404 здесь — смена схемы сайта,
+        // а не «нет такой страницы» (как и у адреса поиска).
+        match inner
             .exchange(&call, prio, cancel, ticket.pass, |body| (body, None))
             .await
+        {
+            Err(UpstreamError::NotFound) => Err(inner.fail(UpstreamError::Unavailable {
+                reason: "адрес автодополнения sudact ответил HTTP 404".to_string(),
+                retry_after: None,
+            })),
+            other => other,
+        }
     }
 
     /// Сбой разбора страницы, полученной через [`Self::fetch_html`] или

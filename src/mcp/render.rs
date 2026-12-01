@@ -847,6 +847,7 @@ impl Render for FindCourtOutput {
             if o.courts.pop().is_none() {
                 return false;
             }
+            o.truncated = true;
             o.notes[note] = format!(
                 "ответ усечён: показаны {} судов из {total}; чтобы увидеть остальные, уточните name или сузьте section либо area.",
                 o.courts.len()
@@ -1243,6 +1244,7 @@ impl Render for SampleStatusOutput {
                 return false;
             }
             let shown = r.parts.len();
+            o.truncated = true;
             o.notes[note] = format!(
                 "ответ усечён: в таблице частей показаны первые {shown} из {total}; итоги, охват и веса посчитаны по всем частям. \
                  Остальные части в ответ не помещаются: часть и вес каждой отобранной строки есть в sudact_sample_rows (поля part и weight), \

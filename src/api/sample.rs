@@ -281,6 +281,9 @@ pub struct SampleStatusOutput {
     pub error: Option<ToolError>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Ответ усечён по потолку размера (таблица частей отчёта неполная).
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Параметры `sudact_sample_rows`.

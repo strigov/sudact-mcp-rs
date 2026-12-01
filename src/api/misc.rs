@@ -50,6 +50,9 @@ pub struct FindCourtOutput {
     pub courts: Vec<CourtCandidate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Ответ усечён по потолку размера.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Параметры `sudact_list_filters`.

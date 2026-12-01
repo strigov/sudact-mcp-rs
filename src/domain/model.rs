@@ -9,7 +9,7 @@ use super::section::Section;
 
 /// Версия разбора. Увеличивается при любом изменении функций `parse::*`,
 /// влияющем на результат: акты из кэша после этого перечитываются (architecture.md, 6).
-pub const PARSER_VERSION: u32 = 1;
+pub const PARSER_VERSION: u32 = 2;
 
 /// Число найденного по запросу. «Более 100 000» — нижняя граница, а не точное число.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

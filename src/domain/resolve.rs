@@ -100,6 +100,20 @@ pub fn parse_date_range(
     Ok(r)
 }
 
+/// Предел длины текстового фильтра в символах. Длиннее — ошибка до запроса к
+/// сайту: слишком длинный адрес сайт отвергает (414), а поиск буквальный и
+/// длинным текстом всё равно ничего не находит.
+pub const MAX_FILTER_CHARS: usize = 300;
+
+fn check_len(name: &str, v: &Option<String>) -> Result<(), ToolError> {
+    match v {
+        Some(s) if s.chars().count() > MAX_FILTER_CHARS => Err(ToolError::invalid(format!(
+            "{name}: не длиннее {MAX_FILTER_CHARS} символов; поиск sudact буквальный — 2–4 слова."
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Строит запрос раздела. Раздел должен поддерживать все заданные фильтры —
 /// проверка `unsupported_in` делается до вызова. Неизвестный регион или
 /// инстанция → `unknown_filter_value` со списком близких значений.
@@ -108,6 +122,17 @@ pub fn resolve_filters(
     raw: &RawFilters,
     dicts: &Dicts,
 ) -> Result<SiteQuery, ToolError> {
+    for (name, v) in [
+        ("query", &raw.query),
+        ("case_number", &raw.case_number),
+        ("article", &raw.article),
+        ("area", &raw.area),
+        ("court", &raw.court),
+        ("judge", &raw.judge),
+        ("instance", &raw.instance),
+    ] {
+        check_len(name, v)?;
+    }
     let dates = parse_date_range(&raw.date_from, &raw.date_to)?;
     let area = match clean(&raw.area) {
         None => None,
@@ -205,6 +230,16 @@ mod tests {
         let e = resolve_filters(Section::Regular, &r, Dicts::embedded()).unwrap_err();
         assert_eq!(e.code, ErrorCode::UnknownFilterValue);
         assert!(!e.suggestions.is_empty());
+    }
+
+    #[test]
+    fn overlong_filters_rejected() {
+        let r = RawFilters {
+            query: Some("а".repeat(MAX_FILTER_CHARS + 1)),
+            ..Default::default()
+        };
+        let e = resolve_filters(Section::Regular, &r, Dicts::embedded()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
     }
 
     #[test]

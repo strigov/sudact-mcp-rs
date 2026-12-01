@@ -121,7 +121,11 @@ async fn find(
             "суд с такими словами в названии не встретился в выдаче sudact; справочник сервера не прочитан — повторите вызов позже или передайте меньшую часть названия.".to_string()
         });
     }
-    Ok(FindCourtOutput { courts, notes })
+    Ok(FindCourtOutput {
+        courts,
+        notes,
+        truncated: false,
+    })
 }
 
 /// Подбор по выдаче sudact: одна страница на раздел, запрос — название суда.
