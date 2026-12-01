@@ -1,0 +1,502 @@
+//! Команды командной строки: `serve`, `search`, `get`, `build-dicts`,
+//! `capture-fixtures`, `doctor`, `jobs`, `hash-token`.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+use chrono::Utc;
+use rmcp::ServiceExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::api::{CanaryRecord, DecisionInput, Scope, SearchInput, View};
+use crate::app::{App, tool_names};
+use crate::assets::Profile;
+use crate::config::{
+    BuildDictsArgs, CaptureArgs, Cli, Command, DoctorArgs, GetArgs, HashTokenArgs, JobsAction,
+    JobsArgs, SearchArgs, ServeArgs, ToolGroup, Transport,
+};
+use crate::domain::{
+    Dicts, DocId, DocRef, EntityId, EntityKind, EntityRef, PARSER_VERSION, Priority, SearchRequest,
+    Section, SiteQuery,
+};
+use crate::http::{self, BearerCheck, HttpConfig, ReadyReport};
+use crate::mcp::render::Render;
+use crate::mcp::{McpConfig, SudactMcp, profile_from_arg};
+use crate::parse;
+use crate::upstream::{AutocompleteKind, PageTarget, SudactClient};
+
+/// Точка входа после разбора аргументов.
+pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    match cli.command {
+        Command::Serve(a) => serve(&cli.global, a).await,
+        Command::Search(a) => search(&cli.global, a).await,
+        Command::Get(a) => get(&cli.global, a).await,
+        Command::BuildDicts(a) => build_dicts(&cli.global, a).await,
+        Command::CaptureFixtures(a) => capture(&cli.global, a).await,
+        Command::Doctor(a) => doctor(&cli.global, a).await,
+        Command::Jobs(a) => jobs(&cli.global, a).await,
+        Command::HashToken(a) => hash_token(a),
+    }
+}
+
+fn all_groups() -> Vec<ToolGroup> {
+    vec![ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service]
+}
+
+async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()> {
+    let profile: Profile = profile_from_arg(a.profile);
+    let app = App::build(g, profile, tool_names(&a.tools)).await?;
+    app.spawn_background();
+
+    let instructions_override = match &a.instructions_file {
+        Some(p) => Some(
+            std::fs::read_to_string(p)
+                .with_context(|| format!("не прочитан файл инструкций {}", p.display()))?,
+        ),
+        None => None,
+    };
+    let mcp = SudactMcp::new(
+        app.services.clone(),
+        app.sampler.clone(),
+        McpConfig {
+            profile,
+            tools: a.tools.clone(),
+            instructions_override,
+        },
+    );
+
+    let ct = CancellationToken::new();
+    spawn_signal_handler(ct.clone());
+
+    match a.transport {
+        Transport::Stdio => {
+            tracing::info!("MCP по stdio");
+            let running = mcp
+                .serve(rmcp::transport::stdio())
+                .await
+                .context("сервер MCP не запустился")?;
+            tokio::select! {
+                r = running.waiting() => { r?; }
+                _ = ct.cancelled() => {}
+            }
+        }
+        Transport::Http => {
+            let hashes = http::parse_token_hashes(&a.token_hashes).map_err(anyhow::Error::msg)?;
+            if let Some(s) = &a.secret_path {
+                http::validate_secret(s).map_err(anyhow::Error::msg)?;
+            }
+            if hashes.is_empty() && a.secret_path.is_none() && !a.insecure_no_auth {
+                bail!(
+                    "не задан ни один вход: укажите SUDACT_TOKEN_HASHES и/или SUDACT_SECRET_PATH"
+                );
+            }
+            if a.public_hosts.is_empty() {
+                tracing::warn!(
+                    "не задан --public-host: за обратным прокси запросы с публичным Host получат 403"
+                );
+            }
+            let cfg = HttpConfig {
+                listen: a.listen,
+                public_hosts: a.public_hosts.clone(),
+                bearer: BearerCheck::new(hashes),
+                secret_path: a.secret_path.clone(),
+                insecure_no_auth: a.insecure_no_auth,
+            };
+            let store = app.store.clone();
+            let client = app.client.clone();
+            let ready: http::ReadyFn = Arc::new(move || {
+                let store = store.clone();
+                let client = client.clone();
+                Box::pin(async move {
+                    let st = store.stats().await;
+                    let up = serde_json::to_value(client.status()).unwrap_or_default();
+                    match st {
+                        Ok(s) => ReadyReport {
+                            ready: true,
+                            details: serde_json::json!({ "store": s, "upstream": up }),
+                        },
+                        Err(e) => ReadyReport {
+                            ready: false,
+                            details: serde_json::json!({ "store_error": e.to_string(), "upstream": up }),
+                        },
+                    }
+                })
+            });
+            let factory_mcp = mcp.clone();
+            let router = http::router(move || Ok(factory_mcp.clone()), &cfg, ready, ct.clone());
+            http::serve(router, cfg.listen, ct.clone()).await?;
+        }
+    }
+    app.shutdown().await;
+    Ok(())
+}
+
+fn spawn_signal_handler(ct: CancellationToken) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut term =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = tokio::signal::ctrl_c().await;
+                        ct.cancel();
+                        return;
+                    }
+                };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        tracing::info!("получен сигнал остановки");
+        ct.cancel();
+    });
+}
+
+fn print_json<T: serde::Serialize>(v: &T) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+async fn search(g: &crate::config::GlobalArgs, a: SearchArgs) -> anyhow::Result<()> {
+    let app = App::build(g, Profile::None, tool_names(&all_groups())).await?;
+    let scope: Scope = serde_json::from_value(serde_json::Value::String(a.scope.clone()))
+        .with_context(|| format!("неизвестная область поиска: {}", a.scope))?;
+    let input = SearchInput {
+        query: a.query,
+        scope: Some(scope),
+        article: a.article,
+        case_number: a.case_number,
+        date_from: a.date_from,
+        date_to: a.date_to,
+        area: a.area,
+        court: a.court,
+        judge: a.judge,
+        instance: a.instance,
+        limit: a.limit,
+        cursor: None,
+    };
+    let out = app.services.search(input, CancellationToken::new()).await;
+    app.shutdown().await;
+    match out {
+        Ok(o) => {
+            if a.json {
+                print_json(&o)
+            } else {
+                println!("{}", o.render());
+                Ok(())
+            }
+        }
+        Err(e) => {
+            print_json(&e)?;
+            bail!("поиск не выполнен: {}", e.message)
+        }
+    }
+}
+
+async fn get(g: &crate::config::GlobalArgs, a: GetArgs) -> anyhow::Result<()> {
+    let app = App::build(g, Profile::None, tool_names(&all_groups())).await?;
+    let view: View = serde_json::from_value(serde_json::Value::String(a.view.clone()))
+        .with_context(|| format!("неизвестный режим чтения: {}", a.view))?;
+    let section = match &a.section {
+        Some(s) => Some(s.parse::<Section>().map_err(anyhow::Error::msg)?),
+        None => None,
+    };
+    let input = DecisionInput {
+        url_or_id: a.url_or_id,
+        section,
+        view: Some(view),
+        offset: None,
+        max_chars: None,
+        find: a.find,
+    };
+    let out = app
+        .services
+        .get_decision(input, CancellationToken::new())
+        .await;
+    app.shutdown().await;
+    match out {
+        Ok(o) => {
+            if a.json {
+                print_json(&o)
+            } else {
+                println!("{}", o.render());
+                Ok(())
+            }
+        }
+        Err(e) => {
+            print_json(&e)?;
+            bail!("акт не получен: {}", e.message)
+        }
+    }
+}
+
+/// Клиент sudact без хранилища — для служебных команд.
+fn bare_client(g: &crate::config::GlobalArgs) -> anyhow::Result<SudactClient> {
+    SudactClient::new(
+        crate::app::upstream_config(g),
+        crate::upstream::Interpreters {
+            ajax: parse::interpret_ajax,
+            sync: parse::interpret_sync,
+        },
+    )
+}
+
+async fn build_dicts(g: &crate::config::GlobalArgs, a: BuildDictsArgs) -> anyhow::Result<()> {
+    let client = bare_client(g)?;
+    let ct = CancellationToken::new();
+    let mut sections = BTreeMap::new();
+    for s in [
+        Section::Regular,
+        Section::Magistrate,
+        Section::Arbitral,
+        Section::Vsrf,
+    ] {
+        let html = client
+            .fetch_html(&PageTarget::Landing(s), Priority::Interactive, &ct)
+            .await
+            .with_context(|| format!("страница раздела {s} не получена"))?;
+        let d = parse::forms::parse_form_dicts(s, &html)
+            .map_err(|e| anyhow::anyhow!("форма раздела {s} не разобрана: {}", e.detail))?;
+        eprintln!(
+            "{s}: регионов/округов {}, инстанций {}",
+            d.area.len(),
+            d.instance.len()
+        );
+        sections.insert(s, d);
+    }
+    let dicts = Dicts {
+        built_at: Utc::now().format("%Y-%m-%d").to_string(),
+        source: "sudact.ru: формы разделов (команда build-dicts)".into(),
+        sections,
+    };
+    write_file(&a.out, &serde_json::to_string_pretty(&dicts)?)?;
+    eprintln!("справочники записаны в {}", a.out.display());
+    Ok(())
+}
+
+fn write_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, content).with_context(|| format!("не записан {}", path.display()))
+}
+
+/// Известные открытые страницы для эталонов и канарейки (адреса, не закрытые в robots.txt).
+const KNOWN_DOC: (&str, Section) = ("T13cdsfA411P", Section::Regular);
+const KNOWN_JUDGE: &str = "JrU1fRRNMwrt";
+const KNOWN_COURT: &str = "I2RANpIcphUR";
+
+async fn capture(g: &crate::config::GlobalArgs, a: CaptureArgs) -> anyhow::Result<()> {
+    // Снимаются только открытые адреса: страницы разделов, акта, судьи, суда и
+    // автодополнение. Адрес поиска doc_ajax закрыт в robots.txt и сюда не входит.
+    let client = bare_client(g)?;
+    let ct = CancellationToken::new();
+    std::fs::create_dir_all(&a.out)?;
+    let mut done: Vec<String> = Vec::new();
+    for s in [
+        Section::Regular,
+        Section::Magistrate,
+        Section::Arbitral,
+        Section::Vsrf,
+    ] {
+        let html = client
+            .fetch_html(&PageTarget::Landing(s), Priority::Interactive, &ct)
+            .await?;
+        let f = format!("{s}_landing.html");
+        write_file(&a.out.join(&f), &html)?;
+        done.push(f);
+    }
+    let doc = DocRef::new(KNOWN_DOC.1, DocId::parse(KNOWN_DOC.0).context("doc_id")?);
+    let html = client
+        .fetch_html(&PageTarget::Doc(doc), Priority::Interactive, &ct)
+        .await?;
+    let f = format!("regular_doc_{}.html", KNOWN_DOC.0);
+    write_file(&a.out.join(&f), &html)?;
+    done.push(f);
+    let judge = EntityRef {
+        section: Section::Regular,
+        kind: EntityKind::Judge,
+        id: EntityId::parse(KNOWN_JUDGE).context("judge id")?,
+    };
+    let html = client
+        .fetch_html(
+            &PageTarget::Judge { judge, page: 1 },
+            Priority::Interactive,
+            &ct,
+        )
+        .await?;
+    let f = format!("regular_judge_{KNOWN_JUDGE}.html");
+    write_file(&a.out.join(&f), &html)?;
+    done.push(f);
+    let court = EntityRef {
+        section: Section::Regular,
+        kind: EntityKind::Court,
+        id: EntityId::parse(KNOWN_COURT).context("court id")?,
+    };
+    let html = client
+        .fetch_html(&PageTarget::Court(court), Priority::Interactive, &ct)
+        .await?;
+    let f = format!("regular_court_{KNOWN_COURT}.html");
+    write_file(&a.out.join(&f), &html)?;
+    done.push(f);
+    let body = client
+        .autocomplete(
+            Section::Regular,
+            AutocompleteKind::Article,
+            "333 ГК",
+            &[],
+            Priority::Interactive,
+            &ct,
+        )
+        .await?;
+    let f = "autocomplete_regular_lawchunkinfo_333_gk.json".to_string();
+    write_file(&a.out.join(&f), &body)?;
+    done.push(f);
+    let readme = format!(
+        "# Эталонные страницы sudact.ru, {}\n\nСняты командой `capture-fixtures`. Только открытые адреса (не закрытые в robots.txt).\n\n{}\n",
+        Utc::now().format("%Y-%m-%d"),
+        done.iter()
+            .map(|f| format!("- `{f}`"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    write_file(&a.out.join("README.md"), &readme)?;
+    eprintln!("снято {} файлов в {}", done.len(), a.out.display());
+    Ok(())
+}
+
+async fn doctor(g: &crate::config::GlobalArgs, a: DoctorArgs) -> anyhow::Result<()> {
+    let app = App::build(g, Profile::None, tool_names(&all_groups())).await?;
+    let ct = CancellationToken::new();
+
+    // 1. Известный поиск через основной путь (doc_ajax), как диалоговый вызов.
+    let query = SiteQuery {
+        text: Some("снижение неустойки".into()),
+        area: Some("1011".into()),
+        date_from: chrono::NaiveDate::from_ymd_opt(2025, 10, 1),
+        date_to: chrono::NaiveDate::from_ymd_opt(2025, 12, 31),
+        ..SiteQuery::default()
+    };
+    let req = SearchRequest::new(Section::Regular, query, 1);
+    let search = match app
+        .client
+        .search_page(&req, Priority::Interactive, &ct)
+        .await
+    {
+        Ok(p) if !p.cards.is_empty() && !p.relaxed_fallback => format!(
+            "ok: {} карточек, найдено {}",
+            p.cards.len(),
+            match p.total {
+                Some(t) if t.lower_bound => format!("более {}", t.count),
+                Some(t) => t.count.to_string(),
+                None => "—".to_string(),
+            }
+        ),
+        Ok(p) => format!(
+            "fail: известный поиск вернул пустую выдачу (relaxed_fallback = {})",
+            p.relaxed_fallback
+        ),
+        Err(e) => format!("fail: {e}"),
+    };
+
+    // 2. Известный акт — мимо кэша, прямо с сайта.
+    let doc = DocRef::new(KNOWN_DOC.1, DocId::parse(KNOWN_DOC.0).context("doc_id")?);
+    let decision = match app
+        .client
+        .fetch_html(&PageTarget::Doc(doc.clone()), Priority::Interactive, &ct)
+        .await
+    {
+        Ok(html) => match parse::parse_decision(doc.section, &doc.doc_id, &html) {
+            Ok(d) if !d.text.is_empty() => format!(
+                "ok: {} символов, дата в шапке {}",
+                d.char_count(),
+                d.header
+                    .date_resolutive
+                    .as_ref()
+                    .map(|q| q.value.format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| "не извлечена".to_string())
+            ),
+            Ok(_) => "fail: пустой текст".to_string(),
+            Err(e) => format!("fail: разбор: {}", e.detail),
+        },
+        Err(e) => format!("fail: {e}"),
+    };
+
+    let ok = search.starts_with("ok") && decision.starts_with("ok");
+    let rec = CanaryRecord {
+        at: Utc::now().to_rfc3339(),
+        ok,
+        search,
+        decision,
+        parser_version: PARSER_VERSION,
+    };
+    println!("поиск: {}\nакт:   {}", rec.search, rec.decision);
+    if a.record {
+        app.store
+            .set_meta("canary", &serde_json::to_string(&rec)?)
+            .await?;
+    }
+    app.shutdown().await;
+    if ok {
+        println!("итог: разбор и доступ в порядке");
+        Ok(())
+    } else {
+        bail!("итог: канарейка не прошла")
+    }
+}
+
+async fn jobs(g: &crate::config::GlobalArgs, a: JobsArgs) -> anyhow::Result<()> {
+    let app = App::build(g, Profile::None, tool_names(&all_groups())).await?;
+    let r = match a.action {
+        JobsAction::List => app
+            .sampler
+            .list()
+            .await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        JobsAction::Cancel { job_id } => app
+            .sampler
+            .cancel(&job_id)
+            .await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        JobsAction::Delete { job_id } => app
+            .sampler
+            .delete(&job_id)
+            .await
+            .map(|_| serde_json::json!({ "deleted": job_id })),
+    };
+    match r {
+        Ok(v) => print_json(&v),
+        Err(e) => {
+            print_json(&e)?;
+            bail!("{}", e.message)
+        }
+    }
+}
+
+fn hash_token(a: HashTokenArgs) -> anyhow::Result<()> {
+    let token = match a.token {
+        Some(t) => t,
+        None => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            s
+        }
+    };
+    let token = token.trim();
+    if token.len() < 16 {
+        bail!("токен слишком короткий: нужно не меньше 16 символов (openssl rand -hex 32)");
+    }
+    println!("{}", http::hash_token(token));
+    Ok(())
+}
