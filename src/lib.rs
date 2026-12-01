@@ -6,7 +6,9 @@
 
 pub mod api;
 pub mod assets;
+pub mod config;
 pub mod domain;
+pub mod http;
 pub mod parse;
 pub mod store;
 pub mod upstream;
