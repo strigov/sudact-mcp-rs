@@ -288,6 +288,20 @@ impl ToolSet {
         self.groups.contains(kind.group())
     }
 
+    /// Группа включена (`--tools`).
+    pub fn group_enabled(&self, group: ToolGroup) -> bool {
+        self.groups.contains(group)
+    }
+
+    /// Имена выключенных инструментов в порядке architecture.md, 8.1.
+    pub fn disabled_names(&self) -> Vec<&'static str> {
+        ToolKind::ALL
+            .into_iter()
+            .filter(|k| !self.enabled(*k))
+            .map(ToolKind::name)
+            .collect()
+    }
+
     /// Включённый инструмент по имени.
     pub fn resolve(&self, name: &str) -> Option<ToolKind> {
         ToolKind::from_name(name).filter(|k| self.enabled(*k))
@@ -330,6 +344,19 @@ mod tests {
         let again = ToolSet::for_groups(&[ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service]);
         assert!(Arc::ptr_eq(&all, &again));
         assert!(ToolSet::for_groups(&[]).tools().is_empty());
+        assert!(all.disabled_names().is_empty());
+        assert!(!set.group_enabled(ToolGroup::Stats));
+        assert_eq!(
+            set.disabled_names(),
+            [
+                "sudact_find_candidates",
+                "sudact_sample_start",
+                "sudact_sample_status",
+                "sudact_sample_rows",
+                "sudact_status",
+                "sudact_guide"
+            ]
+        );
     }
 
     #[test]

@@ -300,26 +300,26 @@ fn error_rendering_is_compact_and_complete() {
     );
 }
 
-#[test]
-fn sample_status_report() {
-    let parts: Vec<PartReport> = (0..3)
-        .map(|i| PartReport {
-            label: format!("202{i}"),
-            found: Some(1000 + i),
-            found_is_lower_bound: i == 2,
-            pages_reachable: 50,
-            pages_fetched: 5,
-            retrieved: 50,
-            quota: 10,
-            selected: 10,
-            weight: Some(100.5),
-            truncated: i == 2,
-            incomplete: false,
-            date_filter_suspect: false,
-            notes: vec![],
-        })
-        .collect();
-    let out = SampleStatusOutput {
+fn part_report(i: u64, label: String) -> PartReport {
+    PartReport {
+        label,
+        found: Some(1000 + i),
+        found_is_lower_bound: i == 2,
+        pages_reachable: 50,
+        pages_fetched: 5,
+        retrieved: 50,
+        quota: 10,
+        selected: 10,
+        weight: Some(100.5),
+        truncated: i == 2,
+        incomplete: false,
+        date_filter_suspect: false,
+        notes: vec![],
+    }
+}
+
+fn sample_status_output(parts: Vec<PartReport>) -> SampleStatusOutput {
+    SampleStatusOutput {
         job_id: "j1".into(),
         state: JobState::Done,
         progress: JobProgress {
@@ -361,7 +361,13 @@ fn sample_status_report() {
         }),
         error: None,
         notes: vec![],
-    };
+    }
+}
+
+#[test]
+fn sample_status_report() {
+    let parts: Vec<PartReport> = (0..3).map(|i| part_report(i, format!("202{i}"))).collect();
+    let out = sample_status_output(parts);
     let text = out.render();
     assert!(text.starts_with("Задание j1: завершено (done)"));
     assert!(text.contains("Ход: частей 3/3; страниц 15; текстов 30; запросов 120 из 300"));
@@ -433,4 +439,134 @@ fn small_outputs_render() {
         notes: vec![],
     };
     assert_eq!(courts.render(), "Суды по запросу не найдены.");
+}
+
+/// Отчёт с сотнями частей (дробление по регионам при большом бюджете) не
+/// помещается в ответ: таблица частей усекается, а примечание говорит, где
+/// взять остальное и как отразить это в справке.
+#[test]
+fn sample_status_truncation_says_how_to_continue() {
+    let parts: Vec<PartReport> = (0..450)
+        .map(|i| {
+            part_report(
+                i,
+                format!("Ханты-Мансийский автономный округ - Югра / апелляция / 2025-01-01..2025-06-30 / {i}"),
+            )
+        })
+        .collect();
+    let (text, value) = respond(sample_status_output(parts), MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS);
+    let shown = value["report"]["parts"].as_array().unwrap().len();
+    assert!(shown > 0 && shown < 450, "{shown}");
+    let note = value["notes"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(note.starts_with("ответ усечён:"), "{note}");
+    assert!(note.contains(&format!("первые {shown} из 450")), "{note}");
+    assert!(note.contains("sudact_sample_rows"), "{note}");
+    assert!(text.contains(note));
+}
+
+/// Ошибка раздела в тексте — со всеми подробностями объекта ошибки: что
+/// делать, близкие значения, срок повтора (architecture.md, 8.2).
+#[test]
+fn search_section_error_keeps_all_details() {
+    let mut out = search_output(&[(Section::Regular, 1), (Section::Arbitral, 0)]);
+    out.sections[1].status = SectionStatus::Error;
+    out.sections[1].error = Some(ToolError {
+        retry_after_secs: Some(600),
+        ..ToolError::new(
+            ErrorCode::UpstreamUnavailable,
+            "sudact недоступен. Это не пустой результат.",
+        )
+        .with_action("Повторите позже.")
+        .with_suggestions(vec!["Город Москва".into(), "Московская область".into()])
+    });
+    let text = out.render();
+    assert!(
+        text.contains("ошибка upstream_unavailable: sudact недоступен. Это не пустой результат.")
+    );
+    assert!(text.contains("Что делать: Повторите позже."));
+    assert!(text.contains("Близкие значения: Город Москва; Московская область"));
+    assert!(text.contains("Повторить не раньше чем через 600 с (≈ 10 мин)."));
+}
+
+/// У `sudact_find_candidates` ошибка раздела по формулировке — не только код:
+/// сообщение («это не пустой результат»), что делать, срок повтора.
+#[test]
+fn candidates_query_errors_keep_all_details() {
+    let timeout = ToolError::new(
+        ErrorCode::UpstreamTimeout,
+        "Поиск не успел. Это не пустой результат.",
+    )
+    .with_action("Повторите через минуту.");
+    let unavailable = ToolError {
+        retry_after_secs: Some(600),
+        ..ToolError::new(ErrorCode::UpstreamUnavailable, "sudact недоступен.")
+            .with_action("Повторите позже.")
+    };
+    let stat = |section, e: Option<ToolError>| QuerySectionStat {
+        section,
+        status: if e.is_some() {
+            SectionStatus::Error
+        } else {
+            SectionStatus::Ok
+        },
+        total_found: e.is_none().then_some(42),
+        total_is_lower_bound: false,
+        error: e,
+    };
+    let out = FindCandidatesOutput {
+        source: SOURCE.into(),
+        evidence: EVIDENCE_RAW_SNIPPET.into(),
+        candidates: vec![],
+        per_query: vec![
+            QueryStat {
+                index: 0,
+                query: "оправдательный приговор".into(),
+                sections: vec![
+                    stat(Section::Regular, Some(timeout)),
+                    stat(Section::Arbitral, Some(unavailable.clone())),
+                ],
+            },
+            QueryStat {
+                index: 1,
+                query: "в иске отказать".into(),
+                sections: vec![
+                    stat(Section::Regular, None),
+                    stat(Section::Arbitral, Some(unavailable)),
+                ],
+            },
+        ],
+        sections_skipped: vec![],
+        notes: vec![],
+        requests_used: 3,
+        truncated: false,
+    };
+    let (text, _) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(text.contains("[0] «оправдательный приговор»: regular — ошибка upstream_timeout; arbitral — ошибка upstream_unavailable"), "{text}");
+    assert!(
+        text.contains("Поиск не успел. Это не пустой результат."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Что делать: Повторите через минуту."),
+        "{text}"
+    );
+    assert!(text.contains("sudact недоступен."), "{text}");
+    assert!(text.contains("Что делать: Повторите позже."), "{text}");
+    assert!(
+        text.contains("Повторить не раньше чем через 600 с (≈ 10 мин)."),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "[1] «в иске отказать»: regular — найдено 42; arbitral — ошибка upstream_unavailable"
+        ),
+        "{text}"
+    );
 }

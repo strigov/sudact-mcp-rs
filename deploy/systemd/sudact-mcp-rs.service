@@ -31,6 +31,14 @@ StateDirectoryMode=0700
 EnvironmentFile=/etc/sudact-mcp-rs/env
 # Адрес и каталог данных заданы здесь: Caddy ходит на 127.0.0.1:8787, а данные
 # лежат в StateDirectory. Остальное — переменными из EnvironmentFile.
+#
+# Свои файлы (текст instructions, справочники) служба сама из /etc/sudact-mcp-rs
+# прочитать не может: каталог 0700, а у пользователя службы нет привилегий.
+# Их передаёт systemd через LoadCredential, в дополнении `systemctl edit`:
+#   LoadCredential=instructions:/etc/sudact-mcp-rs/instructions.md
+#   ExecStart=
+#   ExecStart=/usr/local/bin/sudact-mcp-rs serve ... --instructions-file ${CREDENTIALS_DIRECTORY}/instructions
+# Подробности — docs/operations.md, 6.1.
 ExecStart=/usr/local/bin/sudact-mcp-rs serve --transport http --listen 127.0.0.1:8787 --data-dir ${STATE_DIRECTORY}
 Restart=on-failure
 RestartSec=5s

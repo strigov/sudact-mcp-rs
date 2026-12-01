@@ -1,5 +1,6 @@
 //! Промпты MCP (architecture.md, 10): запуск режима статистики (`stats`) и
 //! поиска редких решений (`rare`). В Claude Code видны как `/сервер:stats`.
+//! Оба ведут к инструментам группы stats и без неё не публикуются (`server`).
 //!
 //! Тексты — в `assets::prompts()`; единственный аргумент `question`
 //! необязателен и подставляется вместо `{{question}}` (без аргумента — пустая строка).
@@ -33,13 +34,15 @@ pub fn list() -> Vec<Prompt> {
         .collect()
 }
 
+/// Ошибка `prompts/get` для неизвестного (или скрытого) промпта: `-32602`.
+pub fn unknown(name: &str) -> McpError {
+    McpError::invalid_params(format!("unknown prompt: {name}"), None)
+}
+
 /// Промпт для `prompts/get`. Неизвестное имя — `-32602`.
 pub fn get(name: &str, arguments: Option<&JsonObject>) -> Result<GetPromptResult, McpError> {
     let Some(p) = assets::prompts().iter().find(|p| p.name == name) else {
-        return Err(McpError::invalid_params(
-            format!("unknown prompt: {name}"),
-            None,
-        ));
+        return Err(unknown(name));
     };
     let question = arguments
         .and_then(|a| a.get(QUESTION))

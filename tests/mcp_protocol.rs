@@ -573,3 +573,124 @@ async fn unknown_resource_is_not_found() {
     assert_eq!(error_code(e), RpcCode::INVALID_PARAMS);
     c.cancel().await.unwrap();
 }
+
+/// Имена инструментов, упомянутые в тексте (поля вроде `sudact_title` не в счёт).
+fn tool_mentions(text: &str) -> Vec<&'static str> {
+    assets::TOOL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            text.match_indices(name).any(|(i, _)| {
+                let next = text[i + name.len()..].chars().next();
+                !next.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        })
+        .collect()
+}
+
+/// Выключенные группы инструментов (`--tools`) не должны направлять модель к
+/// выключенным инструментам: промпты и скилл режима статистики скрыты без
+/// группы stats, а `instructions` прямо называют выключенные инструменты.
+#[tokio::test]
+async fn disabled_groups_do_not_steer_to_disabled_tools() {
+    let all = [ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service];
+    for mask in 0u8..8 {
+        let groups: Vec<ToolGroup> = all
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, g)| *g)
+            .collect();
+        let cfg = McpConfig {
+            tools: groups.clone(),
+            ..Default::default()
+        };
+        let s = server(Fake::new(), cfg);
+        let enabled: Vec<String> = s.tools().iter().map(|t| t.name.to_string()).collect();
+        let disabled: Vec<&str> = assets::TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|n| !enabled.iter().any(|e| e == n))
+            .collect();
+        let instructions = s.instructions().to_string();
+        assert!(instructions.chars().count() <= 4096, "{groups:?}");
+        // Строка о выключенных инструментах — только когда что-то выключено.
+        let declared = instructions
+            .lines()
+            .find(|l| l.starts_with("Выключены на этом сервере:"))
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(declared.is_empty(), disabled.is_empty(), "{groups:?}");
+        for n in &disabled {
+            assert!(tool_mentions(&declared).contains(n), "{groups:?}: {n}");
+        }
+
+        let (c, _) = modern(s).await;
+        let stats = groups.contains(&ToolGroup::Stats);
+        let mut texts: Vec<(String, String)> = Vec::new();
+        for t in c.list_tools(None).await.unwrap().tools {
+            texts.push((
+                format!("описание {}", t.name),
+                t.description.unwrap_or_default().to_string(),
+            ));
+        }
+        let prompts = c.list_prompts(None).await.unwrap().prompts;
+        assert_eq!(prompts.len(), if stats { 2 } else { 0 }, "{groups:?}");
+        for p in &prompts {
+            let got = c
+                .get_prompt(GetPromptRequestParams::new(p.name.clone()))
+                .await
+                .unwrap();
+            texts.push((
+                format!("промпт {}", p.name),
+                serde_json::to_string(&got.messages).unwrap(),
+            ));
+        }
+        if !stats {
+            let e = c
+                .get_prompt(GetPromptRequestParams::new("stats"))
+                .await
+                .expect_err("промпт скрыт");
+            assert_eq!(error_code(e), RpcCode::INVALID_PARAMS);
+        }
+        let skills = c.list_skills(None).await.unwrap().skills;
+        assert_eq!(skills.len(), usize::from(stats), "{groups:?}");
+        let resources = c.list_all_resources().await.unwrap();
+        assert_eq!(resources.is_empty(), !stats, "{groups:?}");
+        for r in &resources {
+            let got = c
+                .read_resource(ReadResourceRequestParams::new(r.uri.clone()))
+                .await
+                .unwrap();
+            if let ResourceContents::TextResourceContents { text, .. } = &got.contents[0] {
+                texts.push((format!("ресурс {}", r.uri), text.clone()));
+            }
+        }
+        if !stats {
+            let uri = "skill://sudact-stats/SKILL.md";
+            assert!(c.get_skill(GetSkillRequestParams::new(uri)).await.is_err());
+            assert!(
+                c.read_resource(ReadResourceRequestParams::new(uri))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                c.read_resource_directory(ReadResourceDirectoryRequestParams::new(
+                    "skill://sudact-stats"
+                ))
+                .await
+                .is_err()
+            );
+        }
+        texts.push(("instructions".into(), instructions.clone()));
+        for (what, text) in &texts {
+            for n in tool_mentions(text) {
+                assert!(
+                    enabled.iter().any(|e| e == n) || tool_mentions(&declared).contains(&n),
+                    "{groups:?}: {what} направляет к выключенному {n}"
+                );
+            }
+        }
+        c.cancel().await.unwrap();
+    }
+}
