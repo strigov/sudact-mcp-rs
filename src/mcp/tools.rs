@@ -365,6 +365,13 @@ mod tests {
         // Схемы выхода без описаний; поле с именем description сохраняется.
         let s = serde_json::to_string(&ToolKind::Guide.definition().output_schema).unwrap();
         assert!(s.contains("\"content\""));
-        assert!(size < 45_000, "tools/list слишком велик: {size}");
+        // Модель видит имя, описание и схему входа; схема выхода нужна клиенту
+        // для проверки structuredContent и в контекст модели не идёт.
+        let for_model = size - out;
+        assert!(
+            for_model < 25_000,
+            "описания и схемы входа слишком велики: {for_model}"
+        );
+        assert!(size < 60_000, "tools/list слишком велик: {size}");
     }
 }
