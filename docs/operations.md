@@ -377,7 +377,7 @@ cargo build --release --locked --target x86_64-unknown-linux-musl
 
 ## 14. Резервные копии
 
-Что лежит в каталоге данных (`/var/lib/sudact-mcp-rs`, один файл SQLite и его журнал WAL):
+Что лежит в каталоге данных (`/var/lib/sudact-mcp-rs`): файл SQLite `sudact.sqlite3` и его журнал WAL.
 
 | Таблицы | Ценность |
 |---|---|
@@ -386,10 +386,10 @@ cargo build --release --locked --target x86_64-unknown-linux-musl
 | `jobs` и связанные — незавершённые задания | Живут до 24 часов после завершения |
 | `meta` | Версия схемы, дата справочников, результат канарейки |
 
-Файл базы — тот, что в `ls /var/lib/sudact-mcp-rs/` без суффиксов `-wal` и `-shm`. Копия на ходу, без остановки службы (нужен пакет `sqlite3`; SQLite сам согласует копию с журналом WAL):
+Копия на ходу, без остановки службы (нужен пакет `sqlite3`; SQLite сам согласует копию с журналом WAL):
 
 ```sh
-DB=/var/lib/sudact-mcp-rs/<файл базы>
+DB=/var/lib/sudact-mcp-rs/sudact.sqlite3
 install -d -m 0700 /root/backup
 sqlite3 "$DB" ".backup '/root/backup/sudact-$(date +%F).sqlite'"
 ```
