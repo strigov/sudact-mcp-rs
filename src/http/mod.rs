@@ -3,15 +3,20 @@
 //! Сервис MCP — `StreamableHttpService` из `rmcp` без сессий: клиенты ревизии
 //! `2026-07-28` и прежние (через `initialize`) обслуживаются на одном адресе.
 //! В журнал не попадают ни путь с секретом, ни заголовки, ни тело запроса.
+//!
+//! Долгий вызов ревизии `2026-07-28` без `progressToken` не молчит до
+//! результата: поток SSE открывается через секунду и не даёт прокси оборвать
+//! соединение по простою ([`stream`]).
 
 pub mod auth;
+pub mod stream;
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -25,6 +30,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 pub use auth::{BearerCheck, hash_token, parse_token_hashes, secret_matches, validate_secret};
+pub use stream::{EARLY_STREAM_AFTER, SSE_KEEP_ALIVE};
 
 /// Настройки HTTP-слоя.
 #[derive(Debug, Clone)]
@@ -51,6 +57,9 @@ pub type ReadyFn = Arc<dyn Fn() -> BoxFuture<'static, ReadyReport> + Send + Sync
 
 /// Настройки `StreamableHttpService`: без сессий, ответ потоком с
 /// служебными сообщениями каждые 15 с, проверка `Host` и `Origin`.
+///
+/// На пути ревизии `2026-07-28` `rmcp` открывает поток только с первым
+/// сообщением обработчика; до него соединение держит [`stream::early_stream`].
 pub fn mcp_config(cfg: &HttpConfig, ct: CancellationToken) -> StreamableHttpServerConfig {
     let mut hosts: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
     hosts.extend(
@@ -66,7 +75,7 @@ pub fn mcp_config(cfg: &HttpConfig, ct: CancellationToken) -> StreamableHttpServ
     let mut c = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(false)
-        .with_sse_keep_alive(Some(Duration::from_secs(15)))
+        .with_sse_keep_alive(Some(SSE_KEEP_ALIVE))
         .with_allowed_hosts(hosts)
         .with_cancellation_token(ct);
     if !origins.is_empty() {
@@ -99,18 +108,30 @@ async fn bearer_guard(State(st): State<AuthState>, req: Request, next: Next) -> 
     }
 }
 
+/// Ответ на несуществующий адрес. Тот же ответ — на неверный секрет пути.
+fn not_found() -> Response {
+    let mut r = StatusCode::NOT_FOUND.into_response();
+    r.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    r
+}
+
 async fn secret_guard(
     State(st): State<AuthState>,
-    Path(secret): Path<String>,
+    secret: Result<Path<String>, PathRejection>,
     req: Request,
     next: Next,
 ) -> Response {
-    match &st.secret {
-        Some(expected) if secret_matches(expected, &secret) => next.run(req).await,
+    match (&st.secret, secret) {
+        (Some(expected), Ok(Path(secret))) if secret_matches(expected, &secret) => {
+            next.run(req).await
+        }
         _ => {
-            // Ответ как на несуществующий адрес: не подтверждаем, что такой вход есть.
+            // Ответ как на несуществующий адрес, в том числе когда сегмент пути
+            // не раскодировался (иначе axum ответил бы 400 и выдал бы, что
+            // вход по секретному пути включён).
             tracing::warn!(route = "secret", "отказ: неверный секретный путь");
-            StatusCode::NOT_FOUND.into_response()
+            not_found()
         }
     }
 }
@@ -184,11 +205,16 @@ where
         app = app.merge(
             Router::new()
                 .route_service("/mcp", service.clone())
+                .layer(middleware::from_fn(stream::early_stream))
                 .layer(middleware::from_fn_with_state(st.clone(), bearer_guard)),
         );
     } else if cfg.insecure_no_auth {
         tracing::warn!("/mcp открыт без авторизации (--insecure-no-auth)");
-        app = app.route_service("/mcp", service.clone());
+        app = app.merge(
+            Router::new()
+                .route_service("/mcp", service.clone())
+                .layer(middleware::from_fn(stream::early_stream)),
+        );
     } else {
         tracing::info!("/mcp выключен: не заданы SUDACT_TOKEN_HASHES");
     }
@@ -197,11 +223,12 @@ where
         app = app.merge(
             Router::new()
                 .route_service("/c/{secret}/mcp", service)
+                .layer(middleware::from_fn(stream::early_stream))
                 .layer(middleware::from_fn_with_state(st, secret_guard)),
         );
     }
 
-    app.fallback(|| async { StatusCode::NOT_FOUND })
+    app.fallback(|| async { not_found() })
         .layer(middleware::from_fn(log_requests))
 }
 
@@ -316,6 +343,58 @@ mod tests {
         // без токенов /mcp не смонтирован
         let r = app.oneshot(post("/mcp", None)).await.unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Ответ в виде, по которому их сравнивают: код, заголовки, тело.
+    async fn snapshot(app: &Router, path: &str) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+        let r = app.clone().oneshot(post(path, None)).await.unwrap();
+        let status = r.status();
+        let mut headers: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string()))
+            .collect();
+        headers.sort();
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    /// Неверный секрет пути — тот же ответ, что у любого несуществующего адреса,
+    /// в том числе для сегмента, который не раскодируется в UTF-8: по ответу
+    /// нельзя узнать, что вход по секретному пути включён.
+    #[tokio::test]
+    async fn wrong_secret_is_indistinguishable_from_unknown_path() {
+        let secret = "ab".repeat(32);
+        let with_secret = router(
+            || Ok(Dummy),
+            &cfg(None, Some(&secret)),
+            ready(),
+            CancellationToken::new(),
+        );
+        let without_secret = router(
+            || Ok(Dummy),
+            &cfg(Some("tok"), None),
+            ready(),
+            CancellationToken::new(),
+        );
+        let reference = snapshot(&without_secret, "/c/zz/mcp").await;
+        assert_eq!(reference.0, StatusCode::NOT_FOUND);
+        for path in [
+            "/c/zz/mcp",
+            "/c/%FF/mcp",
+            "/c/%C3%28/mcp",
+            "/c/%2F/mcp",
+            "/x/%FF/mcp",
+            "/nope",
+        ] {
+            assert_eq!(snapshot(&with_secret, path).await, reference, "{path}");
+            assert_eq!(snapshot(&without_secret, path).await, reference, "{path}");
+        }
+        let wrong = format!("/c/{}/mcp", "cd".repeat(32));
+        assert_eq!(snapshot(&with_secret, &wrong).await, reference);
     }
 
     #[tokio::test]

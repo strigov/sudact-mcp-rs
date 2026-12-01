@@ -74,10 +74,15 @@ async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()
     match a.transport {
         Transport::Stdio => {
             tracing::info!("MCP по stdio");
-            let running = mcp
-                .serve(rmcp::transport::stdio())
-                .await
-                .context("сервер MCP не запустился")?;
+            // Сигнал остановки действует и во время рукопожатия. Чтение stdin
+            // отменить нельзя; процесс не ждёт его при выходе (main.rs).
+            let running = tokio::select! {
+                r = mcp.serve(rmcp::transport::stdio()) => r.context("сервер MCP не запустился")?,
+                _ = ct.cancelled() => {
+                    app.shutdown().await;
+                    return Ok(());
+                }
+            };
             tokio::select! {
                 r = running.waiting() => { r?; }
                 _ = ct.cancelled() => {}
@@ -134,6 +139,9 @@ async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()
     Ok(())
 }
 
+/// SIGTERM или SIGINT — плавная остановка (`ct`); повторный сигнал — выход
+/// сразу: обработчик заменил действие сигнала по умолчанию, и без этого
+/// зависшую остановку прервал бы только SIGKILL.
 fn spawn_signal_handler(ct: CancellationToken) {
     tokio::spawn(async move {
         #[cfg(unix)]
@@ -144,9 +152,16 @@ fn spawn_signal_handler(ct: CancellationToken) {
                     Err(_) => {
                         let _ = tokio::signal::ctrl_c().await;
                         ct.cancel();
-                        return;
+                        let _ = tokio::signal::ctrl_c().await;
+                        std::process::exit(130);
                     }
                 };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            tracing::info!("получен сигнал остановки");
+            ct.cancel();
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term.recv() => {}
@@ -155,9 +170,12 @@ fn spawn_signal_handler(ct: CancellationToken) {
         #[cfg(not(unix))]
         {
             let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("получен сигнал остановки");
+            ct.cancel();
+            let _ = tokio::signal::ctrl_c().await;
         }
-        tracing::info!("получен сигнал остановки");
-        ct.cancel();
+        tracing::warn!("повторный сигнал остановки: выход без ожидания");
+        std::process::exit(130);
     });
 }
 
@@ -376,7 +394,35 @@ async fn capture(g: &crate::config::GlobalArgs, a: CaptureArgs) -> anyhow::Resul
     Ok(())
 }
 
+/// Команде нужна база службы: без `--data-dir` хранилище пустое и живёт в
+/// памяти, и ответ был бы ложным («заданий нет», «не найдено»). Каталог без
+/// базы — скорее всего опечатка в пути: `Store::open` создал бы там новую,
+/// пустую базу.
+fn require_service_store(g: &crate::config::GlobalArgs, what: &str) -> anyhow::Result<()> {
+    let Some(dir) = &g.data_dir else {
+        bail!(
+            "{what}: нужен каталог данных службы — --data-dir /var/lib/sudact-mcp-rs \
+             (или SUDACT_DATA_DIR); без него хранилище пустое, в памяти, и ответ был бы ложным"
+        );
+    };
+    let db = dir.join(crate::app::DB_FILE);
+    if !db.is_file() {
+        bail!(
+            "{what}: в {} нет базы {}; проверьте путь --data-dir",
+            dir.display(),
+            crate::app::DB_FILE
+        );
+    }
+    Ok(())
+}
+
 async fn doctor(g: &crate::config::GlobalArgs, a: DoctorArgs) -> anyhow::Result<()> {
+    if a.record && g.data_dir.is_none() {
+        bail!(
+            "doctor --record: нужен --data-dir (каталог данных службы), иначе результат \
+             канарейки запишется в хранилище в памяти и пропадёт; для проверки без записи — doctor без --record"
+        );
+    }
     let app = App::build(g, Profile::None, tool_names(&all_groups())).await?;
     let ct = CancellationToken::new();
 
@@ -457,6 +503,7 @@ async fn doctor(g: &crate::config::GlobalArgs, a: DoctorArgs) -> anyhow::Result<
 }
 
 async fn jobs(g: &crate::config::GlobalArgs, a: JobsArgs) -> anyhow::Result<()> {
+    require_service_store(g, "jobs")?;
     let app = App::build(g, Profile::None, tool_names(&all_groups())).await?;
     let r = match a.action {
         JobsAction::List => app
@@ -499,4 +546,63 @@ fn hash_token(a: HashTokenArgs) -> anyhow::Result<()> {
     }
     println!("{}", http::hash_token(token));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// Команда с явно заданным (или явно отсутствующим) каталогом данных:
+    /// переменная окружения SUDACT_DATA_DIR на тест не влияет.
+    fn parse(args: &[&str], data_dir: Option<&Path>) -> Cli {
+        let mut cli = Cli::try_parse_from(args).expect("аргументы");
+        cli.global.data_dir = data_dir.map(Path::to_path_buf);
+        cli
+    }
+
+    fn err_of(r: anyhow::Result<()>) -> String {
+        format!("{:#}", r.expect_err("команда должна отказать"))
+    }
+
+    /// Без каталога данных `jobs` отказывает, а не отвечает по пустой базе в
+    /// памяти («заданий нет», «задание не найдено»).
+    #[tokio::test]
+    async fn jobs_refuse_without_service_store() {
+        for args in [
+            &["sudact-mcp-rs", "jobs", "list"][..],
+            &["sudact-mcp-rs", "jobs", "cancel", "abc123"],
+            &["sudact-mcp-rs", "jobs", "delete", "abc123"],
+        ] {
+            let e = err_of(run(parse(args, None)).await);
+            assert!(e.contains("--data-dir"), "{e}");
+        }
+        // Каталог без базы — опечатка в пути, а не пустой список.
+        let dir = tempfile::tempdir().expect("каталог");
+        let e = err_of(run(parse(&["sudact-mcp-rs", "jobs", "list"], Some(dir.path()))).await);
+        assert!(e.contains(crate::app::DB_FILE), "{e}");
+        assert!(
+            !dir.path().join(crate::app::DB_FILE).exists(),
+            "база не создана"
+        );
+    }
+
+    #[tokio::test]
+    async fn jobs_list_reads_the_service_store() {
+        let dir = tempfile::tempdir().expect("каталог");
+        // База службы: создаётся при первом открытии.
+        let g = parse(&["sudact-mcp-rs", "jobs", "list"], Some(dir.path())).global;
+        drop(crate::app::open_store(&g).expect("хранилище"));
+        run(parse(&["sudact-mcp-rs", "jobs", "list"], Some(dir.path())))
+            .await
+            .expect("список заданий");
+    }
+
+    /// `doctor --record` без каталога данных отказывает до обращения к сайту:
+    /// запись канарейки в память пропала бы молча.
+    #[tokio::test]
+    async fn doctor_record_refuses_without_data_dir() {
+        let e = err_of(run(parse(&["sudact-mcp-rs", "doctor", "--record"], None)).await);
+        assert!(e.contains("--data-dir"), "{e}");
+    }
 }

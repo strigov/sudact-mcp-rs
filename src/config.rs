@@ -118,7 +118,7 @@ pub enum Command {
     CaptureFixtures(CaptureArgs),
     /// Проверить разбор на живом сайте: один известный поиск и один акт (канарейка).
     Doctor(DoctorArgs),
-    /// Задания сбора выборки.
+    /// Задания сбора выборки (по базе службы: нужен `--data-dir`).
     Jobs(JobsArgs),
     /// Напечатать SHA-256 токена для SUDACT_TOKEN_HASHES (токен — аргументом или из stdin).
     HashToken(HashTokenArgs),
@@ -231,7 +231,7 @@ pub struct CaptureArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct DoctorArgs {
-    /// Записать результат в хранилище (виден в `sudact_status`).
+    /// Записать результат в хранилище (виден в `sudact_status`). Нужен `--data-dir`.
     #[arg(long)]
     pub record: bool,
 }

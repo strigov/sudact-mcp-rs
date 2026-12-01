@@ -113,13 +113,14 @@ systemctl restart caddy
 | Адрес | Поведение |
 |---|---|
 | `/mcp` | Проксируется в приложение. Токен проверяет само приложение: без него — 401 |
-| `/c/*` из `160.79.104.0/21`, `153.61.208.0/20` | Проксируется. Секрет пути проверяет приложение: чужой — 404 |
+| `/c/*` из `160.79.104.0/21`, `153.61.208.0/20` | Проксируется. Секрет пути проверяет приложение: чужой — 404, тот же ответ, что у любого несуществующего адреса (по нему не видно, включён ли вход) |
 | `/c/*` с других адресов | 403 |
 | `/healthz`, `/readyz`, всё остальное | 404. Служебные адреса проверяются с самого VPS по `http://127.0.0.1:8787` |
 
 Подробности:
 
 - **Без буферизации.** `flush_interval -1`: поток SSE уходит клиенту сразу. Служебные сообщения потока идут каждые 15 секунд, поэтому простой соединения не наступает. Тайм-ауты чтения ответа — 330 секунд: больше пяти минут простоя, после которых Claude Code обрывает вызов сам.
+- **Первый байт ответа — не позже чем через секунду**, в том числе у долгого вызова инструмента от клиента ревизии `2026-07-28` без `progressToken`. SDK MCP (`rmcp` 3.12) на этом пути отдаёт заголовки только с первым сообщением обработчика — то есть с результатом, через десятки секунд. Поэтому сервер, если ответ не готов за секунду, сам открывает поток: `200`, `text/event-stream`, комментарий SSE сразу и затем каждые 15 секунд, а результат приходит событием в том же потоке. Быстрые ответы, в том числе ошибки протокола со своим кодом (400, 404), не меняются. Любому прокси между клиентом и сервером (в том числе ретранслятору, раздел 8.4) достаточно тайм-аута простоя больше 15 секунд.
 - **Заголовки** `Authorization`, `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` и `Host` передаются приложению как есть. SDK MCP сверяет `Host` с `SUDACT_PUBLIC_HOSTS` и на чужое имя отвечает 403 — поэтому имя в этой переменной обязательно.
 - **Диапазоны Anthropic** проверяются по адресу самого соединения (`remote_ip`): Caddy стоит первым, `X-Forwarded-For` не учитывается. Диапазоны берутся со страницы [IP addresses](https://platform.claude.com/docs/en/api/ip-addresses); если Anthropic их изменит, новые задаются переменной `SUDACT_CLAUDE_RANGES` (через пробел) без правки файла.
 - **Тело запроса** — не больше 1 МБ.
@@ -146,13 +147,21 @@ systemd-analyze security sudact-mcp-rs
 
 Свои изменения — дополнением `systemctl edit sudact-mcp-rs`, а не правкой unit-файла (его перезапишет `deploy.sh` с `INSTALL_UNITS=1`). Например, свой текст `instructions` (`casuslegal-synergy.md`, 3.7):
 
-```ini
-[Service]
-ExecStart=
-ExecStart=/usr/local/bin/sudact-mcp-rs serve --transport http --listen 127.0.0.1:8787 --data-dir ${STATE_DIRECTORY} --instructions-file /etc/sudact-mcp-rs/instructions.md
+```sh
+install -m 0600 instructions.md /etc/sudact-mcp-rs/instructions.md
+systemctl edit sudact-mcp-rs
 ```
 
-Файл инструкций читается пользователем службы, поэтому ему нужны права 0644.
+```ini
+[Service]
+LoadCredential=instructions:/etc/sudact-mcp-rs/instructions.md
+ExecStart=
+ExecStart=/usr/local/bin/sudact-mcp-rs serve --transport http --listen 127.0.0.1:8787 --data-dir ${STATE_DIRECTORY} --instructions-file ${CREDENTIALS_DIRECTORY}/instructions
+```
+
+Пользователь службы сам не может прочитать ничего в `/etc/sudact-mcp-rs`: каталог закрыт (root, 0700), а у службы нет ни одной привилегии (`CapabilityBoundingSet=` пуст). Поэтому файл передаётся через `LoadCredential=`: systemd читает его от root до сброса привилегий и кладёт копию, доступную только службе, в `$CREDENTIALS_DIRECTORY` (`/run/credentials/sudact-mcp-rs.service/`). Файл остаётся root:root 0600; права каталога не меняются. Указать в `--instructions-file` сам путь `/etc/sudact-mcp-rs/instructions.md` нельзя: служба не запустится (`Permission denied`) и будет перезапускаться каждые 5 секунд. После правки файла — `systemctl restart sudact-mcp-rs`: копия обновляется при запуске.
+
+Так же передаются свои справочники фильтров: `LoadCredential=dicts:/etc/sudact-mcp-rs/sudact_dicts.json` и флаг `--dicts-file ${CREDENTIALS_DIRECTORY}/dicts` в той же строке `ExecStart`. Переменные `SUDACT_INSTRUCTIONS_FILE` и `SUDACT_DICTS_FILE` в `/etc/sudact-mcp-rs/env` не задаются: файл по этому пути служба открывает сама, после сброса привилегий, и путь в `/etc/sudact-mcp-rs` даст тот же отказ; кроме того, `env` общий с канарейкой, у которой своих `LoadCredential=` нет.
 
 ### 6.2. Переменные
 
@@ -164,7 +173,7 @@ ExecStart=/usr/local/bin/sudact-mcp-rs serve --transport http --listen 127.0.0.1
 | `SUDACT_TOKEN_HASHES` | — | SHA-256 Bearer-токенов через запятую. Без неё `/mcp` выключен |
 | `SUDACT_SECRET_PATH` | — | Секрет пути `/c/<секрет>/mcp`, 64 hex-символа. Без неё путь выключен |
 | `SUDACT_PROFILE` | `none` | Профиль соседства: `none`, `casuslegal`, `consultant` |
-| `SUDACT_TOOLS` | `core,stats,service` | Группы инструментов |
+| `SUDACT_TOOLS` | `core,stats,service` | Группы инструментов. Без `stats` не публикуются и промпты `stats`, `rare`, и скилл `sudact-stats`; выключенные инструменты перечисляются в конце `instructions` |
 | `SUDACT_LISTEN` | `127.0.0.1:8787` | Адрес HTTP (в службе задан флагом) |
 | `SUDACT_DATA_DIR` | — | Каталог данных (в службе задан флагом); без него — хранилище в памяти |
 | `SUDACT_UPSTREAM_PROXY` | — | Прокси к sudact, если сайт заблокирует адрес VPS |
@@ -224,6 +233,8 @@ claude mcp add sudact -- sudact-mcp-rs serve --transport stdio
 
 Авторизация не нужна. Без `--data-dir` хранилище живёт в памяти; чтобы кэш актов и справочник судов переживали перезапуск, добавьте `--data-dir ~/.local/share/sudact-mcp-rs`. Запросы к sudact в этом режиме идут с адреса пользователя, и пределы частоты действуют только внутри этого процесса.
 
+Процесс завершается, когда клиент закрывает стандартный ввод, а также по SIGTERM или Ctrl+C — сразу, даже если ввод ещё открыт; повторный сигнал — выход без ожидания фоновых работ.
+
 Профиль соседства задаётся так же, флагом или переменной: `--profile casuslegal`, если рядом подключён CasusLegal (`casuslegal-synergy.md`, 3.7).
 
 ### 8.4. Ретранслятор
@@ -277,6 +288,8 @@ claude.ai ─► mcp.example.com (ретранслятор, за рубежом)
 - в окружении Caddy `SUDACT_DOMAIN=origin.example.ru` и `SUDACT_CLAUDE_RANGES=<IPv4 ретранслятора>/32` — секретный путь принимается только от ретранслятора;
 - в `/etc/sudact-mcp-rs/env` `SUDACT_PUBLIC_HOSTS=origin.example.ru`: ретранслятор передаёт этот `Host`.
 
+Если ретранслятор не на Caddy (например, nginx), буферизация ответа на нём выключается (`proxy_buffering off`), а тайм-аут чтения ответа должен быть больше 15 секунд — периода служебных сообщений потока (раздел 5); с запасом — как здесь, 330 секунд.
+
 Ретранслятор расшифровывает трафик, поэтому это должен быть свой сервер. Claude Code может по-прежнему ходить на VPS напрямую, по `https://origin.example.ru/mcp`.
 
 ## 9. Канарейка
@@ -290,6 +303,8 @@ journalctl -u sudact-mcp-rs-canary -n 50
 systemctl --failed                                   # провал виден здесь
 sudact-mcp-rs doctor                                 # ручная проверка без записи в базу
 ```
+
+`doctor --record` без `--data-dir` не запускается: результат записался бы в хранилище в памяти и пропал. Ручной запуск с записью — только с каталогом данных службы, лучше через саму службу канарейки (`systemctl start`).
 
 Чтобы получать оповещение о провале, добавьте к службе канарейки `OnFailure=` с вашей службой уведомлений (`systemctl edit sudact-mcp-rs-canary`).
 
@@ -415,6 +430,16 @@ sqlite3 "$DB" ".backup '/root/backup/sudact-$(date +%F).sqlite'"
 - **Частота.** Если за первые недели в журнале не было ни одного `blocked`, её можно поднять до 2. При первой же капче — вернуть 1.
 - **Бюджет задания.** Больше 300 — только осознанно: режим дробления по регионам стоит тысячи запросов, а массовое листание выдачи — поведение робота, от которого `robots.txt` сайт закрыл. Суточный потолок поднимается вместе с ним.
 - **Блокировка.** При капче или ответах 403/429 сервер сам останавливает запросы на 15 минут с удвоением до 4 часов; пока пауза, чтение из кэша работает. Состояние видно в `sudact_status` и `/readyz`. Если блокировка держится сутками — `SUDACT_UPSTREAM_PROXY`.
+
+**Задания сбора выборки** смотрят и останавливают на VPS, от root, по базе службы:
+
+```sh
+sudact-mcp-rs jobs list --data-dir /var/lib/sudact-mcp-rs
+sudact-mcp-rs jobs cancel <job_id> --data-dir /var/lib/sudact-mcp-rs     # работающая служба остановит задание
+sudact-mcp-rs jobs delete <job_id> --data-dir /var/lib/sudact-mcp-rs     # удалить вместе с параметрами
+```
+
+Без `--data-dir` (или с каталогом, где нет `sudact.sqlite3`) команда откажет: хранилище в памяти пустое, и «заданий нет» или «не найдено» было бы ложью, а задание продолжало бы тратить запросы. `SUDACT_DATA_DIR` в оболочке root не задан — каталог службы указан только в её `ExecStart`.
 
 ## 16. Приватность
 

@@ -337,21 +337,28 @@ pub fn render_error(tool: &str, e: &ToolError) -> String {
     let mut o = String::new();
     ln!(o, "{tool}: ошибка {}", e.code.as_str());
     ln!(o, "{}", e.message.trim());
+    push_error_tail(&mut o, "", e);
+    o.trim_end().to_string()
+}
+
+/// Подробности ошибки после кода и сообщения: что делать, близкие значения,
+/// срок повтора. Всё, что есть в объекте ошибки, должно попасть в текст.
+fn push_error_tail(o: &mut String, indent: &str, e: &ToolError) {
     if let Some(a) = &e.action {
-        ln!(o, "Что делать: {}", a.trim());
+        ln!(o, "{indent}Что делать: {}", one_line(a));
     }
     if !e.suggestions.is_empty() {
-        ln!(o, "Близкие значения: {}", e.suggestions.join("; "));
+        let s: Vec<String> = e.suggestions.iter().map(|s| one_line(s)).collect();
+        ln!(o, "{indent}Близкие значения: {}", s.join("; "));
     }
     if let Some(s) = e.retry_after_secs {
         ln!(
             o,
-            "Повторить не раньше чем через {} с (≈ {} мин).",
+            "{indent}Повторить не раньше чем через {} с (≈ {} мин).",
             group_digits(s),
             s.div_ceil(60)
         );
     }
-    o.trim_end().to_string()
 }
 
 // ---------------------------------------------------------------- sudact_search
@@ -377,10 +384,8 @@ fn push_section(o: &mut String, s: &SectionResult) {
     };
     ln!(o);
     ln!(o, "## {}: {status}{path}", section_label(s.section));
-    if let Some(e) = &s.error
-        && let Some(a) = &e.action
-    {
-        ln!(o, "Что делать: {}", one_line(a));
+    if let Some(e) = &s.error {
+        push_error_tail(o, "", e);
     }
     if s.relaxed_fallback {
         ln!(
@@ -481,6 +486,7 @@ impl Render for FindCandidatesOutput {
             self.requests_used
         );
         if !self.per_query.is_empty() {
+            let mut shown_errors: Vec<String> = Vec::new();
             ln!(o);
             ln!(o, "Формулировки:");
             for q in &self.per_query {
@@ -511,6 +517,23 @@ impl Render for FindCandidatesOutput {
                     one_line(&q.query),
                     per.join("; ")
                 );
+                // Подробности ошибок — под формулировкой; одинаковые (например,
+                // пауза после блокировки на всех формулировках) — один раз.
+                for s in &q.sections {
+                    let Some(e) = &s.error else {
+                        continue;
+                    };
+                    let mut detail =
+                        format!("   {}: {}\n", s.section.as_str(), one_line(&e.message));
+                    push_error_tail(&mut detail, "   ", e);
+                    let body = detail.split_once(": ").map_or("", |(_, b)| b).to_string();
+                    if shown_errors.contains(&body) {
+                        ln!(o, "   {}: подробности — как выше", s.section.as_str());
+                    } else {
+                        o.push_str(&detail);
+                        shown_errors.push(body);
+                    }
+                }
             }
         }
         if !self.candidates.is_empty() {
@@ -825,7 +848,7 @@ impl Render for FindCourtOutput {
                 return false;
             }
             o.notes[note] = format!(
-                "ответ усечён: показаны {} судов из {total}; уточните name, section или area.",
+                "ответ усечён: показаны {} судов из {total}; чтобы увидеть остальные, уточните name или сузьте section либо area.",
                 o.courts.len()
             );
             true
@@ -1221,7 +1244,9 @@ impl Render for SampleStatusOutput {
             }
             let shown = r.parts.len();
             o.notes[note] = format!(
-                "ответ усечён: в отчёте показаны первые {shown} частей из {total}; итоги и охват посчитаны по всем частям."
+                "ответ усечён: в таблице частей показаны первые {shown} из {total}; итоги, охват и веса посчитаны по всем частям. \
+                 Остальные части в ответ не помещаются: часть и вес каждой отобранной строки есть в sudact_sample_rows (поля part и weight), \
+                 а в справке отметьте, что таблица частей приведена не полностью."
             );
             true
         })
