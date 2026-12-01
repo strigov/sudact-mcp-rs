@@ -74,7 +74,7 @@ impl Default for UpstreamConfig {
             page_pause: Duration::from_millis(1500),
             retries: 2,
             retry_delays: vec![Duration::from_secs(1), Duration::from_secs(3)],
-            request_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(15),
             connect_timeout: Duration::from_secs(10),
             poll_initial: Duration::from_secs(2),
             poll_max_wait: Duration::from_secs(30),
@@ -149,7 +149,7 @@ mod tests {
             c.retry_delays,
             vec![Duration::from_secs(1), Duration::from_secs(3)]
         );
-        assert_eq!(c.request_timeout, Duration::from_secs(30));
+        assert_eq!(c.request_timeout, Duration::from_secs(15));
         assert_eq!(c.connect_timeout, Duration::from_secs(10));
         assert_eq!(c.poll_initial, Duration::from_secs(2));
         assert_eq!(c.poll_max_wait, Duration::from_secs(30));
