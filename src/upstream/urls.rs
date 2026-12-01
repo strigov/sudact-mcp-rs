@@ -87,6 +87,8 @@ pub(crate) struct Endpoints {
     base: String,
     /// Хост базового адреса в нижнем регистре: перенаправления — только на него.
     host: String,
+    /// Базовый адрес по `https`: перенаправления — только на `https`.
+    https: bool,
 }
 
 impl Endpoints {
@@ -108,6 +110,7 @@ impl Endpoints {
         Ok(Endpoints {
             base: url.as_str().trim_end_matches('/').to_string(),
             host,
+            https: url.scheme() == "https",
         })
     }
 
@@ -117,6 +120,10 @@ impl Endpoints {
 
     pub(crate) fn host(&self) -> &str {
         &self.host
+    }
+
+    pub(crate) fn is_https(&self) -> bool {
+        self.https
     }
 
     fn with_query(path: String, query: &str) -> String {
@@ -211,11 +218,15 @@ impl Endpoints {
     }
 }
 
-/// Можно ли следовать перенаправлению: только http(s) и только на хост базового
-/// адреса (или его вариант с `www.` / без него).
-pub(crate) fn redirect_allowed(base_host: &str, target: &Url) -> bool {
-    if !matches!(target.scheme(), "http" | "https") {
-        return false;
+/// Можно ли следовать перенаправлению: только http(s), только на хост базового
+/// адреса (или его вариант с `www.` / без него) и, если базовый адрес по
+/// `https`, только на `https`. Переход на `http` раскрыл бы текст запроса в
+/// адресе и в заголовке `Referer`, а ответ по нему некому проверить.
+pub(crate) fn redirect_allowed(base_host: &str, base_https: bool, target: &Url) -> bool {
+    match target.scheme() {
+        "https" => {}
+        "http" if !base_https => {}
+        _ => return false,
     }
     let Some(host) = target.host_str() else {
         return false;
@@ -357,9 +368,8 @@ mod tests {
 
     #[test]
     fn redirects_stay_on_host() {
-        let ok = |u: &str| redirect_allowed("sudact.ru", &Url::parse(u).unwrap());
+        let ok = |u: &str| redirect_allowed("sudact.ru", true, &Url::parse(u).unwrap());
         assert!(ok("https://sudact.ru/regular/doc/abcdef/"));
-        assert!(ok("http://sudact.ru/regular/"));
         assert!(ok("https://www.sudact.ru/regular/"));
         assert!(ok("https://SUDACT.ru/"));
         assert!(!ok("https://evil.example/regular/"));
@@ -368,8 +378,26 @@ mod tests {
         assert!(!ok("ftp://sudact.ru/"));
         assert!(redirect_allowed(
             "www.sudact.ru",
+            true,
             &Url::parse("https://sudact.ru/").unwrap()
         ));
+    }
+
+    #[test]
+    fn redirects_never_downgrade_to_http() {
+        let from_https = |u: &str| redirect_allowed("sudact.ru", true, &Url::parse(u).unwrap());
+        assert!(!from_https("http://sudact.ru/regular/"));
+        assert!(!from_https(
+            "http://sudact.ru/regular/doc_ajax/?regular-txt=%D0%90"
+        ));
+        assert!(!from_https("http://www.sudact.ru/"));
+        // Базовый адрес по http (подставной сервер в тестах): http и https можно.
+        let from_http = |u: &str| redirect_allowed("127.0.0.1", false, &Url::parse(u).unwrap());
+        assert!(from_http("http://127.0.0.1:8080/regular/"));
+        assert!(from_http("https://127.0.0.1/regular/"));
+        assert!(!from_http("http://localhost:8080/regular/"));
+        assert!(ep().is_https());
+        assert!(!Endpoints::new("http://127.0.0.1:8080").unwrap().is_https());
     }
 
     #[test]

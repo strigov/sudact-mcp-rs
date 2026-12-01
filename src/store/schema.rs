@@ -28,7 +28,15 @@ pub struct Migration {
 /// Начальная схема: служебные значения, кэш актов, справочник судов.
 ///
 /// Чего здесь нет и не будет (architecture.md, 7; решение 3): текстов запросов,
-/// выдач поиска, журнала вызовов инструментов.
+/// выдач поиска, журнала вызовов инструментов. У справочника судов нет и
+/// времени встреч: оно связало бы суд с моментом поиска (12.3).
+///
+/// Сжатый HTML — последний столбец: длинное значение уходит в страницы
+/// переполнения, и чтение остальных столбцов их не трогает. Сумму размеров для
+/// потолка кэша отдаёт индекс `documents_size`, не читая строк.
+///
+/// До выпуска миграция менялась на месте; базы прежней редакции доводит до
+/// нынешней [`repair_prerelease`].
 const V1_INITIAL: &str = "
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
@@ -38,22 +46,21 @@ CREATE TABLE meta (
 CREATE TABLE documents (
     section        TEXT    NOT NULL,
     doc_id         TEXT    NOT NULL,
-    html_z         BLOB    NOT NULL,
     size           INTEGER NOT NULL,
     parser_version INTEGER NOT NULL,
     fetched_at     INTEGER NOT NULL,
+    html_z         BLOB    NOT NULL,
     PRIMARY KEY (section, doc_id)
 );
 CREATE INDEX documents_fetched_at ON documents (fetched_at);
+CREATE INDEX documents_size ON documents (size);
 
 CREATE TABLE courts (
-    section    TEXT    NOT NULL,
-    name       TEXT    NOT NULL,
-    name_norm  TEXT    NOT NULL,
-    court_id   TEXT,
-    seen       INTEGER NOT NULL,
-    first_seen INTEGER NOT NULL,
-    last_seen  INTEGER NOT NULL,
+    section   TEXT    NOT NULL,
+    name      TEXT    NOT NULL,
+    name_norm TEXT    NOT NULL,
+    court_id  TEXT,
+    seen      INTEGER NOT NULL,
     PRIMARY KEY (section, name)
 );
 ";
@@ -180,8 +187,43 @@ pub(crate) fn migrate(conn: &mut Connection) -> anyhow::Result<u32> {
             params![SCHEMA_VERSION_KEY, m.version.to_string()],
         )?;
     }
+    let scrub = current >= 1 && repair_prerelease(&tx)?;
     tx.commit()?;
+    if scrub {
+        // Переписывает файл без свободных страниц, где остались прежние
+        // значения, и обнуляет журнал WAL с их старыми копиями. Схема уже
+        // исправлена, поэтому неудача (файл занят другим процессом) работе
+        // не мешает.
+        let scrubbed = conn
+            .execute_batch("VACUUM")
+            .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
+        if let Err(e) = scrubbed {
+            tracing::warn!(error = %e, "не удалось переписать базу после исправления схемы");
+        }
+    }
     Ok(SCHEMA_VERSION)
+}
+
+/// Доводит базу, созданную прежней редакцией миграции 1 (до выпуска), до
+/// нынешней: удаляет из справочника судов столбцы времени встреч
+/// `first_seen` и `last_seen` вместе со значениями и добавляет индекс размеров
+/// кэша. Возвращает `true`, если удалены столбцы: тогда файл нужно переписать.
+fn repair_prerelease(tx: &Connection) -> anyhow::Result<bool> {
+    let columns = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('courts')")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut dropped = false;
+    for legacy in ["first_seen", "last_seen"] {
+        if columns.iter().any(|c| c == legacy) {
+            tx.execute_batch(&format!("ALTER TABLE courts DROP COLUMN {legacy}"))
+                .with_context(|| format!("не удалось удалить столбец courts.{legacy}"))?;
+            dropped = true;
+        }
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS documents_size ON documents (size)")?;
+    Ok(dropped)
 }
 
 #[cfg(test)]

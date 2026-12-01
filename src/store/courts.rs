@@ -2,8 +2,10 @@
 //!
 //! Справочник растёт сам (architecture.md, 7) и служит первым шагом
 //! `sudact_find_court` (8.6): подбор названия суда со временем обходится без
-//! запросов к сайту. Хранится название без хвоста категории и, если известен,
-//! идентификатор страницы суда. Кто и что искал, по справочнику не понять.
+//! запросов к сайту. Хранится название без хвоста категории, если известен —
+//! идентификатор страницы суда, и число встреч. Времени встреч нет: оно
+//! связало бы суд с моментом поиска (12.3). Кто, что и когда искал, по
+//! справочнику не понять.
 //!
 //! Сравнение без учёта регистра делается в Rust: `LOWER` в SQLite понимает
 //! только латиницу. Поэтому рядом с названием хранится его нормализованная
@@ -85,13 +87,12 @@ fn clean_name(s: &str) -> String {
 }
 
 const UPSERT: &str = "
-INSERT INTO courts (section, name, name_norm, court_id, seen, first_seen, last_seen)
-VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)
+INSERT INTO courts (section, name, name_norm, court_id, seen)
+VALUES (?1, ?2, ?3, ?4, 1)
 ON CONFLICT (section, name) DO UPDATE SET
     name_norm = excluded.name_norm,
     court_id  = COALESCE(excluded.court_id, courts.court_id),
-    seen      = courts.seen + 1,
-    last_seen = excluded.last_seen";
+    seen      = courts.seen + 1";
 
 /// Учитывает встречи судов: каждая встреча увеличивает `seen` на единицу.
 /// Пустые и неправдоподобно длинные названия пропускаются.
@@ -99,7 +100,6 @@ pub(super) fn record(
     conn: &mut Connection,
     section: Section,
     sightings: &[CourtSighting],
-    now: i64,
 ) -> anyhow::Result<()> {
     let tx = conn.transaction()?;
     {
@@ -118,7 +118,6 @@ pub(super) fn record(
                 name,
                 norm,
                 s.court_id.as_ref().map(EntityId::as_str),
-                now
             ])?;
         }
     }

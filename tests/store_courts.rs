@@ -282,7 +282,9 @@ async fn like_wildcards_are_literal() {
 }
 
 #[tokio::test]
-async fn first_and_last_seen_are_tracked() {
+async fn sighting_times_are_not_stored() {
+    // Время встречи связало бы суд с моментом поиска (architecture.md, 7, 12.3):
+    // в справочнике только раздел, название, идентификатор и число встреч.
     let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
     let cell = Arc::new(AtomicI64::new(t0.timestamp_millis()));
     let clock: Clock = {
@@ -301,18 +303,29 @@ async fn first_and_last_seen_are_tracked() {
         .await
         .unwrap();
 
-    let (first, last): (i64, i64) = store
+    let row: Vec<String> = store
         .call(|conn| {
-            Ok(
-                conn.query_row("SELECT first_seen, last_seen FROM courts", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?,
-            )
+            Ok(conn.query_row("SELECT * FROM courts", [], |r| {
+                (0..r.as_ref().column_count())
+                    .map(|i| {
+                        r.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect()
+            })?)
         })
         .await
         .unwrap();
-    assert_eq!(first, db_time(t0));
-    assert_eq!(last, db_time(t0) + hour);
+    assert_eq!(row.len(), 5, "{row:?}");
+    let seconds = |ms: i64| (ms / 1000).to_string();
+    for t in [db_time(t0), db_time(t0) + hour] {
+        assert!(
+            row.iter().all(|v| !v.contains(&seconds(t))),
+            "время встречи в справочнике: {row:?}"
+        );
+    }
+    let found = store.find_courts(None, "никулинский", 10).await.unwrap();
+    assert_eq!(found[0].seen, 2, "число встреч остаётся");
 }
 
 #[tokio::test]

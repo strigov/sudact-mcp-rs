@@ -570,6 +570,86 @@ async fn sync_fallback_is_used_when_enabled() {
     );
 }
 
+#[tokio::test]
+async fn poll_pause_is_never_shorter_than_initial() {
+    // Остаток до срока ожидания меньше первой паузы: вместо почти мгновенного
+    // последнего опроса ожидание заканчивается.
+    let mock = Mock::start(|_, _| Reply::json(fixture("doc_ajax_regular_status_new.json"))).await;
+    let c = client(UpstreamConfig {
+        poll_initial: ms(40),
+        poll_max_wait: ms(100),
+        ..config(&mock)
+    });
+    let err = c
+        .search_page(&search("x", 1), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, UpstreamError::Timeout(_)), "{err:?}");
+    let hits = mock.hits();
+    assert!(hits.len() >= 2, "опросов: {}", hits.len());
+    let gaps: Vec<Duration> = hits
+        .windows(2)
+        .map(|w| w[1].at.duration_since(w[0].at))
+        .collect();
+    assert!(
+        gaps.iter().all(|g| *g >= ms(40)),
+        "пауза опроса короче первой: {gaps:?}"
+    );
+    assert!(
+        hits.last().unwrap().at.duration_since(hits[0].at) <= ms(100),
+        "опрос после срока ожидания"
+    );
+}
+
+#[tokio::test]
+async fn not_found_on_search_endpoint_is_a_failure() {
+    // Адрес поиска строит сервер: 404 на нём — смена схемы сайта, а не «нет
+    // такой страницы». Это сбой выключателя, и он допускает запасной путь.
+    let mock = Mock::start(|hit, _| match hit.path.as_str() {
+        AJAX => Reply::status(404),
+        "/regular/" if hit.query.contains("sync") => Reply::html("<html>SYNC-RESULTS</html>"),
+        _ => Reply::status(404),
+    })
+    .await;
+
+    let c = client(config(&mock));
+    let err = c
+        .search_page(&search("x", 1), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, UpstreamError::Unavailable { reason, .. } if reason.contains("404")),
+        "{err:?}"
+    );
+    assert_eq!(mock.count_path(AJAX), 1, "404 не повторяется");
+    let s = c.status();
+    assert_eq!(s.breaker.consecutive_failures, 1);
+    assert_eq!(s.last_class["doc_ajax"], "http_404");
+    assert_eq!(mock.count_path("/regular/"), 0, "запасной путь выключен");
+
+    let c = client(UpstreamConfig {
+        sync_fallback: true,
+        ..config(&mock)
+    });
+    let page = c
+        .search_page(&search("sync", 1), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!(page.path, SearchPath::Sync);
+    assert_eq!(c.status().breaker.consecutive_failures, 0);
+
+    // Запасной путь тоже ответил 404: возвращается исходная причина, не `NotFound`.
+    let err = c
+        .search_page(&search("нет", 1), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, UpstreamError::Unavailable { reason, .. } if reason.contains("поиск")),
+        "{err:?}"
+    );
+    assert_eq!(c.status().breaker.consecutive_failures, 2);
+}
+
 // ---------------------------------------------------------------------------
 // Блокировка, повторы, коды ответа
 // ---------------------------------------------------------------------------
@@ -744,6 +824,75 @@ async fn other_client_errors_are_unavailable() {
         .unwrap_err();
     assert!(matches!(&err, UpstreamError::Unavailable { reason, .. } if reason.contains("400")));
     assert_eq!(mock.count(), 1);
+    assert_eq!(
+        c.status().breaker.consecutive_failures,
+        1,
+        "400 на короткий запрос — сбой выключателя"
+    );
+}
+
+/// Текст запроса, который после кодирования формы длиннее 2 КиБ.
+fn long_text() -> String {
+    "неустойка ".repeat(60)
+}
+
+#[tokio::test]
+async fn request_too_large_is_not_a_breaker_failure() {
+    // Слишком длинный запрос говорит о вводе вызывающего, а не о здоровье сайта:
+    // выключатель для всех остальных не размыкается.
+    let mock = Mock::start(|hit, _| {
+        let code = match hit.query.split_once("code") {
+            Some((_, rest)) => rest[..3].parse().unwrap(),
+            None if hit.query.len() > 2048 => 400,
+            None => 200,
+        };
+        if code == 200 {
+            Reply::json(fixture("doc_ajax_regular_results_page1.json"))
+        } else {
+            Reply::status(code)
+        }
+    })
+    .await;
+    let c = client(UpstreamConfig {
+        breaker_failures: 1,
+        ..config(&mock)
+    });
+    let pr = Priority::Interactive;
+    for code in ["413", "414", "431"] {
+        let req = SearchRequest::new(
+            Section::Regular,
+            SiteQuery {
+                text: Some("x".into()),
+                case_number: Some(format!("code{code}")),
+                ..Default::default()
+            },
+            1,
+        );
+        let err = c.search_page(&req, pr, &never()).await.unwrap_err();
+        assert!(
+            matches!(&err, UpstreamError::Unavailable { reason, retry_after: None }
+                if reason.contains(code) && reason.contains("слишком длинный")),
+            "{code}: {err:?}"
+        );
+    }
+    // 400 на длинный запрос — то же самое (так nginx отвечает на длинный заголовок).
+    let err = c
+        .search_page(&search(&long_text(), 1), pr, &never())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, UpstreamError::Unavailable { reason, .. } if reason.contains("слишком длинный")),
+        "{err:?}"
+    );
+    assert_eq!(mock.count(), 4, "такой ответ не повторяется");
+    let s = c.status();
+    assert_eq!(s.breaker.state, BreakerState::Closed);
+    assert_eq!(s.breaker.consecutive_failures, 0);
+    assert_eq!(s.last_class["doc_ajax"], "http_400");
+    // Другие клиенты с обычным запросом работают.
+    c.search_page(&search("неустойка", 1), pr, &never())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -889,6 +1038,103 @@ async fn breaker_half_open_allows_exactly_one_probe() {
     assert_eq!(s.breaker.consecutive_failures, 0);
     c.search_page(&search("s6", 1), pr, &never()).await.unwrap();
     assert_eq!(mock.count(), 4);
+}
+
+#[tokio::test]
+async fn queued_calls_fail_fast_when_breaker_opens() {
+    // Пока выключатель разомкнут, вызовы не ждут ни места в очереди, ни
+    // ограничителя частоты (architecture.md, 5.5).
+    let mock = Mock::start(|_, _| Reply::status(403).delayed(ms(200))).await;
+    let c = client(UpstreamConfig {
+        rate_per_sec: 1.0,
+        burst: 1,
+        max_connections: 1,
+        ..config(&mock)
+    });
+    let pr = Priority::Interactive;
+    let first = {
+        let c = c.clone();
+        spawn(async move { c.fetch_html(&doc("AAAAAA"), pr, &never()).await })
+    };
+    wait_until("первый запрос на сервере", || {
+        mock.count() == 1
+    })
+    .await;
+    let queued: Vec<_> = ["BBBBBB", "CCCCCC", "DDDDDD", "EEEEEE"]
+        .into_iter()
+        .map(|id| {
+            let c = c.clone();
+            spawn(async move { c.fetch_html(&doc(id), pr, &never()).await })
+        })
+        .collect();
+    wait_until("четверо в очереди", || {
+        c.status().queue.interactive_waiting == 4
+    })
+    .await;
+
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(UpstreamError::Blocked { .. })
+    ));
+    let blocked_at = Instant::now();
+    for q in queued {
+        assert!(matches!(
+            q.await.unwrap(),
+            Err(UpstreamError::Blocked { .. })
+        ));
+    }
+    assert!(
+        blocked_at.elapsed() < ms(300),
+        "ожидающие отказали через {:?}",
+        blocked_at.elapsed()
+    );
+    assert_eq!(mock.count(), 1, "на сайт ушёл только первый запрос");
+    let q = c.status().queue;
+    assert_eq!((q.interactive_waiting, q.in_flight), (0, 0));
+}
+
+#[tokio::test]
+async fn waiters_behind_slow_request_wake_when_breaker_opens() {
+    // Выключатель разомкнулся, пока единственное место занято медленным
+    // запросом: ожидающий отказывает сразу, а не после его окончания.
+    let mock = Mock::start(|_, _| Reply::html("<html></html>").delayed(ms(600))).await;
+    let c = client(UpstreamConfig {
+        max_connections: 1,
+        ..config(&mock)
+    });
+    let pr = Priority::Interactive;
+    let slow = {
+        let c = c.clone();
+        spawn(async move { c.fetch_html(&doc("SlowDoc1"), pr, &never()).await })
+    };
+    wait_until("медленный запрос на сервере", || mock.count() == 1).await;
+    let waiter = {
+        let c = c.clone();
+        spawn(async move {
+            c.fetch_html(&doc("Waiter01"), Priority::Background, &never())
+                .await
+        })
+    };
+    wait_until("ожидающий в очереди", || {
+        c.status().queue.background_waiting == 1
+    })
+    .await;
+    let started = Instant::now();
+    c.report_failure(ResponseClass::Blocked);
+    assert!(matches!(
+        waiter.await.unwrap(),
+        Err(UpstreamError::Blocked { .. })
+    ));
+    assert!(
+        started.elapsed() < ms(300),
+        "ожидающий отказал через {:?}",
+        started.elapsed()
+    );
+    assert_eq!(c.status().queue.background_waiting, 0);
+    // Уже отправленный запрос завершается как обычно.
+    slow.await.unwrap().unwrap();
+    assert_eq!(mock.count(), 1);
+    assert_eq!(c.status().queue.in_flight, 0);
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 //! Открытие и миграции, служебные значения, обработчики очистки, `call`,
 //! одновременные вызовы, периодическое обслуживание.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -86,13 +87,14 @@ async fn file_store_creates_dirs_and_sets_pragmas() {
     let store = Store::open(Some(&path), StoreConfig::default()).unwrap();
     assert!(path.exists());
 
-    let (mode, fk, sync, busy): (String, i64, i64, i64) = store
+    let (mode, fk, sync, busy, secure): (String, i64, i64, i64, i64) = store
         .call(|conn| {
             let mode = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
             let fk = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
             let sync = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
             let busy = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
-            Ok((mode, fk, sync, busy))
+            let secure = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+            Ok((mode, fk, sync, busy, secure))
         })
         .await
         .unwrap();
@@ -100,6 +102,7 @@ async fn file_store_creates_dirs_and_sets_pragmas() {
     assert_eq!(fk, 1);
     assert_eq!(sync, 1, "synchronous = NORMAL");
     assert_eq!(busy, 5000);
+    assert_eq!(secure, 1, "secure_delete = ON: удалённое затирается");
 
     let stats = store.stats().await.unwrap();
     assert_eq!(
@@ -216,24 +219,14 @@ async fn schema_has_no_query_columns() {
         [
             "section",
             "doc_id",
-            "html_z",
             "size",
             "parser_version",
-            "fetched_at"
+            "fetched_at",
+            "html_z"
         ]
     );
-    assert_eq!(
-        courts,
-        [
-            "section",
-            "name",
-            "name_norm",
-            "court_id",
-            "seen",
-            "first_seen",
-            "last_seen"
-        ]
-    );
+    // Ни времени встреч, ни чего-либо ещё, что связало бы суд с моментом поиска.
+    assert_eq!(courts, ["section", "name", "name_norm", "court_id", "seen"]);
     assert_eq!(meta, ["key", "value"]);
 }
 
@@ -418,4 +411,190 @@ async fn maintenance_runs_immediately() {
     }
     handle.abort();
     assert!(handle.await.unwrap_err().is_cancelled());
+}
+
+/// Сколько раз `needle` встречается в файле (нет файла — ни разу).
+fn occurrences(path: &Path, needle: &[u8]) -> usize {
+    std::fs::read(path)
+        .map(|bytes| bytes.windows(needle.len()).filter(|w| *w == needle).count())
+        .unwrap_or(0)
+}
+
+fn wal_of(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+#[tokio::test]
+async fn deleted_rows_leave_no_trace_on_disk() {
+    // Удалённые строки (параметры заданий с текстом запроса) не остаются ни в
+    // свободных местах файла базы, ни в хвосте журнала WAL.
+    const MARKER: &str = "tekst-zaprosa-7f3a9c";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sudact.db");
+    let store = Store::open(Some(&path), StoreConfig::default()).unwrap();
+    store
+        .call(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE fake_jobs (id INTEGER PRIMARY KEY, params TEXT NOT NULL)",
+            )?;
+            let tx = conn.transaction()?;
+            for i in 0..200 {
+                tx.execute(
+                    "INSERT INTO fake_jobs (params) VALUES (?1)",
+                    [format!("{MARKER}-{i}-{}", "п".repeat(100))],
+                )?;
+            }
+            tx.commit()?;
+            // Как после автоматической контрольной точки: строки уже в файле базы.
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(occurrences(&path, MARKER.as_bytes()) >= 200);
+
+    store.add_cleanup_hook(Arc::new(|conn, _| {
+        Ok(conn.execute("DELETE FROM fake_jobs", [])? as u64)
+    }));
+    assert_eq!(store.evict_expired().await.unwrap().hook_rows, 200);
+    assert_eq!(occurrences(&path, MARKER.as_bytes()), 0, "файл базы");
+    assert_eq!(
+        occurrences(&wal_of(&path), MARKER.as_bytes()),
+        0,
+        "журнал WAL"
+    );
+    drop(store);
+    assert_eq!(occurrences(&path, MARKER.as_bytes()), 0);
+    assert_eq!(occurrences(&wal_of(&path), MARKER.as_bytes()), 0);
+}
+
+#[tokio::test]
+async fn disabled_cache_leaves_no_document_bytes_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sudact.db");
+    let html = (0..400)
+        .map(|i| format!("<p>Абзац {i}: суд решил удовлетворить иск частично.</p>"))
+        .collect::<String>();
+    let blob: Vec<u8> = {
+        let store = Store::open(Some(&path), StoreConfig::default()).unwrap();
+        store
+            .put_document(&doc("T13cdsfA411P"), &html, 1)
+            .await
+            .unwrap();
+        store
+            .call(|conn| {
+                conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+                Ok(conn.query_row("SELECT html_z FROM documents", [], |r| r.get(0))?)
+            })
+            .await
+            .unwrap()
+    };
+    let needle = &blob[16..80];
+    assert!(occurrences(&path, needle) >= 1);
+    let cfg = StoreConfig {
+        doc_cache_enabled: false,
+        ..StoreConfig::default()
+    };
+    let store = Store::open(Some(&path), cfg).unwrap();
+    assert_eq!(store.stats().await.unwrap().documents, 0);
+    assert_eq!(occurrences(&path, needle), 0, "файл базы");
+    assert_eq!(occurrences(&wal_of(&path), needle), 0, "журнал WAL");
+}
+
+#[tokio::test]
+async fn document_totals_do_not_read_blobs() {
+    // Сумма размеров для потолка кэша считается по индексу, а не по строкам
+    // со сжатым HTML.
+    let store = Store::open(None, StoreConfig::default()).unwrap();
+    let plan: Vec<String> = store
+        .call(|conn| {
+            let mut stmt = conn.prepare(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*), COALESCE(SUM(size), 0) FROM documents",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|d| d.contains("COVERING INDEX documents_size")),
+        "{plan:?}"
+    );
+}
+
+#[tokio::test]
+async fn prerelease_database_is_repaired() {
+    // База, созданная прежней редакцией миграции 1 (до выпуска): у справочника
+    // судов были столбцы времени встреч, у кэша не было индекса размеров.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sudact.db");
+    const FIRST_SEEN: i64 = 1_796_112_345_678;
+    {
+        let store = Store::open(Some(&path), StoreConfig::default()).unwrap();
+        store
+            .call(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE courts;
+                     CREATE TABLE courts (
+                         section    TEXT    NOT NULL,
+                         name       TEXT    NOT NULL,
+                         name_norm  TEXT    NOT NULL,
+                         court_id   TEXT,
+                         seen       INTEGER NOT NULL,
+                         first_seen INTEGER NOT NULL,
+                         last_seen  INTEGER NOT NULL,
+                         PRIMARY KEY (section, name)
+                     );
+                     DROP INDEX documents_size;",
+                )?;
+                conn.execute(
+                    "INSERT INTO courts VALUES ('regular', 'Никулинский районный суд (Город Москва)',
+                     'никулинский районный суд город москва', NULL, 3, ?1, ?1)",
+                    [FIRST_SEEN],
+                )?;
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let stored = &FIRST_SEEN.to_be_bytes()[2..];
+    assert!(occurrences(&path, stored) >= 1);
+
+    let store = Store::open(Some(&path), StoreConfig::default()).unwrap();
+    let (cols, has_index) = store
+        .call(|conn| {
+            let has_index: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                 WHERE type = 'index' AND name = 'documents_size')",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((table_columns(conn, "courts")?, has_index))
+        })
+        .await
+        .unwrap();
+    assert_eq!(cols, ["section", "name", "name_norm", "court_id", "seen"]);
+    assert!(has_index);
+    assert_eq!(store.stats().await.unwrap().schema_version, SCHEMA_VERSION);
+    store
+        .record_courts(
+            Section::Regular,
+            vec![CourtSighting::new(
+                "Никулинский районный суд (Город Москва)",
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+    let found = store.find_courts(None, "никулинский", 5).await.unwrap();
+    assert_eq!(found[0].seen, 4, "число встреч сохранено");
+    drop(store);
+    assert_eq!(occurrences(&path, stored), 0, "прежние значения затёрты");
+    assert_eq!(occurrences(&wal_of(&path), stored), 0);
 }
