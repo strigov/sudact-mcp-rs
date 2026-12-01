@@ -20,6 +20,7 @@
 
 mod courts;
 mod documents;
+pub mod jobs;
 pub mod schema;
 
 use std::fmt;

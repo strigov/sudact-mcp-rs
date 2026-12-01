@@ -58,11 +58,76 @@ CREATE TABLE courts (
 );
 ";
 
+/// Задания сбора выборки (architecture.md, 7 и 9.4): параметры, план, ход,
+/// отчёт; части, полученные страницы выдачи и отобранные строки — всё, что
+/// нужно, чтобы продолжить задание после перезапуска.
+///
+/// Задание удаляется целиком, вместе с параметрами, через срок хранения после
+/// завершения (обработчик очистки `sampling`). Дочерние таблицы ссылаются на
+/// `jobs` с каскадным удалением; обработчик очистки удаляет их и явно.
+const V2_JOBS: &str = "
+CREATE TABLE jobs (
+    job_id        TEXT    PRIMARY KEY,
+    run_id        INTEGER NOT NULL,
+    params_json   TEXT    NOT NULL,
+    state         TEXT    NOT NULL,
+    created_at    INTEGER NOT NULL,
+    started_at    INTEGER,
+    finished_at   INTEGER,
+    expires_at    INTEGER,
+    plan_json     TEXT,
+    progress_json TEXT,
+    report_json   TEXT,
+    error_json    TEXT
+);
+CREATE INDEX jobs_state ON jobs (state, created_at);
+CREATE INDEX jobs_finished_at ON jobs (finished_at);
+
+CREATE TABLE job_parts (
+    job_id    TEXT    NOT NULL REFERENCES jobs (job_id) ON DELETE CASCADE,
+    part_key  TEXT    NOT NULL,
+    position  INTEGER NOT NULL,
+    part_json TEXT    NOT NULL,
+    PRIMARY KEY (job_id, part_key)
+);
+
+CREATE TABLE job_pages (
+    job_id    TEXT    NOT NULL REFERENCES jobs (job_id) ON DELETE CASCADE,
+    part_key  TEXT    NOT NULL,
+    page      INTEGER NOT NULL,
+    status    TEXT    NOT NULL,
+    attempts  INTEGER NOT NULL,
+    data_json TEXT    NOT NULL,
+    PRIMARY KEY (job_id, part_key, page)
+);
+
+CREATE TABLE job_rows (
+    job_id       TEXT    NOT NULL REFERENCES jobs (job_id) ON DELETE CASCADE,
+    row_index    INTEGER NOT NULL,
+    part_key     TEXT    NOT NULL,
+    part_label   TEXT    NOT NULL,
+    doc_id       TEXT    NOT NULL,
+    section      TEXT    NOT NULL,
+    card_json    TEXT    NOT NULL,
+    weight       REAL    NOT NULL,
+    header_json  TEXT,
+    text_excerpt TEXT,
+    text_error   TEXT,
+    PRIMARY KEY (job_id, row_index)
+);
+";
+
 /// Все миграции по возрастанию версии, без пропусков, начиная с 1.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: V1_INITIAL,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: V1_INITIAL,
+    },
+    Migration {
+        version: 2,
+        sql: V2_JOBS,
+    },
+];
 
 /// Версия схемы, которую знает эта сборка.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS[MIGRATIONS.len() - 1].version;
