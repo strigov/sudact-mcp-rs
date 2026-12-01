@@ -1,0 +1,436 @@
+//! Представление ответов текстом и потолок размера (architecture.md, 8.2;
+//! casuslegal-synergy.md, 3.3) на структурах, собранных вручную.
+
+mod mcp_common;
+
+use mcp_common::*;
+use sudact_mcp::api::*;
+use sudact_mcp::domain::{ErrorCode, Section, ToolError};
+use sudact_mcp::mcp::MAX_RESPONSE_CHARS;
+use sudact_mcp::mcp::render::{Render, char_len, render_error, respond};
+
+/// Сколько карточек в тексте (строки ссылок).
+fn cards_in_text(text: &str) -> usize {
+    text.lines()
+        .filter(|l| l.trim_start().starts_with("https://sudact.ru/") && l.contains("(doc_id: "))
+        .count()
+}
+
+#[test]
+fn typical_search_is_light() {
+    for section in [Section::Regular, Section::Arbitral] {
+        let out = search_output(&[(section, 10)]);
+        let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+        assert!(
+            char_len(&text) <= 8_000,
+            "{section:?}: {} символов\n{text}",
+            char_len(&text)
+        );
+        assert_eq!(cards_in_text(&text), 10);
+        assert!(text.contains("найдено 3 320; показано 10"));
+        assert!(text.contains("Статья: Статья 333. Уменьшение неустойки(ГК РФ)"));
+        assert!(text.contains("Фрагмент: «Суд, оценив"));
+        assert_eq!(value["truncated"], false);
+        assert_eq!(
+            value["sections"][0]["results"].as_array().unwrap().len(),
+            10
+        );
+        // Не JSON и без постоянных правил источника.
+        assert!(!text.trim_start().starts_with('{'));
+        assert!(!text.contains("raw_snippet"));
+    }
+    let arb = respond(search_output(&[(Section::Arbitral, 1)]), MAX_RESPONSE_CHARS)
+        .unwrap()
+        .0;
+    assert!(arb.contains("Суть спора: Экономические споры"));
+    assert!(arb.contains("дело: А40-0/2025"));
+}
+
+#[test]
+fn search_section_statuses() {
+    let mut out = search_output(&[
+        (Section::Regular, 0),
+        (Section::Magistrate, 0),
+        (Section::Arbitral, 1),
+    ]);
+    out.sections[0].status = SectionStatus::Empty;
+    out.sections[1].status = SectionStatus::Error;
+    out.sections[1].error = Some(
+        ToolError::new(
+            ErrorCode::UpstreamTimeout,
+            "Поиск не успел. Это не пустой результат.",
+        )
+        .with_action("Повторите через минуту."),
+    );
+    out.sections[2].total_found = Some(100_000);
+    out.sections[2].total_is_lower_bound = true;
+    out.sections[2].date_filter_suspect = true;
+    out.sections_skipped.push(SkippedSection {
+        section: Section::Vsrf,
+        reason: "фильтр не поддерживается".into(),
+        unsupported_filters: vec!["instance".into()],
+    });
+    out.notes.push("Параметр judge проигнорирован.".into());
+    out.hints.push("Запрос длиннее пяти слов.".into());
+    out.next_cursor = Some("c2".into());
+    let text = out.render();
+    assert!(text.contains("## Суды общей юрисдикции (regular): в sudact не найдено"));
+    assert!(
+        text.contains("## Мировые судьи (magistrate): ошибка upstream_timeout: Поиск не успел.")
+    );
+    assert!(text.contains("Что делать: Повторите через минуту."));
+    assert!(text.contains("найдено более 100 000"));
+    assert!(text.contains("фильтр дат"));
+    assert!(text.contains(
+        "Пропущенные разделы:\n- Верховный суд (vsrf): фильтр не поддерживается [instance]"
+    ));
+    assert!(text.contains("Примечания:\n- Параметр judge проигнорирован."));
+    assert!(text.contains("Подсказки:\n- Запрос длиннее пяти слов."));
+    assert!(text.contains("cursor = \"c2\""));
+    // Примечания и подсказки — в конце.
+    assert!(text.find("Примечания").unwrap() > text.find("## Арбитражные").unwrap());
+}
+
+#[test]
+fn search_truncates_at_card_boundary() {
+    let mut out = search_output(&[
+        (Section::Regular, 50),
+        (Section::Magistrate, 50),
+        (Section::Arbitral, 50),
+        (Section::Vsrf, 50),
+    ]);
+    out.next_cursor = Some("next".into());
+    let full = char_len(&out.render());
+    assert!(
+        full > MAX_RESPONSE_CHARS,
+        "проверка не имеет смысла: {full}"
+    );
+    let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS);
+    assert_eq!(value["truncated"], true);
+    let shown: usize = value["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["results"].as_array().unwrap().len())
+        .sum();
+    // Текст и structuredContent описывают одни и те же карточки.
+    assert_eq!(cards_in_text(&text), shown);
+    assert!(shown > 0 && shown < 200);
+    // Карточки убираются равномерно: ни один раздел не потерян целиком.
+    for s in value["sections"].as_array().unwrap() {
+        assert!(!s["results"].as_array().unwrap().is_empty());
+    }
+    let note = value["notes"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(note.starts_with("ответ усечён:"), "{note}");
+    assert!(note.contains("scope") && note.contains("next_cursor"));
+    assert!(text.contains(note));
+    // Карточки целы: у каждой показанной есть и ссылка, и фрагмент.
+    assert_eq!(text.matches("Фрагмент: «").count(), shown);
+}
+
+#[test]
+fn candidates_truncate_from_the_tail() {
+    let candidates: Vec<Candidate> = (0..150)
+        .map(|i| Candidate {
+            card: card(Section::Regular, i),
+            hit_count: (150 - i) as u32,
+            matched_queries: vec![0, 2],
+        })
+        .collect();
+    let out = FindCandidatesOutput {
+        source: SOURCE.into(),
+        evidence: EVIDENCE_RAW_SNIPPET.into(),
+        candidates,
+        per_query: vec![QueryStat {
+            index: 0,
+            query: "оправдательный приговор".into(),
+            sections: vec![QuerySectionStat {
+                section: Section::Regular,
+                status: SectionStatus::Ok,
+                total_found: Some(42),
+                total_is_lower_bound: false,
+                error: None,
+            }],
+        }],
+        sections_skipped: vec![],
+        notes: vec![],
+        requests_used: 17,
+        truncated: false,
+    };
+    let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS);
+    assert_eq!(value["truncated"], true);
+    let shown = value["candidates"].as_array().unwrap().len();
+    assert_eq!(cards_in_text(&text), shown);
+    // Остались самые частые.
+    assert_eq!(value["candidates"][0]["hit_count"], 150);
+    assert!(text.contains("[0] «оправдательный приговор»: regular — найдено 42"));
+    assert!(text.contains("Совпадений: 150 (формулировки 0, 2)"));
+    assert!(text.contains(&format!("показаны первые {shown} кандидатов из 150")));
+}
+
+#[test]
+fn decision_shows_requisites_with_quotes() {
+    let out = decision_output("РЕШЕНИЕ\nИменем Российской Федерации\n...".into(), 0, 40);
+    let text = out.render();
+    assert!(text.starts_with("Решение № 2-5/2025"));
+    assert!(text.contains("Реквизиты из шапки текста:"));
+    assert!(text.contains("- суд: Никулинский районный суд города Москвы — «Никулинский районный суд города Москвы в составе"));
+    assert!(text.contains("- номер дела: 2-5/2025 — «Дело № 2-5/2025»"));
+    assert!(text.contains("- вид акта: РЕШЕНИЕ — «Р Е Ш Е Н И Е»"));
+    assert!(
+        text.contains("- дата объявления резолютивной части: 2025-03-12 — «12 марта 2025 года»")
+    );
+    assert!(text.contains("- не извлечены: дата изготовления в полном объёме"));
+    assert!(text.contains("Текст (полный текст; символы 0–"));
+    assert!(text.contains("Именем Российской Федерации"));
+    assert!(text.contains("Другие акты этого дела (1):"));
+    assert!(text.contains(
+        "- суд: Никулинский районный суд — https://sudact.ru/regular/court/CourtAbc123/"
+    ));
+    // Порядок: реквизиты, затем текст, затем акты дела.
+    let (h, t, r) = (
+        text.find("Реквизиты").unwrap(),
+        text.find("Текст (").unwrap(),
+        text.find("Другие акты").unwrap(),
+    );
+    assert!(h < t && t < r);
+}
+
+#[test]
+fn decision_fragments_and_next_offset() {
+    let mut out = decision_output(String::new(), 0, 90_000);
+    out.text = None;
+    out.fragments = vec![TextFragment {
+        offset: 1234,
+        text: "суд снизил\nнеустойку".into(),
+    }];
+    let text = out.render();
+    assert!(text.contains("Фрагменты с совпадениями (1):\n[offset 1234] «суд снизил неустойку»"));
+    let mut out = decision_output("абв".into(), 100, 90_000);
+    out.next_offset = Some(103);
+    assert!(out.render().contains("Продолжение текста: offset = 103"));
+}
+
+#[test]
+fn decision_truncates_text_with_continuation() {
+    let paragraph = "Суд установил обстоятельства дела и исследовал доказательства.\n";
+    let body: String = paragraph.repeat(1500); // ≈ 95 000 символов
+    let len = char_len(&body);
+    let out = decision_output(body, 1000, 1000 + len);
+    let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS);
+    assert_eq!(value["truncated"], true);
+    let kept = char_len(value["text"].as_str().unwrap());
+    assert!(kept > 30_000, "оставлено слишком мало: {kept}");
+    let next = value["next_offset"].as_u64().unwrap() as usize;
+    assert_eq!(next, 1000 + kept);
+    // Режется по концу абзаца.
+    assert!(value["text"].as_str().unwrap().ends_with('\n'));
+    assert!(text.contains(&format!("продолжение — offset={next}")));
+    assert!(text.contains(&format!("Продолжение текста: offset = {next}")));
+}
+
+#[test]
+fn rows_truncate_with_offset() {
+    let out = SampleRowsOutput {
+        job_id: "job1".into(),
+        offset: 10,
+        total_rows: 50,
+        rows: (10..15).map(|i| sample_row(i, 15_000)).collect(),
+        next_offset: Some(15),
+        notes: vec![],
+        truncated: false,
+    };
+    let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS);
+    assert_eq!(value["truncated"], true);
+    let rows = value["rows"].as_array().unwrap();
+    assert!(!rows.is_empty() && rows.len() < 5);
+    let last = rows.last().unwrap()["index"].as_u64().unwrap();
+    assert_eq!(value["next_offset"].as_u64(), Some(last + 1));
+    assert!(text.contains(&format!("продолжение — offset={}", last + 1)));
+    assert!(text.starts_with(&format!("Задание job1: строки 10–{last} из 50")));
+}
+
+#[test]
+fn single_huge_row_is_shortened_not_dropped() {
+    let out = SampleRowsOutput {
+        job_id: "job1".into(),
+        offset: 0,
+        total_rows: 1,
+        rows: vec![sample_row(0, 120_000)],
+        next_offset: None,
+        notes: vec![],
+        truncated: false,
+    };
+    let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS);
+    assert_eq!(value["rows"].as_array().unwrap().len(), 1);
+    assert!(text.contains("[текст строки усечён]"));
+    assert_eq!(value["next_offset"], 1);
+}
+
+#[test]
+fn error_rendering_is_compact_and_complete() {
+    let e = ToolError {
+        retry_after_secs: Some(900),
+        ..ToolError::new(
+            ErrorCode::UnknownFilterValue,
+            "Регион «Москва» не найден в справочнике.",
+        )
+        .with_action("Выберите значение из sudact_list_filters.")
+        .with_suggestions(vec!["Город Москва".into(), "Московская область".into()])
+    };
+    let text = render_error("sudact_search", &e);
+    assert_eq!(
+        text,
+        "sudact_search: ошибка unknown_filter_value\n\
+         Регион «Москва» не найден в справочнике.\n\
+         Что делать: Выберите значение из sudact_list_filters.\n\
+         Близкие значения: Город Москва; Московская область\n\
+         Повторить не раньше чем через 900 с (≈ 15 мин)."
+    );
+}
+
+#[test]
+fn sample_status_report() {
+    let parts: Vec<PartReport> = (0..3)
+        .map(|i| PartReport {
+            label: format!("202{i}"),
+            found: Some(1000 + i),
+            found_is_lower_bound: i == 2,
+            pages_reachable: 50,
+            pages_fetched: 5,
+            retrieved: 50,
+            quota: 10,
+            selected: 10,
+            weight: Some(100.5),
+            truncated: i == 2,
+            incomplete: false,
+            date_filter_suspect: false,
+            notes: vec![],
+        })
+        .collect();
+    let out = SampleStatusOutput {
+        job_id: "j1".into(),
+        state: JobState::Done,
+        progress: JobProgress {
+            parts_total: 3,
+            parts_done: 3,
+            pages_fetched: 15,
+            texts_fetched: 30,
+            requests_used: 120,
+            budget: 300,
+            rows_selected: 30,
+            eta_minutes: None,
+        },
+        created_at: "2026-12-01T10:00:00Z".into(),
+        finished_at: Some("2026-12-01T10:20:00Z".into()),
+        expires_at: Some("2026-12-02T10:20:00Z".into()),
+        report: Some(SampleReport {
+            section: Section::Regular,
+            query: SampleQueryEcho {
+                query: Some("неустойка".into()),
+                ..Default::default()
+            },
+            mode: SampleMode::RandomPages,
+            seed: 1,
+            n: 30,
+            collected_at: "2026-12-01".into(),
+            parts,
+            found_exact_sum: 2001,
+            parts_lower_bound: 1,
+            retrieved_sum: 150,
+            selected_sum: 30,
+            coverage: Some(0.0749),
+            unallocated: vec![],
+            date_filter_suspect: vec![],
+            requests_used: 120,
+            budget: 300,
+            budget_exhausted: false,
+            weight_formula: "w = N_h / n_h".into(),
+            caveats: vec!["Оценочная статистика по доступной выборке, не генеральная.".into()],
+        }),
+        error: None,
+        notes: vec![],
+    };
+    let text = out.render();
+    assert!(text.starts_with("Задание j1: завершено (done)"));
+    assert!(text.contains("Ход: частей 3/3; страниц 15; текстов 30; запросов 120 из 300"));
+    assert!(text.contains("Отчёт о методике"));
+    assert!(text.contains("режим: random_pages"));
+    assert!(text.contains("Параметры запроса: query «неустойка»"));
+    assert!(text.contains("- 2020: 1 000 | 50/5 | 50 | 10 | 10 | 100,5"));
+    assert!(text.contains("- 2022: более 1 002 | 50/5 | 50 | 10 | 10 | 100,5 | усечена"));
+    assert!(text.contains("Охват: 7,5 %"));
+    assert!(text.contains("Формула веса: w = N_h / n_h"));
+    assert!(text.contains("Оговорки:\n- Оценочная статистика"));
+    // Порядок: ход, затем отчёт.
+    assert!(text.find("Ход:").unwrap() < text.find("Отчёт о методике").unwrap());
+}
+
+#[test]
+fn guide_content_as_is() {
+    let out = GuideOutput {
+        topic: Some("statistics".into()),
+        title: Some("Статистика".into()),
+        content: Some("## Шаг 1\n\n- пункт\n".into()),
+        topics: vec![
+            GuideTopicInfo {
+                id: "statistics".into(),
+                title: "Статистика".into(),
+            },
+            GuideTopicInfo {
+                id: "overview".into(),
+                title: "Обзор".into(),
+            },
+        ],
+    };
+    let text = out.render();
+    assert!(text.starts_with("# Статистика\n\n## Шаг 1\n\n- пункт"));
+    assert!(text.ends_with("Другие темы (параметр topic): overview — Обзор"));
+}
+
+#[test]
+fn small_outputs_render() {
+    let text = status_output().render();
+    assert!(text.contains("Источник (sudact):\n- breaker: closed\n- daily_used: 12"));
+    let plan = SampleStartOutput {
+        job_id: None,
+        state: None,
+        existing: false,
+        plan: SamplePlan {
+            section: Section::Arbitral,
+            mode: SampleMode::RandomPages,
+            n: 50,
+            seed: 1,
+            total_found: Some(100_000),
+            total_is_lower_bound: true,
+            parts_expected: 8,
+            requests_estimate: 120,
+            minutes_estimate: 3,
+            budget: 300,
+            daily_remaining: 2_500,
+            fits_budget: true,
+            requests_used_for_plan: 16,
+        },
+        notes: vec![],
+    };
+    let text = plan.render();
+    assert!(text.starts_with("План сбора (dry_run, задание не создано):"));
+    assert!(text.contains("Найдено: более 100 000; частей ожидается: 8"));
+    assert!(text.contains("в суточном потолке осталось 2 500"));
+    let courts = FindCourtOutput {
+        courts: vec![],
+        notes: vec![],
+    };
+    assert_eq!(courts.render(), "Суды по запросу не найдены.");
+}

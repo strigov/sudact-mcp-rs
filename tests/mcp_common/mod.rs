@@ -1,0 +1,346 @@
+//! Общее для тестов слоя MCP: выходные структуры, собранные вручную, и
+//! подделка источника ответов, которая не обращается ни к сети, ни к хранилищу.
+#![allow(dead_code)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::NaiveDate;
+use sudact_mcp::api::*;
+use sudact_mcp::domain::{
+    Card, DocId, EntityId, EntityKind, EntityLink, EntityRef, ErrorCode, Header, PageLinks, Quoted,
+    RelatedDoc, SearchPath, Section, ToolError,
+};
+use sudact_mcp::mcp::{Backend, McpConfig, SudactMcp};
+use tokio_util::sync::CancellationToken;
+
+/// Фрагмент длиной около 300 символов — как в типовой выдаче.
+pub fn snippet() -> String {
+    let base = "Суд, оценив представленные доказательства, пришёл к выводу о явной несоразмерности \
+                неустойки последствиям нарушения обязательства и счёл возможным снизить её размер \
+                на основании статьи 333 ГК РФ с учётом компенсационной природы неустойки, периода \
+                просрочки, отсутствия доказательств наступления для истца тяжёлых последствий.";
+    base.chars().take(300).collect()
+}
+
+pub fn doc_id(i: usize) -> DocId {
+    DocId::parse(&format!("AbCd{i:04}xyZ")).expect("doc_id")
+}
+
+pub fn card(section: Section, i: usize) -> Card {
+    let id = doc_id(i);
+    let arbitral = section == Section::Arbitral;
+    Card {
+        sudact_title: if arbitral {
+            format!("Решение от 12 марта 2025 г. по делу № А40-{i}/2025")
+        } else {
+            format!("Решение № 2-{i}/2025 от 12 марта 2025 г. по делу № 2-{i}/2025")
+        },
+        court: Some(if arbitral {
+            "Арбитражный суд города Москвы (АС города Москвы)".into()
+        } else {
+            "Никулинский районный суд (Город Москва) - Гражданское".into()
+        }),
+        court_canonical: Some(if arbitral {
+            "Арбитражный суд города Москвы (АС города Москвы)".into()
+        } else {
+            "Никулинский районный суд (Город Москва)".into()
+        }),
+        category: if arbitral {
+            None
+        } else {
+            Some("Гражданское".into())
+        },
+        dispute: arbitral.then(|| {
+            "Экономические споры по гражданским правоотношениям, о неисполнении или ненадлежащем исполнении обязательств по договорам поставки".into()
+        }),
+        case_number: Some(if arbitral {
+            format!("А40-{i}/2025")
+        } else {
+            format!("2-{i}/2025")
+        }),
+        url: format!("https://sudact.ru/{}/doc/{id}/", section.as_str()),
+        doc_id: id,
+        section,
+        snippet: snippet(),
+        title_date: None,
+    }
+}
+
+pub fn section_result(section: Section, n: usize) -> SectionResult {
+    SectionResult {
+        section,
+        status: SectionStatus::Ok,
+        total_found: Some(3320),
+        total_is_lower_bound: false,
+        path: SearchPath::Ajax,
+        date_filter_suspect: false,
+        relaxed_fallback: false,
+        error: None,
+        results: (0..n).map(|i| card(section, i)).collect(),
+    }
+}
+
+pub fn search_output(sections: &[(Section, usize)]) -> SearchOutput {
+    SearchOutput {
+        source: SOURCE.into(),
+        evidence: EVIDENCE_RAW_SNIPPET.into(),
+        article: Some("Статья 333. Уменьшение неустойки(ГК РФ)".into()),
+        article_variants: vec![],
+        sections: sections
+            .iter()
+            .map(|(s, n)| section_result(*s, *n))
+            .collect(),
+        sections_skipped: vec![],
+        notes: vec![],
+        hints: vec![],
+        companion_hint: None,
+        next_cursor: None,
+        truncated: false,
+    }
+}
+
+fn quoted<T>(value: T, quote: &str) -> Option<Quoted<T>> {
+    Some(Quoted {
+        value,
+        quote: quote.into(),
+    })
+}
+
+pub fn header() -> Header {
+    Header {
+        court: quoted(
+            "Никулинский районный суд города Москвы".to_string(),
+            "Никулинский районный суд города Москвы в составе председательствующего судьи Иванова И. И.",
+        ),
+        case_number: quoted("2-5/2025".to_string(), "Дело № 2-5/2025"),
+        act_kind: quoted("РЕШЕНИЕ".to_string(), "Р Е Ш Е Н И Е"),
+        date_resolutive: quoted(
+            NaiveDate::from_ymd_opt(2025, 3, 12).expect("дата"),
+            "12 марта 2025 года",
+        ),
+        date_full: None,
+    }
+}
+
+pub fn decision_output(text: String, offset: usize, char_count: usize) -> DecisionOutput {
+    let id = doc_id(5);
+    DecisionOutput {
+        source: SOURCE.into(),
+        url: format!("https://sudact.ru/regular/doc/{id}/"),
+        doc_id: id,
+        section: Section::Regular,
+        sudact_title: "Решение № 2-5/2025 от 12 марта 2025 г. по делу № 2-5/2025".into(),
+        court: Some("Никулинский районный суд (Город Москва) - Гражданское".into()),
+        court_canonical: Some("Никулинский районный суд (Город Москва)".into()),
+        category: Some("Гражданское".into()),
+        header: header(),
+        char_count,
+        view: View::Full,
+        offset,
+        text: Some(text),
+        next_offset: None,
+        fragments: vec![],
+        related: vec![RelatedDoc {
+            doc_id: doc_id(6),
+            section: Section::Regular,
+            title: "Апелляционное определение по делу № 33-100/2025".into(),
+            url: format!("https://sudact.ru/regular/doc/{}/", doc_id(6)),
+        }],
+        links: PageLinks {
+            court: Some(EntityLink {
+                name: "Никулинский районный суд".into(),
+                target: EntityRef {
+                    section: Section::Regular,
+                    kind: EntityKind::Court,
+                    id: EntityId::parse("CourtAbc123").expect("id"),
+                },
+                url: "https://sudact.ru/regular/court/CourtAbc123/".into(),
+            }),
+            judges: vec![],
+            participants: vec![],
+        },
+        from_cache: false,
+        notes: vec![],
+        truncated: false,
+    }
+}
+
+pub fn sample_row(i: u32, excerpt_chars: usize) -> SampleRow {
+    SampleRow {
+        index: i,
+        part: "2025".into(),
+        weight: 12.5,
+        card: card(Section::Regular, i as usize),
+        header: Some(header()),
+        text_excerpt: Some("Текст акта. ".repeat(excerpt_chars / 12 + 1)),
+        text_error: None,
+    }
+}
+
+pub fn status_output() -> StatusOutput {
+    StatusOutput {
+        version: "0.1.0".into(),
+        parser_version: 1,
+        dicts_built_at: "2026-12-01".into(),
+        profile: "none".into(),
+        tools: vec!["sudact_search".into()],
+        search_path: "ajax".into(),
+        upstream: serde_json::json!({"breaker": "closed", "daily_used": 12}),
+        store: serde_json::json!({"documents": 3}),
+        canary: None,
+        jobs: None,
+        notes: vec![],
+    }
+}
+
+/// Подделка источника ответов.
+#[derive(Default)]
+pub struct Fake {
+    /// Задержка `search` (для проверки срока диалога и хода выполнения).
+    pub search_delay: Duration,
+    /// `search` возвращает ошибку `upstream_blocked`.
+    pub search_fails: bool,
+    /// Сколько раз вызывался `search`.
+    pub search_calls: AtomicUsize,
+    /// Токен отмены, переданный в `search`, сработал.
+    pub search_cancelled: Arc<AtomicBool>,
+}
+
+impl Fake {
+    pub fn new() -> Arc<Fake> {
+        Arc::new(Fake::default())
+    }
+}
+
+#[async_trait]
+impl Backend for Fake {
+    async fn search(
+        &self,
+        _input: SearchInput,
+        cancel: CancellationToken,
+    ) -> Result<SearchOutput, ToolError> {
+        self.search_calls.fetch_add(1, Ordering::SeqCst);
+        let flag = self.search_cancelled.clone();
+        let watch = cancel.clone();
+        tokio::spawn(async move {
+            watch.cancelled().await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        if !self.search_delay.is_zero() {
+            tokio::time::sleep(self.search_delay).await;
+        }
+        if self.search_fails {
+            return Err(ToolError {
+                retry_after_secs: Some(900),
+                ..ToolError::new(ErrorCode::UpstreamBlocked, "sudact ограничил доступ.")
+                    .with_action("Не повторяйте сейчас.")
+            });
+        }
+        Ok(search_output(&[
+            (Section::Regular, 3),
+            (Section::Arbitral, 2),
+        ]))
+    }
+
+    async fn get_decision(
+        &self,
+        _input: DecisionInput,
+        _cancel: CancellationToken,
+    ) -> Result<DecisionOutput, ToolError> {
+        Ok(decision_output("Текст акта.".into(), 0, 11))
+    }
+
+    async fn find_case(
+        &self,
+        _input: FindCaseInput,
+        _cancel: CancellationToken,
+    ) -> Result<FindCaseOutput, ToolError> {
+        Err(ToolError::new(ErrorCode::NotFound, "не используется"))
+    }
+
+    async fn find_court(
+        &self,
+        _input: FindCourtInput,
+        _cancel: CancellationToken,
+    ) -> Result<FindCourtOutput, ToolError> {
+        panic!("паника в подделке");
+    }
+
+    fn list_filters(&self, input: ListFiltersInput) -> Result<ListFiltersOutput, ToolError> {
+        Ok(ListFiltersOutput {
+            section: input.section,
+            filters: vec![FilterInfo {
+                param: "area".into(),
+                has_values: true,
+            }],
+            area: vec![sudact_mcp::domain::DictEntry {
+                code: "77".into(),
+                name: "Город Москва".into(),
+            }],
+            instance: vec![],
+            dicts_built_at: "2026-12-01".into(),
+        })
+    }
+
+    async fn find_candidates(
+        &self,
+        _input: FindCandidatesInput,
+        _cancel: CancellationToken,
+    ) -> Result<FindCandidatesOutput, ToolError> {
+        Err(ToolError::internal("не используется"))
+    }
+
+    async fn sample_start(
+        &self,
+        _input: SampleStartInput,
+        _cancel: CancellationToken,
+    ) -> Result<SampleStartOutput, ToolError> {
+        Err(ToolError::internal("не используется"))
+    }
+
+    async fn sample_status(
+        &self,
+        input: SampleStatusInput,
+    ) -> Result<SampleStatusOutput, ToolError> {
+        Err(ToolError::new(
+            ErrorCode::JobNotFound,
+            format!("Задание {} не найдено.", input.job_id),
+        ))
+    }
+
+    async fn sample_rows(&self, input: SampleRowsInput) -> Result<SampleRowsOutput, ToolError> {
+        Ok(SampleRowsOutput {
+            job_id: input.job_id,
+            offset: 0,
+            total_rows: 2,
+            rows: vec![sample_row(0, 100), sample_row(1, 100)],
+            next_offset: None,
+            notes: vec![],
+            truncated: false,
+        })
+    }
+
+    async fn status(&self) -> Result<StatusOutput, ToolError> {
+        Ok(status_output())
+    }
+
+    fn guide(&self, _input: GuideInput) -> Result<GuideOutput, ToolError> {
+        Ok(GuideOutput {
+            topic: None,
+            title: None,
+            content: None,
+            topics: vec![GuideTopicInfo {
+                id: "overview".into(),
+                title: "Обзор".into(),
+            }],
+        })
+    }
+}
+
+/// Обработчик поверх подделки.
+pub fn server(fake: Arc<Fake>, cfg: McpConfig) -> SudactMcp {
+    SudactMcp::with_backend(fake, cfg)
+}
