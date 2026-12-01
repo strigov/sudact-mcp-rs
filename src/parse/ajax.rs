@@ -50,13 +50,15 @@ pub fn parse_total_found(text: &str) -> Option<TotalFound> {
 /// `total_found`, `content`). Совместима с [`crate::upstream::AjaxInterpreter`].
 ///
 /// - тело не JSON (HTML вместо JSON — так сайт выводит на капчу) → `NotJson`;
-/// - статус `new` (или иной незавершённый) без содержимого → `Pending`;
+/// - статус `new` (или иной незавершённый) без карточек → `Pending`, даже если
+///   в ответе уже есть «не найдено»: пустая выдача бывает только у завершённого поиска;
 /// - лента свежих актов раздела вместо выдачи → `Landing`;
 /// - карточки → `Page`; если сайт при этом сообщил «не найдено» и показал выдачу
 ///   по ослабленному запросу — `Page` с `relaxed_fallback = true`;
-/// - «Документы не найдены» без карточек → `Page` без карточек с `total = 0`;
-/// - всё прочее (карточка без ссылки, ссылка в другой раздел, завершённый поиск
-///   без числа найденного и без карточек) → `Mismatch`.
+/// - «Документы не найдены» без карточек при статусе `finished` → `Page` без
+///   карточек с `total = 0`;
+/// - всё прочее (карточка без ссылки, ссылка в другой раздел, ответ без статуса
+///   и без карточек, завершённый поиск без числа найденного и без карточек) → `Mismatch`.
 pub fn interpret_ajax(section: Section, page: u32, body: &str) -> AjaxOutcome {
     let body = body.trim_start_matches('\u{feff}').trim();
     if body.starts_with('<') {
@@ -72,8 +74,16 @@ pub fn interpret_ajax(section: Section, page: u32, body: &str) -> AjaxOutcome {
         .iter()
         .filter_map(|k| obj.get(*k).and_then(Value::as_str).map(str::trim))
         .collect();
-    let finished = statuses.contains(&"finished");
+    // Завершён — только если все сообщённые статусы `finished` (architecture.md, 5.3).
+    let finished = !statuses.is_empty() && statuses.iter().all(|s| *s == "finished");
     let pending = !finished && !statuses.is_empty();
+    let status = if finished {
+        Status::Finished
+    } else if pending {
+        Status::Pending
+    } else {
+        Status::Unknown
+    };
     let total = match obj.get("total_found") {
         Some(Value::String(s)) => parse_total_found(s),
         Some(Value::Number(n)) => n.as_u64().map(TotalFound::exact),
@@ -89,10 +99,10 @@ pub fn interpret_ajax(section: Section, page: u32, body: &str) -> AjaxOutcome {
             relaxed_notice: false,
             feed_only: false,
         };
-        return classify(section, page, SearchPath::Ajax, total, empty, pending);
+        return classify(section, page, SearchPath::Ajax, total, empty, status);
     }
     match parse_results_html(section, content) {
-        Ok(results) => classify(section, page, SearchPath::Ajax, total, results, pending),
+        Ok(results) => classify(section, page, SearchPath::Ajax, total, results, status),
         Err(e) => AjaxOutcome::Mismatch(e.detail),
     }
 }
@@ -126,7 +136,15 @@ pub fn interpret_sync(section: Section, page: u32, body: &str) -> AjaxOutcome {
         };
     };
     match results_from_doc(section, &doc) {
-        Ok(results) => classify(section, page, SearchPath::Sync, Some(total), results, false),
+        // У синхронной страницы статуса нет: её приём — правило числа найденного.
+        Ok(results) => classify(
+            section,
+            page,
+            SearchPath::Sync,
+            Some(total),
+            results,
+            Status::Finished,
+        ),
         Err(e) => AjaxOutcome::Mismatch(e.detail),
     }
 }
@@ -167,6 +185,17 @@ fn parent_total(el: ElementRef<'_>) -> Option<TotalFound> {
     None
 }
 
+/// Состояние поиска по полям `status` и `search_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// Все сообщённые статусы — `finished`.
+    Finished,
+    /// Статус есть, но поиск не завершён (`new` и прочие).
+    Pending,
+    /// Статуса в ответе нет.
+    Unknown,
+}
+
 /// Итог разбора по выдаче и числу найденного.
 fn classify(
     section: Section,
@@ -174,7 +203,7 @@ fn classify(
     path: SearchPath,
     total: Option<TotalFound>,
     results: ResultsList,
-    pending: bool,
+    status: Status,
 ) -> AjaxOutcome {
     let page_of = |total, cards, has_next, relaxed_fallback| {
         AjaxOutcome::Page(SearchPage {
@@ -198,6 +227,17 @@ fn classify(
         let relaxed = results.relaxed_notice || says_nothing_found;
         return page_of(total, results.cards, results.has_next, relaxed);
     }
+    // Без карточек результат — только у завершённого поиска: незавершённый ждёт,
+    // ответ без статуса пустой выдачей не считается (architecture.md, 5.3).
+    match status {
+        Status::Finished => {}
+        Status::Pending => return AjaxOutcome::Pending,
+        Status::Unknown => {
+            return AjaxOutcome::Mismatch(
+                "ответ поиска без статуса и без карточек: пустой выдачей не считается".into(),
+            );
+        }
+    }
     if says_nothing_found {
         return page_of(Some(TotalFound::ZERO), Vec::new(), false, false);
     }
@@ -209,7 +249,6 @@ fn classify(
             "сайт сообщил о {} найденных документах, но на первой странице нет карточек",
             t.count
         )),
-        None if pending => AjaxOutcome::Pending,
         None => AjaxOutcome::Mismatch(
             "поиск завершён, но в ответе нет ни карточек, ни числа найденного".into(),
         ),
@@ -308,6 +347,57 @@ mod tests {
         assert!(matches!(
             interpret_ajax(Section::Regular, 1, "{}"),
             AjaxOutcome::Mismatch(_)
+        ));
+    }
+
+    #[test]
+    fn unfinished_or_statusless_not_found_is_not_empty() {
+        // Незавершённый поиск с «не найдено» — ждать, а не «в sudact не найдено».
+        for body in [
+            json(
+                "new",
+                "Документы не найдены",
+                "<div class=\"prompting3\">не найдено</div>",
+            ),
+            r#"{"status":"new","search_status":"new","total_found":0,"content":""}"#.to_string(),
+            r#"{"status":"new","search_status":"new","total_found":"Документы не найдены"}"#
+                .to_string(),
+            r#"{"status":"new","content":"<div class=\"prompting3\">не найдено</div>"}"#
+                .to_string(),
+            json("error", "Документы не найдены", ""),
+            // Статусы расходятся: поиск не завершён.
+            r#"{"status":"finished","search_status":"new","total_found":"Документы не найдены"}"#
+                .to_string(),
+        ] {
+            assert_eq!(
+                interpret_ajax(Section::Regular, 1, &body),
+                AjaxOutcome::Pending,
+                "{body}"
+            );
+        }
+        // Без статуса вовсе — не пустая выдача, а несовпадение вёрстки.
+        for body in [
+            r#"{"total_found":"Документы не найдены"}"#,
+            r#"{"total_found":0,"content":"<div class=\"prompting3\">не найдено</div>"}"#,
+            r#"{"total_found":"Найдено 600 документов","content":""}"#,
+        ] {
+            for page in [1, 51] {
+                assert!(
+                    matches!(
+                        interpret_ajax(Section::Regular, page, body),
+                        AjaxOutcome::Mismatch(_)
+                    ),
+                    "{body}"
+                );
+            }
+        }
+        // Карточки — выдача и без статуса (положительный признак).
+        let content = format!("<ul class=\"results\">{}</ul>", card("AAAAAA1"));
+        let body = serde_json::json!({"total_found": "Найдено 1 документ", "content": content})
+            .to_string();
+        assert!(matches!(
+            interpret_ajax(Section::Regular, 1, &body),
+            AjaxOutcome::Page(_)
         ));
     }
 

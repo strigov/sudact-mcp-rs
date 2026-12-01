@@ -41,6 +41,7 @@ static PAGE_NEXT_LINK: LazyLock<Selector> = LazyLock::new(|| sel(".page-next a[h
 static PAGER_ACTIVE: LazyLock<Selector> = LazyLock::new(|| sel("ul.pager li.active"));
 static PAGER_LINKS: LazyLock<Selector> = LazyLock::new(|| sel("ul.pager a[href]"));
 static FEED: LazyLock<Selector> = LazyLock::new(|| sel("ul.results2"));
+static CARD_LISTS: LazyLock<Selector> = LazyLock::new(|| sel("ul.results:not(.d)"));
 
 static PO_DELU: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"по\s+делу\s*№\s*([^\s,;]+)").expect("regex"));
@@ -98,6 +99,32 @@ pub(crate) fn cards_in(section: Section, scope: ElementRef<'_>) -> Result<Vec<Ca
         }
     }
     Ok(cards)
+}
+
+/// Есть ли на странице список карточек, пусть и без карточек: `ul.results`, который
+/// не служит навигацией (пуст или не все его пункты — `li.wos`). Пункты «Документ снят
+/// с публикации» — тоже признак списка.
+pub(crate) fn card_list_present(scope: ElementRef<'_>) -> bool {
+    scope.select(&CARD_LISTS).any(|ul| {
+        let mut items = ul
+            .children()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| e.value().name() == "li")
+            .peekable();
+        items.peek().is_none() || items.any(|li| !has_class(li, "wos"))
+    })
+}
+
+/// Прямое сообщение сайта «не найдено» (`div.prompting3` и подобные).
+pub(crate) fn not_found_notice(scope: ElementRef<'_>) -> bool {
+    scope
+        .select(&PROMPTING)
+        .any(|e| fold(&inline_text(e)).contains("не найден"))
+}
+
+/// Есть ли пункты списка карточек (в том числе «Документ снят с публикации»).
+pub(crate) fn card_items_present(scope: ElementRef<'_>) -> bool {
+    scope.select(&CARD_ITEMS).next().is_some()
 }
 
 /// Лента свежих актов раздела (`ul.results2`) без карточек выдачи (`ul.results`).

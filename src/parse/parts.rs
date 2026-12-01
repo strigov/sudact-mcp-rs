@@ -49,8 +49,13 @@ fn skip_inline_ws(s: &str) -> &str {
 /// строки с двоеточием; в любом написании с двоеточием в конце строки.
 fn is_marker(text: &str, m: &Match<'_>) -> bool {
     let word = m.as_str();
-    let line_prefix = text[..m.start()].rsplit('\n').next().unwrap_or("");
-    let at_line_start = line_prefix.trim().is_empty();
+    // Назад — только по пробелам: цена ограничена пробелами перед словом, а не длиной
+    // строки (иначе длинная строка из маркеров разбирается квадратично).
+    let at_line_start = text[..m.start()]
+        .chars()
+        .rev()
+        .find(|&c| c == '\n' || !c.is_whitespace())
+        .is_none_or(|c| c == '\n');
     let after = skip_inline_ws(&text[m.end()..]);
     let eol = |s: &str| s.is_empty() || s.starts_with('\n');
     let colon = after.starts_with(':');

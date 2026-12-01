@@ -8,8 +8,14 @@
 //! узел, весь текст которого — такая фраза (заголовок, ссылка, строка), а ссылки
 //! на акты дела идут внутри него или следом за ним до следующего заголовка.
 //! Маркер ищется по всей странице; текст акта обрывается на нём, поэтому блок
-//! не попадает в текст, даже если стоит сразу после акта.
+//! не попадает в текст, даже если стоит сразу после акта. Строка с той же фразой
+//! внутри текста акта маркером не считается: маркер — заголовок, ссылка на поиск
+//! по делу или фраза, за которой идут ссылки на акты.
+//!
+//! Конец текста ищется на любой глубине: вёрстка sudact небрежна, и незакрытый
+//! в тексте тег (`<span>`, `<b>`, `<center>`) вкладывает нижние блоки в себя.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -22,9 +28,9 @@ use super::parts::mark_parts;
 use super::results::{Justice, landing_feed, parse_justice, sel};
 use super::text::{
     NodeRef, Visit, Visitor, collapse_ws, fold, has_class, inline_text, is_ad, is_block,
-    is_heading, is_skipped, nodes_to_text, short_inline_text, walk,
+    is_heading, is_skipped, nodes_to_text_until, short_inline_text, walk,
 };
-use crate::domain::ids::{EntityKind, doc_url};
+use crate::domain::ids::{DocRef, EntityKind, doc_url};
 use crate::domain::{Decision, DocId, EntityLink, PARSER_VERSION, PageLinks, RelatedDoc, Section};
 
 static H1: LazyLock<Selector> = LazyLock::new(|| sel("h1"));
@@ -97,9 +103,8 @@ pub fn parse_decision(
         ParseError::new("на странице акта нет разделителя hr.hr-h1 перед текстом")
     })?;
 
-    let related_anchors = related_markers(root);
-    let (body, rest) = split_body(hr, &related_anchors);
-    let text = nodes_to_text(body);
+    let related_anchors = confirmed_markers(root, section, doc_id, related_markers(root));
+    let (text, rest) = split_body(hr, &related_anchors);
     if text.is_empty() {
         return Err(ParseError::new("текст акта после hr.hr-h1 пуст"));
     }
@@ -196,26 +201,31 @@ fn page_title(root: ElementRef<'_>) -> Option<String> {
     })
 }
 
-/// Текст акта — узлы после `hr` до первого нижнего блока, рекламного подвала
-/// или блока «документы по делу»; остальное — нижние блоки.
-fn split_body<'a>(
-    hr: ElementRef<'a>,
-    related: &[NodeRef<'a>],
-) -> (Vec<NodeRef<'a>>, Vec<NodeRef<'a>>) {
-    // Узлы, внутри которых есть маркер «документы по делу».
-    let mut scope: Vec<NodeRef<'a>> = Vec::new();
-    for anchor in related {
-        scope.push(*anchor);
-        scope.extend(anchor.ancestors());
+/// Текст акта — всё после `hr` до первого по порядку документа (на любой глубине)
+/// нижнего блока, рекламного подвала или маркера «документы по делу»; остальное —
+/// нижние блоки: узел остановки, его следующие соседи и следующие соседи его
+/// предков до уровня `hr`.
+fn split_body<'a>(hr: ElementRef<'a>, related: &[NodeRef<'a>]) -> (String, Vec<NodeRef<'a>>) {
+    let related: HashSet<_> = related.iter().map(|n| n.id()).collect();
+    let stop = hr
+        .next_siblings()
+        .flat_map(|n| n.descendants())
+        .find(|n| related.contains(&n.id()) || ElementRef::wrap(*n).is_some_and(ends_body));
+    let text = nodes_to_text_until(hr.next_siblings(), stop);
+    let Some(stop) = stop else {
+        return (text, Vec::new());
+    };
+    let top = hr.parent();
+    let mut rest = vec![stop];
+    let mut cur = stop;
+    loop {
+        rest.extend(cur.next_siblings());
+        match cur.parent() {
+            Some(parent) if Some(parent) != top => cur = parent,
+            _ => break,
+        }
     }
-    let siblings: Vec<NodeRef<'a>> = hr.next_siblings().collect();
-    let cut = siblings
-        .iter()
-        .position(|n| scope.contains(n) || ElementRef::wrap(*n).is_some_and(ends_body))
-        .unwrap_or(siblings.len());
-    let mut body = siblings;
-    let rest = body.split_off(cut);
-    (body, rest)
+    (text, rest)
 }
 
 fn ends_body(el: ElementRef<'_>) -> bool {
@@ -240,9 +250,14 @@ fn is_related_heading(s: &str) -> bool {
     RELATED_HEADING.is_match(n)
 }
 
-/// Маркеры блока «документы по делу»: самые внешние узлы, весь текст которых — фраза маркера.
+/// Кандидаты в маркеры блока «документы по делу»: самые внешние узлы, весь текст
+/// которых — фраза маркера. Подтверждает их [`confirmed_markers`].
 fn related_markers<'a>(root: ElementRef<'a>) -> Vec<NodeRef<'a>> {
     let mut anchors: Vec<NodeRef<'a>> = Vec::new();
+    let mut seen = HashSet::new();
+    // Текст предка разбирается один раз: иначе каждый текстовый узел большого
+    // контейнера (`td.h-col1`) заново собирал бы весь его текст.
+    let mut verdicts: HashMap<_, Option<bool>> = HashMap::new();
     for node in root.descendants() {
         let Some(t) = node.value().as_text() else {
             continue;
@@ -257,16 +272,19 @@ fn related_markers<'a>(root: ElementRef<'a>) -> Vec<NodeRef<'a>> {
             let Some(parent) = cur.parent().and_then(ElementRef::wrap) else {
                 break;
             };
-            let Some(text) = short_inline_text(parent, 200) else {
+            let verdict = *verdicts
+                .entry(parent.id())
+                .or_insert_with(|| short_inline_text(parent, 200).map(|t| is_related_heading(&t)));
+            let Some(is_marker) = verdict else {
                 break;
             };
-            if is_related_heading(&text) {
+            if is_marker {
                 anchor = Some(*parent);
             }
             cur = *parent;
         }
         if let Some(a) = anchor
-            && !anchors.contains(&a)
+            && seen.insert(a.id())
         {
             anchors.push(a);
         }
@@ -274,54 +292,145 @@ fn related_markers<'a>(root: ElementRef<'a>) -> Vec<NodeRef<'a>> {
     anchors
 }
 
-/// Ссылки на акты того же раздела внутри маркеров и следом за ними до заголовка.
-fn collect_related(section: Section, this: &DocId, anchors: &[NodeRef<'_>]) -> Vec<RelatedDoc> {
-    let mut out: Vec<RelatedDoc> = Vec::new();
-    let mut push = |a: ElementRef<'_>| {
-        let Some(doc) = a.value().attr("href").and_then(doc_link) else {
-            return;
-        };
-        if doc.section != section
-            || &doc.doc_id == this
-            || out.iter().any(|r| r.doc_id == doc.doc_id)
-        {
-            return;
+/// Маркеры, за которыми действительно стоит блок «документы по делу»: заголовок
+/// (`h1`–`h6`), ссылка на поиск по делу («Показать все документы по этому делу»)
+/// или фраза, после которой есть ссылки на акты того же раздела. Строка с той же
+/// фразой внутри текста акта без таких ссылок — не маркер и текст не обрывает.
+fn confirmed_markers<'a>(
+    root: ElementRef<'a>,
+    section: Section,
+    this: &DocId,
+    candidates: Vec<NodeRef<'a>>,
+) -> Vec<NodeRef<'a>> {
+    if candidates.is_empty() {
+        return candidates;
+    }
+    // Узлы, в которых есть ссылка на акт того же раздела: сами ссылки и их предки
+    // (каждый узел — один раз).
+    let mut holders = HashSet::new();
+    for a in root.select(&LINKS) {
+        if related_doc(section, this, a).is_none() {
+            continue;
         }
-        let mut title = inline_text(a);
-        if title.is_empty() {
-            title = a.value().attr("title").map(collapse_ws).unwrap_or_default();
+        for n in std::iter::once(*a).chain(a.ancestors()) {
+            if !holders.insert(n.id()) {
+                break;
+            }
         }
-        out.push(RelatedDoc {
-            url: doc.url(),
-            doc_id: doc.doc_id,
-            section,
-            title,
-        });
-    };
-    let mut visit = |el: ElementRef<'_>| {
-        if el.value().name() == "a" {
-            push(el);
-        }
-        el.select(&LINKS).for_each(&mut push);
-    };
-    for anchor in anchors {
-        if let Some(el) = ElementRef::wrap(*anchor) {
-            visit(el);
-        }
-        for sib in anchor.next_siblings() {
-            let Some(el) = ElementRef::wrap(sib) else {
-                continue;
-            };
+    }
+    let ids: HashSet<_> = candidates.iter().map(|n| n.id()).collect();
+    // Отрезок кандидата кончается на следующем кандидате-соседе; тогда в счёт идут
+    // и ссылки того отрезка. Обход с конца — каждый сосед просматривается один раз.
+    let mut has_links: HashMap<_, bool> = HashMap::new();
+    for anchor in candidates.iter().rev() {
+        let mut found = false;
+        let next = scan_segment(
+            *anchor,
+            |n| ids.contains(&n.id()),
+            |el| found = found || holders.contains(&el.id()),
+        );
+        let inherited = next.is_some_and(|n| has_links.get(&n.id()).copied().unwrap_or(false));
+        has_links.insert(anchor.id(), found || inherited);
+    }
+    candidates
+        .into_iter()
+        .filter(|a| {
+            has_links.get(&a.id()).copied().unwrap_or(false)
+                || ElementRef::wrap(*a)
+                    .is_some_and(|e| is_heading(e.value().name()) || is_case_search_link(e))
+        })
+        .collect()
+}
+
+/// Ссылка на поиск актов дела: `/раздел/doc/?раздел-case_doc=…`.
+fn is_case_search_link(el: ElementRef<'_>) -> bool {
+    el.value().name() == "a"
+        && el
+            .value()
+            .attr("href")
+            .is_some_and(|h| h.contains("/doc/?") && h.contains("case_doc="))
+}
+
+/// Обходит отрезок маркера: сам маркер и его следующих соседей до заголовка, `hr`,
+/// нижнего блока или следующего маркера (`is_anchor`). Возвращает маркер, на котором
+/// отрезок кончился.
+fn scan_segment<'a>(
+    anchor: NodeRef<'a>,
+    is_anchor: impl Fn(NodeRef<'a>) -> bool,
+    mut visit: impl FnMut(ElementRef<'a>),
+) -> Option<NodeRef<'a>> {
+    if let Some(el) = ElementRef::wrap(anchor) {
+        visit(el);
+    }
+    for sib in anchor.next_siblings() {
+        let el = ElementRef::wrap(sib);
+        if el.is_some_and(|el| {
             let name = el.value().name();
-            if is_heading(name)
+            is_heading(name)
                 || name == "hr"
                 || has_class(el, "h-col1-spacer")
                 || has_class(el, "footer_adv")
-            {
-                break;
-            }
+        }) {
+            return None;
+        }
+        if is_anchor(sib) {
+            return Some(sib);
+        }
+        if let Some(el) = el {
             visit(el);
         }
+    }
+    None
+}
+
+/// Акт того же раздела, на который ведёт ссылка (кроме этого акта).
+fn related_doc(section: Section, this: &DocId, a: ElementRef<'_>) -> Option<DocRef> {
+    let doc = a.value().attr("href").and_then(doc_link)?;
+    (doc.section == section && &doc.doc_id != this).then_some(doc)
+}
+
+/// Ссылки на акты того же раздела внутри маркеров и следом за ними до заголовка.
+fn collect_related(section: Section, this: &DocId, anchors: &[NodeRef<'_>]) -> Vec<RelatedDoc> {
+    let ids: HashSet<_> = anchors.iter().map(|n| n.id()).collect();
+    let mut out: Vec<RelatedDoc> = Vec::new();
+    let mut seen: HashSet<DocId> = HashSet::new();
+    // Поддерево, уже просмотренное отрезком другого маркера, заново не обходится:
+    // его ссылки уже учтены (вложенные маркеры иначе дают квадратичный обход).
+    let mut visited = HashSet::new();
+    for anchor in anchors {
+        // Отрезок кончается на следующем маркере: тот обойдёт остаток сам.
+        scan_segment(
+            *anchor,
+            |n| ids.contains(&n.id()),
+            |el| {
+                let mut stack = vec![*el];
+                while let Some(node) = stack.pop() {
+                    if !visited.insert(node.id()) {
+                        continue;
+                    }
+                    stack.extend(node.children().rev());
+                    let Some(a) = ElementRef::wrap(node).filter(|e| e.value().name() == "a") else {
+                        continue;
+                    };
+                    let Some(doc) = related_doc(section, this, a) else {
+                        continue;
+                    };
+                    if !seen.insert(doc.doc_id.clone()) {
+                        continue;
+                    }
+                    let mut title = inline_text(a);
+                    if title.is_empty() {
+                        title = a.value().attr("title").map(collapse_ws).unwrap_or_default();
+                    }
+                    out.push(RelatedDoc {
+                        url: doc.url(),
+                        doc_id: doc.doc_id,
+                        section,
+                        title,
+                    });
+                }
+            },
+        );
     }
     out
 }
@@ -562,6 +671,36 @@ mod tests {
         let d = parse_decision(Section::Regular, &id(), &html).unwrap();
         assert_eq!(d.text, "Текст акта");
         assert_eq!(d.related.len(), 1);
+
+        // Ссылка на поиск по делу без заголовка и без ссылок на акты — тоже маркер.
+        let html = page(
+            "Текст акта<br>\
+             <a href=\"/regular/doc/?regular-case_doc=2-1/2026\">Показать все документы по этому делу</a><br>",
+        );
+        let d = parse_decision(Section::Regular, &id(), &html).unwrap();
+        assert_eq!(d.text, "Текст акта");
+        assert!(d.related.is_empty());
+
+        // Строка-фраза, за которой сразу другой маркер со ссылками, — часть блока.
+        let html = page(
+            "Текст акта<br>Документы дела<br><b>Последние документы по делу:</b><br>\
+             <a href=\"/regular/doc/AAAAAA111111/\">Решение</a><br>",
+        );
+        let d = parse_decision(Section::Regular, &id(), &html).unwrap();
+        assert_eq!(d.text, "Текст акта");
+        assert_eq!(d.related.len(), 1);
+
+        // Строка-фраза в тексте без ссылок за ней — не маркер, даже если ниже есть
+        // настоящий блок под заголовком.
+        let html = page(
+            "Начало<br>Документы по делу:<br>Продолжение акта.<br>\
+             <h3>Последние документы по делу:</h3><a href=\"/regular/doc/AAAAAA111111/\">Решение</a><br>\
+             <h3>Суд:</h3>Суд <a href=\"/regular/court/I2RANpIcphUR/\">(подробнее)</a><br>",
+        );
+        let d = parse_decision(Section::Regular, &id(), &html).unwrap();
+        assert_eq!(d.text, "Начало\nДокументы по делу:\nПродолжение акта.");
+        assert_eq!(d.related.len(), 1);
+        assert!(d.links.court.is_some());
 
         // Фраза внутри текста акта — не маркер.
         let html = page("Иные документы по делу суду не представлены.<br>Конец.");

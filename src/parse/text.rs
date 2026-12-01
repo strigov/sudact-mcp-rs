@@ -100,6 +100,10 @@ pub(crate) enum Visit {
 
 /// Посетитель обхода дерева.
 pub(crate) trait Visitor<'a> {
+    /// Прекратить обход перед этим узлом (до `text` и `open`).
+    fn halt(&mut self, _node: NodeRef<'a>) -> bool {
+        false
+    }
     fn text(&mut self, _text: &'a str) {}
     fn open(&mut self, _el: ElementRef<'a>) -> Visit {
         Visit::Descend
@@ -127,6 +131,9 @@ pub(crate) fn walk<'a, V: Visitor<'a>>(
                 }
                 Frame::Open(node) => node,
             };
+            if v.halt(node) {
+                return true;
+            }
             let descend = match node.value() {
                 Node::Text(t) => {
                     v.text(t);
@@ -239,12 +246,42 @@ impl<'a> Visitor<'a> for TextBuf {
 /// строки обрезаны, подряд не больше одной пустой строки; скрипты, стили и реклама
 /// отброшены.
 pub(crate) fn nodes_to_text<'a>(nodes: impl IntoIterator<Item = NodeRef<'a>>) -> String {
-    let mut buf = TextBuf {
-        multiline: true,
-        ..TextBuf::default()
+    nodes_to_text_until(nodes, None)
+}
+
+/// То же, что [`nodes_to_text`], но обход прекращается на узле `stop` (на любой
+/// глубине): ни он, ни всё после него в текст не попадают.
+pub(crate) fn nodes_to_text_until<'a>(
+    nodes: impl IntoIterator<Item = NodeRef<'a>>,
+    stop: Option<NodeRef<'a>>,
+) -> String {
+    struct Until<'a> {
+        buf: TextBuf,
+        stop: Option<NodeRef<'a>>,
+    }
+    impl<'a> Visitor<'a> for Until<'a> {
+        fn halt(&mut self, node: NodeRef<'a>) -> bool {
+            self.stop == Some(node)
+        }
+        fn text(&mut self, text: &'a str) {
+            self.buf.text(text);
+        }
+        fn open(&mut self, el: ElementRef<'a>) -> Visit {
+            self.buf.open(el)
+        }
+        fn close(&mut self, el: ElementRef<'a>) {
+            self.buf.close(el);
+        }
+    }
+    let mut v = Until {
+        buf: TextBuf {
+            multiline: true,
+            ..TextBuf::default()
+        },
+        stop,
     };
-    walk(nodes, &mut buf);
-    normalize_lines(&buf.out)
+    walk(nodes, &mut v);
+    normalize_lines(&v.buf.out)
 }
 
 /// Текст элемента одной строкой: пробелы схлопнуты, скрипты и реклама отброшены.
