@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -220,6 +219,7 @@ pub async fn serve(app: Router, listen: SocketAddr, ct: CancellationToken) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
     use rmcp::model::{ServerCapabilities, ServerConfig};
     use tower::ServiceExt;
 
