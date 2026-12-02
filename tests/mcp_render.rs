@@ -216,7 +216,10 @@ fn decision_fragments_and_next_offset() {
     assert!(text.contains("Фрагменты с совпадениями (1):\n[offset 1234] «суд снизил неустойку»"));
     let mut out = decision_output("абв".into(), 100, 90_000);
     out.next_offset = Some(103);
-    assert!(out.render().contains("Продолжение текста: offset = 103"));
+    assert!(
+        out.render()
+            .contains("Продолжение текста: view = full, offset = 103")
+    );
 }
 
 #[test]
@@ -234,8 +237,47 @@ fn decision_truncates_text_with_continuation() {
     assert_eq!(next, 1000 + kept);
     // Режется по концу абзаца.
     assert!(value["text"].as_str().unwrap().ends_with('\n'));
-    assert!(text.contains(&format!("продолжение — offset={next}")));
-    assert!(text.contains(&format!("Продолжение текста: offset = {next}")));
+    assert!(text.contains(&format!("продолжение — view=full, offset={next}")));
+    assert!(text.contains(&format!("Продолжение текста: view = full, offset = {next}")));
+}
+
+/// Ссылка на акт целиком — только когда в ответе не весь текст акта.
+#[test]
+fn decision_links_the_whole_act_when_text_is_partial() {
+    let link_of = |out: &DecisionOutput| {
+        let links = out.resource_links();
+        assert!(links.len() <= 1);
+        links.into_iter().next()
+    };
+    // Весь текст: ссылки нет.
+    let out = decision_output("Текст акта.".into(), 0, 11);
+    assert!(link_of(&out).is_none());
+    // Шапка и резолютив длинного акта.
+    let mut out = decision_output("Шапка.\n[…]\nРЕШИЛ: иск удовлетворить.".into(), 0, 5000);
+    out.view = View::Operative;
+    let link = link_of(&out).expect("ссылка на акт");
+    assert_eq!(link.uri, format!("sudact://act/regular/{}", out.doc_id));
+    assert_eq!(link.name, format!("Полный текст акта {}", out.doc_id));
+    assert_eq!(link.mime_type.as_deref(), Some("text/markdown"));
+    assert!(link.description.as_deref().is_some_and(|d| !d.is_empty()));
+    // Окно полного текста с продолжением и окно не с начала.
+    let mut out = decision_output("абв".into(), 0, 90_000);
+    out.next_offset = Some(3);
+    assert!(link_of(&out).is_some());
+    let out = decision_output("вг".into(), 2, 4);
+    assert!(link_of(&out).is_some());
+    // Фрагменты вместо текста.
+    let mut out = decision_output(String::new(), 0, 90_000);
+    out.text = None;
+    assert!(link_of(&out).is_some());
+    // Весь текст, усечённый по потолку ответа, — ссылка появляется после fit.
+    let body = "Суд установил обстоятельства дела.\n".repeat(2000);
+    let len = char_len(&body);
+    let mut out = decision_output(body, 0, len);
+    assert!(link_of(&out).is_none());
+    let _ = out.fit(MAX_RESPONSE_CHARS);
+    assert!(out.next_offset.is_some());
+    assert!(link_of(&out).is_some());
 }
 
 #[test]

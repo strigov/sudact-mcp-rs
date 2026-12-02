@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mcp_common::{Fake, server};
+use mcp_common::{Fake, server, structured};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResult, ClientConfig, ErrorCode as RpcCode,
     GetPromptRequestParams, GetSkillRequestParams, JsonObject, ProgressNotificationParam,
@@ -28,12 +28,16 @@ use sudact_mcp::mcp::{LIST_TTL_MS, McpConfig, SudactMcp};
 #[derive(Clone, Default)]
 struct Client {
     legacy: bool,
+    /// Ревизия для `initialize` вместо 2025-11-25.
+    version: Option<ProtocolVersion>,
     progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
 }
 
 impl ClientHandler for Client {
     fn get_info(&self) -> ClientConfig {
-        if self.legacy {
+        if let Some(v) = &self.version {
+            ClientConfig::default().with_protocol_version(v.clone())
+        } else if self.legacy {
             ClientConfig::default().with_protocol_version(ProtocolVersion::V_2025_11_25)
         } else {
             ClientConfig::default()
@@ -201,12 +205,15 @@ async fn tools_list_with_cache_hints_titles_annotations_schemas() {
         assert!(!title.is_empty() && title.chars().count() <= 40, "{title}");
         assert_eq!(t.description.as_deref(), assets::tool_description(&t.name));
         assert_eq!(t.input_schema["type"], "object", "{}", t.name);
-        assert_eq!(
-            t.output_schema.as_ref().expect("outputSchema")["type"],
-            "object",
-            "{}",
+        // Схема входа ужата: без $defs и описаний полей.
+        let input = serde_json::to_string(&*t.input_schema).unwrap();
+        assert!(
+            !input.contains("$defs") && !input.contains("\"description\""),
+            "{}: {input}",
             t.name
         );
+        // По умолчанию схем выхода нет (structuredContent выключен).
+        assert!(t.output_schema.is_none(), "{}", t.name);
         let a = t.annotations.as_ref().expect("annotations");
         assert_eq!(a.title.as_deref(), Some(title));
         let open = matches!(
@@ -238,7 +245,25 @@ async fn tools_list_with_cache_hints_titles_annotations_schemas() {
     let page = c.list_tools(None).await.expect("tools/list");
     assert_eq!(page.tools.len(), 11);
     assert_eq!(page.ttl_ms, None);
+    assert!(page.tools.iter().all(|t| t.output_schema.is_none()));
     c.cancel().await.unwrap();
+
+    // С --structured-output — схемы выхода у всех инструментов, вход тот же.
+    for (c, _) in [
+        modern(server(Fake::new(), structured())).await,
+        legacy(server(Fake::new(), structured())).await,
+    ] {
+        let page = c.list_tools(None).await.expect("tools/list");
+        assert_eq!(page.tools.len(), 11);
+        for t in &page.tools {
+            let out = t.output_schema.as_ref().expect("outputSchema");
+            assert_eq!(out["type"], "object", "{}", t.name);
+            let plain = server(Fake::new(), McpConfig::default());
+            let same = plain.tools().iter().find(|p| p.name == t.name).unwrap();
+            assert_eq!(same.input_schema, t.input_schema);
+        }
+        c.cancel().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -313,10 +338,71 @@ async fn bad_arguments_are_tool_errors_without_reaching_the_backend() {
     c.cancel().await.unwrap();
 }
 
+/// По умолчанию ответ — один текстовый блок без `structuredContent`: клиент
+/// отдаёт модели наш текст, а не JSON.
 #[tokio::test]
-async fn success_has_one_text_block_and_structured_content() {
+async fn success_is_one_text_block_without_structured_content() {
     let fake = Fake::new();
-    let (c, _) = legacy(server(fake.clone(), McpConfig::default())).await;
+    for (c, _) in [
+        legacy(server(fake.clone(), McpConfig::default())).await,
+        modern(server(fake.clone(), McpConfig::default())).await,
+    ] {
+        let r = c
+            .call_tool(call("sudact_search", json!({"query": "неустойка"})))
+            .await
+            .expect("результат");
+        assert_eq!(r.is_error, Some(false));
+        let text = text_of(&r);
+        assert!(text.contains("## Суды общей юрисдикции (regular): найдено 3 320; показано 3"));
+        assert!(!text.trim_start().starts_with('{'), "текст — не JSON");
+        assert!(r.structured_content.is_none());
+
+        // Инструменты без аргументов и локальные.
+        let r = c
+            .call_tool(CallToolRequestParams::new("sudact_status"))
+            .await
+            .unwrap();
+        assert_eq!(r.is_error, Some(false));
+        assert!(text_of(&r).contains("Схема поиска: ajax"));
+        assert!(r.structured_content.is_none());
+        let r = c
+            .call_tool(call("sudact_list_filters", json!({"section": "regular"})))
+            .await
+            .unwrap();
+        assert!(text_of(&r).contains("Город Москва [77]"));
+        let r = c
+            .call_tool(call("sudact_sample_rows", json!({"job_id": "j"})))
+            .await
+            .unwrap();
+        assert!(text_of(&r).contains("Задание j: строки 0–1 из 2"));
+        assert!(r.structured_content.is_none());
+        let r = c
+            .call_tool(CallToolRequestParams::new("sudact_guide"))
+            .await
+            .unwrap();
+        assert!(text_of(&r).contains("overview — Обзор"));
+        // Ошибка: объект ошибки — в _meta, как и со structuredContent.
+        let r = c
+            .call_tool(call("sudact_sample_status", json!({"job_id": "j9"})))
+            .await
+            .unwrap();
+        assert_eq!(r.is_error, Some(true));
+        assert!(r.structured_content.is_none());
+        assert_eq!(
+            r.meta.as_ref().unwrap()["sudact/error"]["code"],
+            "job_not_found"
+        );
+        c.cancel().await.unwrap();
+    }
+    assert_eq!(fake.search_calls.load(Ordering::SeqCst), 2);
+}
+
+/// С `--structured-output` — прежнее поведение: текст и `structuredContent`
+/// из одной усечённой структуры.
+#[tokio::test]
+async fn structured_output_adds_structured_content() {
+    let fake = Fake::new();
+    let (c, _) = legacy(server(fake.clone(), structured())).await;
     let r = c
         .call_tool(call("sudact_search", json!({"query": "неустойка"})))
         .await
@@ -324,25 +410,11 @@ async fn success_has_one_text_block_and_structured_content() {
     assert_eq!(r.is_error, Some(false));
     let text = text_of(&r);
     assert!(text.contains("## Суды общей юрисдикции (regular): найдено 3 320; показано 3"));
-    assert!(!text.trim_start().starts_with('{'), "текст — не JSON");
     let sc = r.structured_content.as_ref().expect("structuredContent");
     assert_eq!(sc["source"], "sudact");
     assert_eq!(sc["sections"].as_array().unwrap().len(), 2);
     assert_eq!(sc["truncated"], false);
-    assert_eq!(fake.search_calls.load(Ordering::SeqCst), 1);
 
-    // Инструменты без аргументов и локальные.
-    let r = c
-        .call_tool(CallToolRequestParams::new("sudact_status"))
-        .await
-        .unwrap();
-    assert_eq!(r.is_error, Some(false));
-    assert!(text_of(&r).contains("Схема поиска: ajax"));
-    let r = c
-        .call_tool(call("sudact_list_filters", json!({"section": "regular"})))
-        .await
-        .unwrap();
-    assert!(text_of(&r).contains("Город Москва [77]"));
     let r = c
         .call_tool(call("sudact_sample_rows", json!({"job_id": "j"})))
         .await
@@ -354,12 +426,91 @@ async fn success_has_one_text_block_and_structured_content() {
             .len(),
         2
     );
+    // Ошибка — без structuredContent: объект ошибки в _meta.
     let r = c
-        .call_tool(CallToolRequestParams::new("sudact_guide"))
+        .call_tool(call("sudact_sample_status", json!({"job_id": "j9"})))
         .await
         .unwrap();
-    assert!(text_of(&r).contains("overview — Обзор"));
+    assert_eq!(r.is_error, Some(true));
+    assert!(r.structured_content.is_none());
+    assert!(r.meta.as_ref().unwrap()["sudact/error"].is_object());
     c.cancel().await.unwrap();
+}
+
+/// Ответ `sudact_get_decision`, в котором не весь текст акта, несёт после
+/// текста один блок `resource_link` на акт целиком — и без structuredContent,
+/// и с ним.
+#[tokio::test]
+async fn partial_decision_links_the_whole_act() {
+    for cfg in [McpConfig::default(), structured()] {
+        let with_sc = cfg.structured_output;
+        let (c, _) = modern(server(Fake::new(), cfg)).await;
+        // По умолчанию — шапка и резолютив длинного акта.
+        let r = c
+            .call_tool(call(
+                "sudact_get_decision",
+                json!({"url_or_id": "AbCd0005xyZ"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.is_error, Some(false));
+        assert_eq!(r.content.len(), 2, "текст и ссылка");
+        let text = r.content[0].as_text().expect("сначала текст").text.clone();
+        assert!(text.contains("шапка и резолютивная часть"), "{text}");
+        let link = r.content[1].as_resource_link().expect("resource_link");
+        assert_eq!(link.uri, "sudact://act/regular/AbCd0005xyZ");
+        assert_eq!(link.name, "Полный текст акта AbCd0005xyZ");
+        assert_eq!(link.mime_type.as_deref(), Some("text/markdown"));
+        assert!(link.description.is_some());
+        assert_eq!(r.structured_content.is_some(), with_sc);
+        if with_sc {
+            assert_eq!(r.structured_content.as_ref().unwrap()["view"], "operative");
+        }
+        // Весь текст — без ссылки.
+        let r = c
+            .call_tool(call(
+                "sudact_get_decision",
+                json!({"url_or_id": "AbCd0005xyZ", "view": "full"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.content.len(), 1);
+        assert!(text_of(&r).contains("Текст акта."));
+        // В выдаче поиска ссылок на акты нет.
+        let r = c
+            .call_tool(call("sudact_search", json!({"query": "неустойка"})))
+            .await
+            .unwrap();
+        assert_eq!(r.content.len(), 1);
+        c.cancel().await.unwrap();
+    }
+
+    // Ревизия до 2025-06-18 блоков resource_link не знает: только текст.
+    for (version, links) in [
+        (ProtocolVersion::V_2025_03_26, 0),
+        (ProtocolVersion::V_2025_06_18, 1),
+        (ProtocolVersion::V_2025_11_25, 1),
+    ] {
+        let client = Client {
+            version: Some(version.clone()),
+            ..Default::default()
+        };
+        let c = client
+            .serve(spawn_server(server(Fake::new(), McpConfig::default())))
+            .await
+            .expect("initialize");
+        assert_eq!(c.peer_info().unwrap().protocol_version, version);
+        let r = c
+            .call_tool(call(
+                "sudact_get_decision",
+                json!({"url_or_id": "AbCd0005xyZ"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.content.len(), 1 + links, "{version}");
+        assert!(r.content[0].as_text().is_some());
+        c.cancel().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -574,6 +725,151 @@ async fn unknown_resource_is_not_found() {
     c.cancel().await.unwrap();
 }
 
+fn read(uri: &str) -> ReadResourceRequestParams {
+    ReadResourceRequestParams::new(uri)
+}
+
+fn mcp_error(e: ServiceError) -> rmcp::ErrorData {
+    match e {
+        ServiceError::McpError(e) => e,
+        other => panic!("ожидалась ошибка MCP, получено {other:?}"),
+    }
+}
+
+/// Акт как ресурс: шаблон в `resources/templates/list`, чтение в Markdown;
+/// `resources/list` акты не перечисляет.
+#[tokio::test]
+async fn act_resource_template_and_read() {
+    let fake = Fake::new();
+    for (c, _) in [
+        legacy(server(fake.clone(), McpConfig::default())).await,
+        modern(server(fake.clone(), McpConfig::default())).await,
+    ] {
+        let templates = c
+            .list_all_resource_templates()
+            .await
+            .expect("resources/templates/list");
+        assert_eq!(templates.len(), 1);
+        let t = &templates[0];
+        assert_eq!(t.uri_template, "sudact://act/{section}/{doc_id}");
+        assert_eq!(t.mime_type.as_deref(), Some("text/markdown"));
+        assert!(
+            t.description
+                .as_deref()
+                .is_some_and(|d| d.contains("doc_id"))
+        );
+        let listed = c.list_all_resources().await.expect("resources/list");
+        assert!(!listed.is_empty());
+        assert!(listed.iter().all(|r| r.uri.starts_with("skill://")));
+
+        let uri = "sudact://act/arbitral/AbCd0005xyZ";
+        let r = c.read_resource(read(uri)).await.expect("resources/read");
+        assert_eq!(r.contents.len(), 1);
+        let ResourceContents::TextResourceContents {
+            uri: got,
+            mime_type,
+            text,
+            ..
+        } = &r.contents[0]
+        else {
+            panic!("ожидался текст");
+        };
+        assert_eq!(got, uri);
+        assert_eq!(mime_type.as_deref(), Some("text/markdown"));
+        assert!(text.starts_with("---\n"), "{text}");
+        assert!(text.contains("doc_id: \"AbCd0005xyZ\"\nsection: arbitral\n"));
+        c.cancel().await.unwrap();
+    }
+    assert_eq!(fake.act_calls.load(Ordering::SeqCst), 2);
+}
+
+/// Ошибки чтения акта — ошибки протокола: нет акта или чужой адрес —
+/// «ресурса нет», неверный `doc_id` — ошибка параметров, сбой источника —
+/// внутренняя ошибка с кодом, действием и объектом ошибки в `data`.
+#[tokio::test]
+async fn act_resource_errors() {
+    let fake = Fake::new();
+    let (c, _) = legacy(server(fake.clone(), McpConfig::default())).await;
+    let e = mcp_error(
+        c.read_resource(read("sudact://act/regular/Missing0001"))
+            .await
+            .expect_err("нет акта"),
+    );
+    assert_eq!(e.code, RpcCode::RESOURCE_NOT_FOUND);
+    assert!(e.message.contains("ошибка not_found"), "{}", e.message);
+    for uri in [
+        "sudact://act/moon/AbCd0005xyZ",
+        "sudact://act/regular/AbCd0005xyZ/extra",
+        "sudact://act/regular",
+        "sudact://judge/regular/AbCd0005xyZ",
+    ] {
+        let e = c.read_resource(read(uri)).await.expect_err(uri);
+        assert_eq!(error_code(e), RpcCode::RESOURCE_NOT_FOUND, "{uri}");
+    }
+    for uri in [
+        "sudact://act/regular/abc",
+        "sudact://act/vsrf/AbCd0005xyZ%2F..",
+    ] {
+        let e = c.read_resource(read(uri)).await.expect_err(uri);
+        assert_eq!(error_code(e), RpcCode::INVALID_PARAMS, "{uri}");
+    }
+    let e = mcp_error(
+        c.read_resource(read("sudact://act/regular/Blocked0001"))
+            .await
+            .expect_err("сбой источника"),
+    );
+    assert_eq!(e.code, RpcCode::INTERNAL_ERROR);
+    assert!(
+        e.message.contains("ошибка upstream_blocked"),
+        "{}",
+        e.message
+    );
+    assert!(e.message.contains("Повторить не раньше чем через 900 с"));
+    assert_eq!(e.data.as_ref().unwrap()["retry_after_secs"], 900);
+    // Чужие и неверные адреса до сценария не доходят.
+    assert_eq!(fake.act_calls.load(Ordering::SeqCst), 2);
+    c.cancel().await.unwrap();
+
+    // В 2026-07-28 «ресурса нет» идёт кодом -32602 (делает SDK).
+    let (c, _) = modern(server(fake.clone(), McpConfig::default())).await;
+    let e = c
+        .read_resource(read("sudact://act/regular/Missing0001"))
+        .await
+        .expect_err("нет акта");
+    assert_eq!(error_code(e), RpcCode::INVALID_PARAMS);
+    c.cancel().await.unwrap();
+}
+
+/// Чтение акта подчиняется сроку диалога: не успел — ошибка
+/// `upstream_timeout`, сценарий получает отмену.
+#[tokio::test]
+async fn act_resource_obeys_dialogue_deadline() {
+    let fake = Fake::new();
+    let s = server(fake.clone(), McpConfig::default()).with_deadline(Duration::from_secs(1));
+    let (c, _) = legacy(s).await;
+    let started = std::time::Instant::now();
+    let e = mcp_error(
+        c.read_resource(read("sudact://act/regular/Slow000001"))
+            .await
+            .expect_err("срок истёк"),
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(e.code, RpcCode::INTERNAL_ERROR);
+    assert!(
+        e.message.contains("ошибка upstream_timeout"),
+        "{}",
+        e.message
+    );
+    for _ in 0..50 {
+        if fake.act_cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(fake.act_cancelled.load(Ordering::SeqCst));
+    c.cancel().await.unwrap();
+}
+
 /// Имена инструментов, упомянутые в тексте (поля вроде `sudact_title` не в счёт).
 fn tool_mentions(text: &str) -> Vec<&'static str> {
     assets::TOOL_NAMES
@@ -682,6 +978,22 @@ async fn disabled_groups_do_not_steer_to_disabled_tools() {
                 .is_err()
             );
         }
+        // Ресурсы актов — вместе с группой core.
+        let core = groups.contains(&ToolGroup::Core);
+        let templates = c.list_all_resource_templates().await.unwrap();
+        assert_eq!(templates.len(), usize::from(core), "{groups:?}");
+        for t in &templates {
+            texts.push((
+                format!("шаблон {}", t.uri_template),
+                t.description.clone().unwrap_or_default(),
+            ));
+        }
+        let act = c
+            .read_resource(ReadResourceRequestParams::new(
+                "sudact://act/regular/AbCd0005xyZ",
+            ))
+            .await;
+        assert_eq!(act.is_ok(), core, "{groups:?}");
         texts.push(("instructions".into(), instructions.clone()));
         for (what, text) in &texts {
             for n in tool_mentions(text) {

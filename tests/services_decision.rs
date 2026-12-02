@@ -17,10 +17,68 @@ fn input(url_or_id: &str) -> DecisionInput {
     }
 }
 
+/// Полный текст — только по явному view=full.
+fn full(url_or_id: &str) -> DecisionInput {
+    DecisionInput {
+        view: Some(View::Full),
+        ..input(url_or_id)
+    }
+}
+
 fn fake_with_act() -> std::sync::Arc<FakeUpstream> {
     let fake = FakeUpstream::empty();
     fake.with_decision(fixture_decision());
     fake
+}
+
+/// По умолчанию — шапка и резолютивная часть, не полный текст.
+#[tokio::test]
+async fn default_view_is_operative() {
+    let fake = fake_with_act();
+    let svc = services(&fake, Profile::None);
+    let d = fixture_decision();
+    let out = svc.get_decision(input(URL), token()).await.unwrap();
+    assert_eq!(out.view, View::Operative);
+    let op = out.text.unwrap();
+    assert!(op.contains("\n[…]\nРЕШИЛ:"));
+    assert!(op.chars().count() < d.char_count());
+    assert_eq!(out.next_offset, None);
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+
+    // offset и max_chars без view=full не переключают режим: примечание.
+    let out = svc
+        .get_decision(
+            DecisionInput {
+                offset: Some(100),
+                max_chars: Some(500),
+                ..input(URL)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.view, View::Operative);
+    assert_eq!(out.offset, 0);
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("только с view=full") && n.contains("operative")),
+        "{:?}",
+        out.notes
+    );
+    // С find примечания нет: режим не важен.
+    let out = svc
+        .get_decision(
+            DecisionInput {
+                find: Some("регресс".into()),
+                offset: Some(100),
+                ..input(URL)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(!out.notes.iter().any(|n| n.contains("только с view=full")));
 }
 
 #[tokio::test]
@@ -30,7 +88,7 @@ async fn full_view_reads_in_windows() {
     let d = fixture_decision();
     let total = d.char_count();
 
-    let out = svc.get_decision(input(URL), token()).await.unwrap();
+    let out = svc.get_decision(full(URL), token()).await.unwrap();
     assert_eq!(out.source, "sudact");
     assert_eq!(out.view, View::Full);
     assert_eq!(out.char_count, total);
@@ -51,7 +109,7 @@ async fn full_view_reads_in_windows() {
                 DecisionInput {
                     offset: Some(offset),
                     max_chars: Some(1000),
-                    ..input(URL)
+                    ..full(URL)
                 },
                 token(),
             )
@@ -73,7 +131,7 @@ async fn full_view_reads_in_windows() {
         .get_decision(
             DecisionInput {
                 max_chars: Some(100_000),
-                ..input(URL)
+                ..full(URL)
             },
             token(),
         )
@@ -86,7 +144,7 @@ async fn full_view_reads_in_windows() {
         .get_decision(
             DecisionInput {
                 offset: Some(total + 5),
-                ..input(URL)
+                ..full(URL)
             },
             token(),
         )
@@ -278,6 +336,81 @@ async fn bare_id_probes_sections() {
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
     assert_eq!(fake.decision_refs().len(), 1);
+}
+
+/// Ресурс акта: Markdown из той же разметки, что у `sudact_get_decision`;
+/// раздел берётся из адреса, перебора разделов нет.
+#[tokio::test]
+async fn act_resource_is_markdown_of_the_whole_act() {
+    let fake = fake_with_act();
+    let svc = services(&fake, Profile::None);
+    let d = fixture_decision();
+    let md = svc
+        .act_resource(Section::Regular, id("T13cdsfA411P"), token())
+        .await
+        .unwrap();
+    assert!(md.starts_with("---\ndoc_id: \"T13cdsfA411P\"\nsection: regular\n"));
+    assert!(md.contains("\nurl: \"https://sudact.ru/regular/doc/T13cdsfA411P/\"\n"));
+    assert!(md.contains(&format!("\nchar_count: {}\n", d.char_count())));
+    assert!(md.contains("\nsource: sudact\n"));
+    assert!(
+        md.contains("\nnote: \"заголовок sudact — не реквизиты; реквизиты — из шапки текста\"\n")
+    );
+    if let Some(q) = &d.header.case_number {
+        assert!(md.contains(&format!(
+            "\ncase_number_quote: {}\n",
+            serde_json::to_string(&q.quote).unwrap()
+        )));
+    }
+    // Разделы отделены ровно одной пустой строкой.
+    assert!(!md.contains("\n\n\n"));
+    assert!(md.contains("---\n\n## Шапка\n\n"));
+    let heads: Vec<&str> = md.lines().filter(|l| l.starts_with("## ")).collect();
+    assert_eq!(
+        &heads[..3],
+        ["## Шапка", "## Описательная часть", "## Резолютивная часть"]
+    );
+    assert_eq!(heads.last(), Some(&"## Ссылки"));
+    // Весь текст на месте: каждая непустая строка акта — абзац документа.
+    for line in d.text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        assert!(md.contains(line), "нет строки: {line}");
+    }
+    assert_eq!(
+        fake.decision_refs(),
+        vec![sudact_mcp::domain::DocRef::new(
+            Section::Regular,
+            id("T13cdsfA411P")
+        )]
+    );
+
+    // В другом разделе акта нет — not_found без перебора разделов.
+    let e = svc
+        .act_resource(Section::Arbitral, id("T13cdsfA411P"), token())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(
+        e.action
+            .as_deref()
+            .is_some_and(|a| a.contains("адресе ресурса"))
+    );
+    assert_eq!(fake.decision_refs().len(), 2);
+
+    // Сбой источника — ошибка как есть.
+    let fake = FakeUpstream::empty();
+    fake.with_decision_error(
+        Section::Regular,
+        "Xvp5mILFKRHb",
+        UpstreamError::Unavailable {
+            reason: "HTTP 503".into(),
+            retry_after: None,
+        },
+    );
+    let e = services(&fake, Profile::None)
+        .act_resource(Section::Regular, id("Xvp5mILFKRHb"), token())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::UpstreamUnavailable);
 }
 
 #[tokio::test]

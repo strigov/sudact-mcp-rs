@@ -900,12 +900,13 @@ impl Sampler {
             .load(&input.job_id)
             .await?
             .ok_or_else(|| job_not_found(input.job_id.trim()))?;
-        // Задание без текстов (`with_texts: false`) их и не получит: по
-        // умолчанию — строки без текста, по 50.
+        // По умолчанию — строки без текста, по 50: тексты пяти строк стоят
+        // контексту модели столько же, сколько полсотни карточек. Тексты —
+        // только по явному with_text=true.
         let job_texts = serde_json::from_str::<JobParams>(&rec.params_json)
             .map(|p| p.with_texts)
             .unwrap_or(true);
-        let with_text = input.with_text.unwrap_or(job_texts);
+        let with_text = input.with_text.unwrap_or(false);
         let limit = if with_text {
             ROWS_WITH_TEXT
         } else {
@@ -957,6 +958,13 @@ impl Sampler {
             notes.push(format!(
                 "offset = {offset} за пределами: всего строк {total}."
             ));
+        }
+        if input.with_text.is_none() && job_texts && offset == 0 && !rows.is_empty() {
+            // Один раз, на первой странице: тексты у задания есть, но не показаны.
+            notes.push(
+                "Строки без текста (по умолчанию); реквизиты из шапки и резолютивная часть — with_text=true, по 5 строк."
+                    .to_string(),
+            );
         }
         if with_text && !job_texts && total > 0 {
             notes.push(

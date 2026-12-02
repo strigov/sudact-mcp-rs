@@ -12,12 +12,19 @@
 //!   клиенту и прокси оборвать вызов по простою.
 //! - Паника в сценарии превращается в ошибку `internal`, а не в обрыв запроса.
 //!
-//! Ответ: один текстовый блок (полное представление, см. [`render`](super::render))
-//! и `structuredContent` — тот же ответ объектом. Ошибка — текстовый блок с
-//! `isError: true`; объект ошибки кладётся в `_meta["sudact/error"]`, а не в
-//! `structuredContent`: клиенты на TypeScript SDK сверяют `structuredContent` со
-//! схемой `outputSchema` и у результатов с `isError`, и объект ошибки эту
-//! проверку не пройдёт — модель вместо нашего сообщения получила бы ошибку клиента.
+//! Ответ: текстовый блок (полное представление, см. [`render`](super::render)),
+//! за ним — блоки `resource_link`, если они есть (акт целиком при неполном
+//! тексте акта). `structuredContent` — тот же ответ объектом — добавляется
+//! только с `--structured-output`: клиент, получив его, отдаёт модели JSON
+//! вместо текста, а текст вдвое компактнее (замер 2 декабря 2026 года, Claude
+//! Code 2.1.334). Ошибка — текстовый блок с `isError: true`; объект ошибки
+//! кладётся в `_meta["sudact/error"]`, а не в `structuredContent`: клиенты на
+//! TypeScript SDK сверяют `structuredContent` со схемой `outputSchema` и у
+//! результатов с `isError`, и объект ошибки эту проверку не пройдёт — модель
+//! вместо нашего сообщения получила бы ошибку клиента.
+//!
+//! Тот же срок диалога, отмена и уведомления о ходе выполнения действуют при
+//! чтении ресурса акта ([`read_act`]).
 
 use std::any::Any;
 use std::future::Future;
@@ -26,11 +33,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use rmcp::RoleServer;
 use rmcp::model::{
     CallToolResult, ContentBlock, JsonObject, MetaObject, ProgressNotificationParam,
+    ProtocolVersion,
 };
 use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -38,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 use super::backend::Backend;
 use super::render::{self, Render};
 use super::tools::{StatusInput, ToolKind};
-use crate::domain::{ErrorCode, ToolError};
+use crate::domain::{DocId, ErrorCode, Section, ToolError};
 
 /// Ключ `_meta` результата, под которым лежит объект ошибки.
 pub const ERROR_META_KEY: &str = "sudact/error";
@@ -50,6 +58,8 @@ pub struct CallEnv {
     pub deadline: Duration,
     pub progress_interval: Duration,
     pub max_chars: usize,
+    /// Добавлять `structuredContent` к успешному ответу (`--structured-output`).
+    pub structured: bool,
 }
 
 /// Выполняет включённый инструмент `kind` и собирает результат.
@@ -162,26 +172,100 @@ where
     let cancel = ctx.ct.child_token();
     let work = AssertUnwindSafe(f(env.backend.clone(), input, cancel.clone())).catch_unwind();
     let outcome = if kind.interactive() {
-        let progress = ctx.meta.get_progress_token();
-        tokio::select! {
-            biased;
-            r = work => settle(kind, r),
-            _ = ctx.ct.cancelled() => Err(ToolError::internal("Вызов отменён клиентом.")),
-            _ = tokio::time::sleep(env.deadline) => {
-                cancel.cancel();
-                Err(deadline_error(kind, env.deadline))
-            }
-            _ = progress_loop(ctx, progress, env.progress_interval) => {
-                Err(ToolError::internal("уведомления о ходе выполнения завершились"))
-            }
-        }
+        within_deadline(env, ctx, &cancel, work, kind.name(), || {
+            deadline_error(kind, env.deadline)
+        })
+        .await
     } else {
-        settle(kind, work.await)
+        settle(kind.name(), work.await)
     };
     match outcome {
-        Ok(out) => success_result(kind.name(), out, env.max_chars),
+        Ok(out) => success_result(
+            kind.name(),
+            out,
+            Shape {
+                max_chars: env.max_chars,
+                structured: env.structured,
+                links: supports_resource_links(ctx),
+            },
+        ),
         Err(e) => error_result(kind.name(), &e),
     }
+}
+
+/// Ждёт работу не дольше срока диалога: отмена клиентом, срок (с отменой
+/// токена сценария) и уведомления о ходе выполнения, если клиент прислал
+/// `progressToken`.
+async fn within_deadline<O>(
+    env: &CallEnv,
+    ctx: &RequestContext<RoleServer>,
+    cancel: &CancellationToken,
+    work: impl Future<Output = Result<Result<O, ToolError>, Box<dyn Any + Send>>>,
+    what: &str,
+    on_deadline: impl FnOnce() -> ToolError,
+) -> Result<O, ToolError> {
+    let progress = ctx.meta.get_progress_token();
+    tokio::select! {
+        biased;
+        r = work => settle(what, r),
+        _ = ctx.ct.cancelled() => Err(ToolError::internal("Вызов отменён клиентом.")),
+        _ = tokio::time::sleep(env.deadline) => {
+            cancel.cancel();
+            Err(on_deadline())
+        }
+        _ = progress_loop(ctx, progress, env.progress_interval) => {
+            Err(ToolError::internal("уведомления о ходе выполнения завершились"))
+        }
+    }
+}
+
+/// Имя акта-ресурса в журнале и сообщениях об ошибках.
+const ACT_RESOURCE: &str = "sudact://act";
+
+/// Читает ресурс акта: тот же срок диалога, отмена и ход выполнения, что у
+/// диалоговых инструментов. Ошибка сценария становится ошибкой протокола:
+/// `not_found` — «ресурса нет», `invalid_argument` — ошибка параметров,
+/// остальное — внутренняя ошибка с объектом ошибки в `data`.
+pub async fn read_act(
+    env: &CallEnv,
+    section: Section,
+    doc_id: DocId,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<String, ErrorData> {
+    let started = Instant::now();
+    let cancel = ctx.ct.child_token();
+    let work =
+        AssertUnwindSafe(env.backend.act_resource(section, doc_id, cancel.clone())).catch_unwind();
+    let outcome = within_deadline(env, ctx, &cancel, work, ACT_RESOURCE, || {
+        ToolError::new(
+            ErrorCode::UpstreamTimeout,
+            format!(
+                "Акт не прочитан за {} с, это не значит, что его нет.",
+                env.deadline.as_secs_f64().round() as u64
+            ),
+        )
+        .with_action("Повторите чтение ресурса позже.")
+    })
+    .await;
+    // В журнал — только исход и время; какой акт читали, не пишется (architecture.md, 13).
+    tracing::info!(
+        resource = "act",
+        outcome = match &outcome {
+            Ok(_) => "ok",
+            Err(e) => e.code.as_str(),
+        },
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "resources/read"
+    );
+    outcome.map_err(|e| {
+        let message = render::render_error(ACT_RESOURCE, &e);
+        let data = serde_json::to_value(&e).ok();
+        match e.code {
+            ErrorCode::NotFound => ErrorData::resource_not_found(message, data),
+            ErrorCode::InvalidArgument => ErrorData::invalid_params(message, data),
+            _ => ErrorData::internal_error(message, data),
+        }
+    })
 }
 
 /// Разбирает аргументы; без аргументов — пустой объект.
@@ -213,7 +297,7 @@ pub fn deadline_error(kind: ToolKind, deadline: Duration) -> ToolError {
 
 /// Итог сценария; паника — ошибка `internal` с записью в журнал.
 fn settle<O>(
-    kind: ToolKind,
+    what: &str,
     r: Result<Result<O, ToolError>, Box<dyn Any + Send>>,
 ) -> Result<O, ToolError> {
     match r {
@@ -224,12 +308,11 @@ fn settle<O>(
                 .map(|s| s.to_string())
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_default();
-            tracing::error!(tool = kind.name(), panic = %msg, "паника в сценарии инструмента");
-            Err(ToolError::internal(format!(
-                "Внутренняя ошибка сервера при выполнении {}.",
-                kind.name()
-            ))
-            .with_action("Сообщите владельцу сервера; повтор вряд ли поможет."))
+            tracing::error!(tool = what, panic = %msg, "паника в сценарии инструмента");
+            Err(
+                ToolError::internal(format!("Внутренняя ошибка сервера при выполнении {what}."))
+                    .with_action("Сообщите владельцу сервера; повтор вряд ли поможет."),
+            )
         }
     }
 }
@@ -264,19 +347,52 @@ async fn progress_loop(
     }
 }
 
-/// Успешный результат: текст и `structuredContent` из одной усечённой структуры.
-pub fn success_result<O: Render>(tool: &str, out: O, max_chars: usize) -> CallToolResult {
-    match render::respond(out, max_chars) {
-        Ok((text, value)) => {
-            let mut r = CallToolResult::success(vec![ContentBlock::text(text)]);
-            r.structured_content = Some(value);
-            r
-        }
-        Err(e) => error_result(
-            tool,
-            &ToolError::internal(format!("Ответ не удалось сериализовать: {e}.")),
-        ),
+/// Клиент понимает блоки `resource_link`: они появились в ревизии
+/// `2025-06-18`, и клиент прежней ревизии мог бы отвергнуть весь ответ.
+/// Ревизия неизвестна — блоков нет: текст ответа и без них говорит, как
+/// получить остальное.
+pub fn supports_resource_links(ctx: &RequestContext<RoleServer>) -> bool {
+    ctx.protocol_version()
+        .is_some_and(|v| v >= ProtocolVersion::V_2025_06_18)
+}
+
+/// Форма успешного ответа.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    /// Потолок размера текста.
+    pub max_chars: usize,
+    /// Добавлять `structuredContent` (`--structured-output`).
+    pub structured: bool,
+    /// Добавлять блоки `resource_link` ([`supports_resource_links`]).
+    pub links: bool,
+}
+
+/// Успешный результат: текст, за ним блоки `resource_link` (если клиент их
+/// понимает); с `structured` — ещё `structuredContent` из той же усечённой
+/// структуры.
+pub fn success_result<O: Render>(tool: &str, mut out: O, shape: Shape) -> CallToolResult {
+    let text = out.fit(shape.max_chars);
+    let mut content = vec![ContentBlock::text(text)];
+    if shape.links {
+        content.extend(
+            out.resource_links()
+                .into_iter()
+                .map(ContentBlock::resource_link),
+        );
     }
+    let mut r = CallToolResult::success(content);
+    if shape.structured {
+        match serde_json::to_value(&out) {
+            Ok(v) => r.structured_content = Some(v),
+            Err(e) => {
+                return error_result(
+                    tool,
+                    &ToolError::internal(format!("Ответ не удалось сериализовать: {e}.")),
+                );
+            }
+        }
+    }
+    r
 }
 
 /// Результат-ошибка: компактный текст и объект ошибки в `_meta`.

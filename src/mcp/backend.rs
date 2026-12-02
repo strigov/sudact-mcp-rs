@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::*;
-use crate::domain::ToolError;
+use crate::domain::{DocId, Section, ToolError};
 use crate::sampling::Sampler;
 use crate::services::Services;
 
@@ -70,6 +70,14 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Без обращений к сайту.
     fn guide(&self, input: GuideInput) -> Result<GuideOutput, ToolError>;
+
+    /// Ресурс `sudact://act/{section}/{doc_id}`: акт целиком в Markdown.
+    async fn act_resource(
+        &self,
+        section: Section,
+        doc_id: DocId,
+        cancel: CancellationToken,
+    ) -> Result<String, ToolError>;
 }
 
 /// Рабочая реализация: фасады сценариев и сбора выборки.
@@ -150,5 +158,14 @@ impl Backend for Facades {
 
     fn guide(&self, input: GuideInput) -> Result<GuideOutput, ToolError> {
         self.services.guide(input)
+    }
+
+    async fn act_resource(
+        &self,
+        section: Section,
+        doc_id: DocId,
+        cancel: CancellationToken,
+    ) -> Result<String, ToolError> {
+        self.services.act_resource(section, doc_id, cancel).await
     }
 }

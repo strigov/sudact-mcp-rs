@@ -152,6 +152,11 @@ pub struct ServeArgs {
     #[arg(long, env = "SUDACT_INSTRUCTIONS_FILE")]
     pub instructions_file: Option<PathBuf>,
 
+    /// Публиковать outputSchema и отвечать со structuredContent. По умолчанию
+    /// выключено: клиенты отдают модели JSON вместо компактного текста ответа.
+    #[arg(long, env = "SUDACT_STRUCTURED_OUTPUT")]
+    pub structured_output: bool,
+
     /// SHA-256 (hex) токенов Bearer для `/mcp`, через запятую.
     #[arg(
         long,
@@ -292,5 +297,29 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `structuredContent` по умолчанию выключен и включается флагом.
+    #[test]
+    fn structured_output_flag() {
+        let serve = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Serve(s) => s,
+            other => panic!("{other:?}"),
+        };
+        // Переменная окружения в этом процессе не задана: проверяется только флаг.
+        if std::env::var_os("SUDACT_STRUCTURED_OUTPUT").is_none() {
+            assert!(!serve(&["sudact-mcp-rs", "serve"]).structured_output);
+        }
+        assert!(serve(&["sudact-mcp-rs", "serve", "--structured-output"]).structured_output);
+        let arg = Cli::command()
+            .find_subcommand("serve")
+            .and_then(|c| {
+                c.get_arguments()
+                    .find(|a| a.get_id() == "structured_output")
+                    .and_then(|a| a.get_env())
+                    .map(|e| e.to_os_string())
+            })
+            .expect("переменная окружения флага");
+        assert_eq!(arg, "SUDACT_STRUCTURED_OUTPUT");
     }
 }

@@ -379,6 +379,13 @@ async fn services_report_from_cache_and_status() {
     let second = svc.get_decision(input, token()).await.unwrap();
     assert!(second.from_cache);
     assert_eq!(mock.count("/regular/doc/T13cdsfA411P/"), 1);
+    // Ресурс акта — тем же путём: из кэша, без обращения к сайту.
+    let md = svc
+        .act_resource(Section::Regular, DocId::parse(DOC).unwrap(), token())
+        .await
+        .unwrap();
+    assert!(md.starts_with("---\ndoc_id: \"T13cdsfA411P\"\n"), "{md}");
+    assert_eq!(mock.count("/regular/doc/T13cdsfA411P/"), 1);
 
     let st = svc.status().await.unwrap();
     assert_eq!(st.search_path, "ajax");

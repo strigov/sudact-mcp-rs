@@ -2,9 +2,20 @@
 //! аннотации, схемы входа и выхода.
 //!
 //! Описания берутся из `assets::tool_description`, схемы — из типов `api`
-//! теми же функциями `rmcp`, что и у макросов SDK (JSON Schema 2020-12, корень —
-//! объект, `$defs` внутри схемы). Список строится один раз на каждый набор
-//! включённых групп и дальше только клонируется.
+//! теми же функциями `rmcp`, что и у макросов SDK (JSON Schema 2020-12).
+//!
+//! Определения инструментов клиент с полной загрузкой (claude.ai, Desktop,
+//! телефон) передаёт модели при каждом запросе, поэтому они ужаты:
+//!
+//! - схема входа приводится к минимальному самодостаточному виду
+//!   ([`slim_input`]): без `$defs`, описаний полей, `default` и `format`; как
+//!   заполнять параметры, сказано в описании инструмента;
+//! - схема выхода (`outputSchema`) публикуется только с `--structured-output`:
+//!   клиент, получив `structuredContent`, отдаёт модели его вместо текста, а
+//!   наш текст компактнее JSON.
+//!
+//! Список строится один раз на каждый набор включённых групп и значение
+//! `--structured-output` и дальше только клонируется.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,6 +25,7 @@ use rmcp::handler::server::tool::{schema_for_input, schema_for_output};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::api::*;
 use crate::assets;
@@ -153,48 +165,219 @@ impl ToolKind {
         assets::tool_description(self.name()).unwrap_or("Инструмент sudact.")
     }
 
-    fn schemas(self) -> (Arc<JsonObject>, Arc<JsonObject>) {
-        fn pair<I, O>() -> (Arc<JsonObject>, Arc<JsonObject>)
-        where
-            I: JsonSchema + 'static,
-            O: JsonSchema + 'static,
-        {
-            (input::<I>(), compact_output(schema_for_output::<O>()))
-        }
+    /// Схема входа в минимальном виде ([`slim_input`]).
+    pub fn input_schema(self) -> Arc<JsonObject> {
         match self {
-            ToolKind::Search => pair::<SearchInput, SearchOutput>(),
-            ToolKind::GetDecision => pair::<DecisionInput, DecisionOutput>(),
-            ToolKind::FindCase => pair::<FindCaseInput, FindCaseOutput>(),
-            ToolKind::FindCourt => pair::<FindCourtInput, FindCourtOutput>(),
-            ToolKind::ListFilters => pair::<ListFiltersInput, ListFiltersOutput>(),
-            ToolKind::FindCandidates => pair::<FindCandidatesInput, FindCandidatesOutput>(),
-            ToolKind::SampleStart => pair::<SampleStartInput, SampleStartOutput>(),
-            ToolKind::SampleStatus => pair::<SampleStatusInput, SampleStatusOutput>(),
-            ToolKind::SampleRows => pair::<SampleRowsInput, SampleRowsOutput>(),
-            ToolKind::Status => pair::<StatusInput, StatusOutput>(),
-            ToolKind::Guide => pair::<GuideInput, GuideOutput>(),
+            ToolKind::Search => input::<SearchInput>(),
+            ToolKind::GetDecision => input::<DecisionInput>(),
+            ToolKind::FindCase => input::<FindCaseInput>(),
+            ToolKind::FindCourt => input::<FindCourtInput>(),
+            ToolKind::ListFilters => input::<ListFiltersInput>(),
+            ToolKind::FindCandidates => input::<FindCandidatesInput>(),
+            ToolKind::SampleStart => input::<SampleStartInput>(),
+            ToolKind::SampleStatus => input::<SampleStatusInput>(),
+            ToolKind::SampleRows => input::<SampleRowsInput>(),
+            ToolKind::Status => input::<StatusInput>(),
+            ToolKind::Guide => input::<GuideInput>(),
         }
     }
 
-    /// Определение инструмента для `tools/list`.
-    pub fn definition(self) -> Tool {
-        let (input, output) = self.schemas();
-        Tool::new(self.name(), self.description(), input)
+    /// Схема выхода без описаний полей (только при `--structured-output`).
+    pub fn output_schema(self) -> Arc<JsonObject> {
+        fn output<O: JsonSchema + 'static>() -> Arc<JsonObject> {
+            compact_output(schema_for_output::<O>())
+        }
+        match self {
+            ToolKind::Search => output::<SearchOutput>(),
+            ToolKind::GetDecision => output::<DecisionOutput>(),
+            ToolKind::FindCase => output::<FindCaseOutput>(),
+            ToolKind::FindCourt => output::<FindCourtOutput>(),
+            ToolKind::ListFilters => output::<ListFiltersOutput>(),
+            ToolKind::FindCandidates => output::<FindCandidatesOutput>(),
+            ToolKind::SampleStart => output::<SampleStartOutput>(),
+            ToolKind::SampleStatus => output::<SampleStatusOutput>(),
+            ToolKind::SampleRows => output::<SampleRowsOutput>(),
+            ToolKind::Status => output::<StatusOutput>(),
+            ToolKind::Guide => output::<GuideOutput>(),
+        }
+    }
+
+    /// Определение инструмента для `tools/list`. `structured` — публиковать
+    /// `outputSchema` (ответы тогда несут `structuredContent`).
+    pub fn definition(self, structured: bool) -> Tool {
+        let tool = Tool::new(self.name(), self.description(), self.input_schema())
             .with_title(self.title())
-            .with_raw_output_schema(output)
-            .with_annotations(self.annotations())
+            .with_annotations(self.annotations());
+        if structured {
+            tool.with_raw_output_schema(self.output_schema())
+        } else {
+            tool
+        }
     }
 }
 
 /// Схема входа. Корень обязан быть объектом; иначе — ошибка в журнал и
 /// пустая схема объекта (такого быть не должно: проверяется тестами).
 fn input<T: JsonSchema + 'static>() -> Arc<JsonObject> {
-    schema_for_input::<T>().unwrap_or_else(|e| {
-        tracing::error!(error = %e, schema = std::any::type_name::<T>(), "схема входа не объект");
-        let mut o = JsonObject::new();
-        o.insert("type".into(), "object".into());
-        Arc::new(o)
-    })
+    match schema_for_input::<T>() {
+        Ok(s) => Arc::new(slim_input(&s)),
+        Err(e) => {
+            tracing::error!(error = %e, schema = std::any::type_name::<T>(), "схема входа не объект");
+            let mut o = JsonObject::new();
+            o.insert("type".into(), "object".into());
+            Arc::new(o)
+        }
+    }
+}
+
+/// Свойства, у которых сохраняются границы числа (`minimum`, `maximum`).
+const BOUNDED: [&str; 3] = ["limit", "n", "offset"];
+
+/// Глубина вложенности схемы, дальше которой разбор не идёт (страховка от
+/// рекурсивных типов; во входах инструментов их нет).
+const MAX_SCHEMA_DEPTH: usize = 32;
+
+/// Схема входа в минимальном самодостаточном виде: модель видит её целиком
+/// при каждом запросе, если клиент загружает определения сразу.
+///
+/// - ссылки `$ref` на `$defs` подставляются, `$defs` и `$schema` убираются;
+/// - необязательность не выражается в схеме: `anyOf [X, {type: null}]` → `X`,
+///   `type: [T, "null"]` → `T` (необязательные поля и так не в `required`);
+/// - перечисление с описаниями вариантов (`oneOf` из `const`) → `enum`;
+/// - убираются описания, заголовки, `default`, `format`, `nullable`: как
+///   заполнять параметры, сказано в описании инструмента (`assets/tools`);
+/// - остаются `type`, `enum`, `items`, `properties`, `required`,
+///   `additionalProperties` и границы чисел у [`BOUNDED`].
+///
+/// Аргументы по-прежнему проверяет `serde` (`deny_unknown_fields`, типы).
+pub fn slim_input(schema: &JsonObject) -> JsonObject {
+    let defs = schema
+        .get("$defs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    match slim(&Value::Object(schema.clone()), &defs, None, 0) {
+        Value::Object(mut m) => {
+            m.entry("type").or_insert_with(|| "object".into());
+            m
+        }
+        _ => {
+            let mut o = JsonObject::new();
+            o.insert("type".into(), "object".into());
+            o
+        }
+    }
+}
+
+fn is_null_schema(v: &Value) -> bool {
+    v.get("type").and_then(Value::as_str) == Some("null")
+}
+
+/// Ветви вида `{const, type}` или `{enum, type}` одного типа → `{type, enum}`.
+fn as_enum(branches: &[Value]) -> Option<Value> {
+    let mut ty: Option<&Value> = None;
+    let mut values: Vec<Value> = Vec::new();
+    for b in branches {
+        let m = b.as_object()?;
+        if m.keys()
+            .any(|k| !matches!(k.as_str(), "const" | "enum" | "type"))
+        {
+            return None;
+        }
+        let t = m.get("type")?;
+        if ty.is_some_and(|prev| prev != t) {
+            return None;
+        }
+        ty = Some(t);
+        match (m.get("const"), m.get("enum")) {
+            (Some(c), None) => values.push(c.clone()),
+            (None, Some(Value::Array(e))) => values.extend(e.iter().cloned()),
+            _ => return None,
+        }
+    }
+    let mut out = JsonObject::new();
+    out.insert("type".into(), ty?.clone());
+    out.insert("enum".into(), Value::Array(values));
+    Some(Value::Object(out))
+}
+
+fn slim(v: &Value, defs: &JsonObject, prop: Option<&str>, depth: usize) -> Value {
+    let Value::Object(map) = v else {
+        return v.clone();
+    };
+    if depth > MAX_SCHEMA_DEPTH {
+        return Value::Object(JsonObject::new());
+    }
+    if let Some(target) = map
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+        .and_then(|name| defs.get(name))
+    {
+        return slim(target, defs, prop, depth + 1);
+    }
+    for key in ["anyOf", "oneOf"] {
+        let Some(Value::Array(branches)) = map.get(key) else {
+            continue;
+        };
+        let kept: Vec<Value> = branches
+            .iter()
+            .filter(|b| !is_null_schema(b))
+            .map(|b| slim(b, defs, prop, depth + 1))
+            .collect();
+        if let [only] = kept.as_slice() {
+            return only.clone();
+        }
+        if let Some(e) = as_enum(&kept) {
+            return e;
+        }
+        let mut out = JsonObject::new();
+        out.insert(key.into(), Value::Array(kept));
+        return Value::Object(out);
+    }
+    let bounded = prop.is_some_and(|p| BOUNDED.contains(&p));
+    let mut out = JsonObject::new();
+    for (k, val) in map {
+        let kept = match k.as_str() {
+            "type" => match val {
+                Value::Array(types) => {
+                    let t: Vec<Value> = types
+                        .iter()
+                        .filter(|t| t.as_str() != Some("null"))
+                        .cloned()
+                        .collect();
+                    match t.as_slice() {
+                        [one] => one.clone(),
+                        _ => Value::Array(t),
+                    }
+                }
+                other => other.clone(),
+            },
+            "enum" => match val {
+                Value::Array(e) => {
+                    Value::Array(e.iter().filter(|x| !x.is_null()).cloned().collect())
+                }
+                other => other.clone(),
+            },
+            "const" | "required" => val.clone(),
+            "properties" => match val {
+                Value::Object(props) => Value::Object(
+                    props
+                        .iter()
+                        .map(|(name, s)| (name.clone(), slim(s, defs, Some(name), depth + 1)))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "items" | "additionalProperties" => slim(val, defs, None, depth + 1),
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" if bounded => {
+                val.clone()
+            }
+            _ => continue,
+        };
+        out.insert(k.clone(), kept);
+    }
+    Value::Object(out)
 }
 
 /// Схема выхода без описаний и заголовков полей: структура сохраняется, а
@@ -257,31 +440,43 @@ impl GroupSet {
 #[derive(Debug)]
 pub struct ToolSet {
     groups: GroupSet,
+    structured: bool,
     tools: Vec<Tool>,
 }
 
 impl ToolSet {
-    fn build(groups: GroupSet) -> ToolSet {
+    fn build(groups: GroupSet, structured: bool) -> ToolSet {
         let tools = ToolKind::ALL
             .into_iter()
             .filter(|k| groups.contains(k.group()))
-            .map(ToolKind::definition)
+            .map(|k| k.definition(structured))
             .collect();
-        ToolSet { groups, tools }
+        ToolSet {
+            groups,
+            structured,
+            tools,
+        }
     }
 
-    /// Набор для групп; строится один раз на процесс и затем разделяется.
-    pub fn for_groups(groups: &[ToolGroup]) -> Arc<ToolSet> {
-        static CACHE: OnceLock<Mutex<HashMap<GroupSet, Arc<ToolSet>>>> = OnceLock::new();
-        let key = GroupSet::from_groups(groups);
+    /// Набор для групп; `structured` — публиковать `outputSchema`. Строится
+    /// один раз на процесс для каждой пары и затем разделяется.
+    pub fn for_groups(groups: &[ToolGroup], structured: bool) -> Arc<ToolSet> {
+        type Cache = Mutex<HashMap<(GroupSet, bool), Arc<ToolSet>>>;
+        static CACHE: OnceLock<Cache> = OnceLock::new();
+        let key = (GroupSet::from_groups(groups), structured);
         let mut cache = CACHE
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         cache
             .entry(key)
-            .or_insert_with(|| Arc::new(ToolSet::build(key)))
+            .or_insert_with(|| Arc::new(ToolSet::build(key.0, key.1)))
             .clone()
+    }
+
+    /// Публикуются ли схемы выхода (`--structured-output`).
+    pub fn structured(&self) -> bool {
+        self.structured
     }
 
     pub fn enabled(&self, kind: ToolKind) -> bool {
@@ -318,6 +513,9 @@ impl ToolSet {
 
 #[cfg(test)]
 mod tests {
+    use rmcp::handler::server::tool::schema_for_input;
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -334,16 +532,31 @@ mod tests {
 
     #[test]
     fn group_filtering() {
-        let set = ToolSet::for_groups(&[ToolGroup::Core]);
+        let set = ToolSet::for_groups(&[ToolGroup::Core], false);
         assert_eq!(set.tools().len(), 5);
         assert!(set.resolve("sudact_search").is_some());
         assert!(set.resolve("sudact_sample_start").is_none());
-        let all = ToolSet::for_groups(&[ToolGroup::Service, ToolGroup::Core, ToolGroup::Stats]);
+        let all = ToolSet::for_groups(
+            &[ToolGroup::Service, ToolGroup::Core, ToolGroup::Stats],
+            false,
+        );
         assert_eq!(all.tools().len(), 11);
         // Один и тот же набор разделяется.
-        let again = ToolSet::for_groups(&[ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service]);
+        let again = ToolSet::for_groups(
+            &[ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service],
+            false,
+        );
         assert!(Arc::ptr_eq(&all, &again));
-        assert!(ToolSet::for_groups(&[]).tools().is_empty());
+        // Со схемами выхода — свой набор.
+        let structured = ToolSet::for_groups(
+            &[ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service],
+            true,
+        );
+        assert!(!Arc::ptr_eq(&all, &structured));
+        assert!(structured.structured() && !all.structured());
+        assert!(all.tools().iter().all(|t| t.output_schema.is_none()));
+        assert!(structured.tools().iter().all(|t| t.output_schema.is_some()));
+        assert!(ToolSet::for_groups(&[], false).tools().is_empty());
         assert!(all.disabled_names().is_empty());
         assert!(!set.group_enabled(ToolGroup::Stats));
         assert_eq!(
@@ -359,46 +572,247 @@ mod tests {
         );
     }
 
+    /// Схема входа, как её строит SDK, до ужатия.
+    fn raw_input(k: ToolKind) -> Arc<JsonObject> {
+        fn raw<T: JsonSchema + 'static>() -> Arc<JsonObject> {
+            schema_for_input::<T>().expect("схема входа")
+        }
+        match k {
+            ToolKind::Search => raw::<SearchInput>(),
+            ToolKind::GetDecision => raw::<DecisionInput>(),
+            ToolKind::FindCase => raw::<FindCaseInput>(),
+            ToolKind::FindCourt => raw::<FindCourtInput>(),
+            ToolKind::ListFilters => raw::<ListFiltersInput>(),
+            ToolKind::FindCandidates => raw::<FindCandidatesInput>(),
+            ToolKind::SampleStart => raw::<SampleStartInput>(),
+            ToolKind::SampleStatus => raw::<SampleStatusInput>(),
+            ToolKind::SampleRows => raw::<SampleRowsInput>(),
+            ToolKind::Status => raw::<StatusInput>(),
+            ToolKind::Guide => raw::<GuideInput>(),
+        }
+    }
+
+    fn keys(v: &Value) -> Vec<String> {
+        v.as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn input_value(k: ToolKind) -> Value {
+        Value::Object((*k.input_schema()).clone())
+    }
+
     #[test]
     fn schemas_are_self_contained_objects() {
         for k in ToolKind::ALL {
-            let t = k.definition();
+            let t = k.definition(true);
             assert_eq!(t.input_schema["type"], "object", "{}", k.name());
             let out = t.output_schema.as_ref().expect("outputSchema");
             assert_eq!(out["type"], "object", "{}", k.name());
-            // Ссылки только внутрь схемы.
-            let s = serde_json::to_string(&*t.input_schema).unwrap()
-                + &serde_json::to_string(&**out).unwrap();
+            // Ссылки только внутрь схемы выхода; во входе их нет совсем.
+            let s = serde_json::to_string(&**out).unwrap();
             for (i, _) in s.match_indices("\"$ref\":\"") {
                 assert!(s[i + 8..].starts_with("#/"), "{}: внешняя ссылка", k.name());
+            }
+            assert!(k.definition(false).output_schema.is_none(), "{}", k.name());
+        }
+    }
+
+    /// Ужатая схема входа: без ссылок, описаний и шума; поля, обязательность и
+    /// запрет лишних полей — как в исходной.
+    #[test]
+    fn input_schemas_are_slim_and_keep_the_contract() {
+        for k in ToolKind::ALL {
+            let slim = input_value(k);
+            let raw = Value::Object((*raw_input(k)).clone());
+            let s = serde_json::to_string(&slim).unwrap();
+            for noise in [
+                "$ref",
+                "$defs",
+                "$schema",
+                "\"description\"",
+                "\"title\"",
+                "\"default\"",
+                "\"format\"",
+                "\"nullable\"",
+                "anyOf",
+                "oneOf",
+                "\"null\"",
+            ] {
+                assert!(!s.contains(noise), "{}: {noise} в {s}", k.name());
+            }
+            assert_eq!(slim["type"], "object", "{}", k.name());
+            assert_eq!(slim["additionalProperties"], false, "{}", k.name());
+            assert_eq!(
+                keys(&slim["properties"]),
+                keys(&raw["properties"]),
+                "{}",
+                k.name()
+            );
+            assert_eq!(slim.get("required"), raw.get("required"), "{}", k.name());
+        }
+
+        let search = input_value(ToolKind::Search);
+        assert_eq!(
+            search["properties"]["scope"],
+            json!({"type": "string", "enum": ["all", "regular", "magistrate", "arbitral", "vsrf", "law"]})
+        );
+        assert_eq!(search["properties"]["query"], json!({"type": "string"}));
+        assert_eq!(
+            search["properties"]["limit"],
+            json!({"type": "integer", "minimum": 1, "maximum": 50})
+        );
+
+        let decision = input_value(ToolKind::GetDecision);
+        assert_eq!(
+            decision["properties"]["view"],
+            json!({"type": "string", "enum": ["full", "head", "operative"]})
+        );
+        assert_eq!(
+            decision["properties"]["section"],
+            json!({"type": "string", "enum": ["regular", "magistrate", "arbitral", "vsrf", "law"]})
+        );
+        assert_eq!(
+            decision["properties"]["offset"],
+            json!({"type": "integer", "minimum": 0})
+        );
+        assert_eq!(
+            decision["properties"]["max_chars"],
+            json!({"type": "integer"})
+        );
+        assert_eq!(decision["required"], json!(["url_or_id"]));
+
+        let start = input_value(ToolKind::SampleStart);
+        assert_eq!(
+            start["properties"]["n"],
+            json!({"type": "integer", "minimum": 1, "maximum": 200})
+        );
+        assert_eq!(start["properties"]["seed"], json!({"type": "integer"}));
+        assert_eq!(
+            start["properties"]["mode"]["enum"],
+            json!(["auto", "random_pages", "random", "stratified", "by_region"])
+        );
+        let candidates = input_value(ToolKind::FindCandidates);
+        assert_eq!(
+            candidates["properties"]["queries"],
+            json!({"type": "array", "items": {"type": "string"}})
+        );
+    }
+
+    #[test]
+    fn slim_handles_refs_options_and_enums() {
+        let raw = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "X",
+            "description": "корень",
+            "type": "object",
+            "additionalProperties": false,
+            "$defs": {
+                "Kind": {"description": "вид", "oneOf": [
+                    {"const": "a", "type": "string", "description": "А"},
+                    {"enum": ["b", "c"], "type": "string"}
+                ]},
+                "Inner": {"type": "object", "properties": {
+                    "k": {"$ref": "#/$defs/Kind"}
+                }, "required": ["k"]}
+            },
+            "properties": {
+                "kind": {"anyOf": [{"$ref": "#/$defs/Kind"}, {"type": "null"}], "default": null},
+                "inner": {"$ref": "#/$defs/Inner", "description": "вложенный"},
+                "list": {"type": ["array", "null"], "items": {"$ref": "#/$defs/Kind"}},
+                "n": {"type": ["integer", "null"], "format": "uint32", "minimum": 1, "maximum": 9},
+                "m": {"type": ["integer", "null"], "format": "uint32", "minimum": 0},
+                "flag": {"type": "boolean", "nullable": true, "examples": [true]},
+                "mixed": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+            },
+            "required": ["inner"]
+        });
+        let Value::Object(raw) = raw else {
+            unreachable!("объект")
+        };
+        let slim = Value::Object(slim_input(&raw));
+        let kind = json!({"type": "string", "enum": ["a", "b", "c"]});
+        assert_eq!(
+            slim,
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "kind": kind,
+                    "inner": {"type": "object", "properties": {"k": kind}, "required": ["k"]},
+                    "list": {"type": "array", "items": kind},
+                    "n": {"type": "integer", "minimum": 1, "maximum": 9},
+                    "m": {"type": "integer"},
+                    "flag": {"type": "boolean"},
+                    "mixed": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                },
+                "required": ["inner"]
+            })
+        );
+    }
+
+    /// Описания полей из схемы убраны: каждый параметр обязан быть назван в
+    /// описании инструмента (`assets/tools`).
+    #[test]
+    fn every_parameter_is_named_in_the_description() {
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        for k in ToolKind::ALL {
+            let text = k.description();
+            for p in keys(&input_value(k)["properties"]) {
+                let named = text.match_indices(p.as_str()).any(|(i, _)| {
+                    let before = text[..i].chars().next_back();
+                    let after = text[i + p.len()..].chars().next();
+                    !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+                });
+                assert!(named, "{}: параметр {p} не назван в описании", k.name());
             }
         }
     }
 
+    /// Что видит модель при полной загрузке определений: описание и схема
+    /// входа. Схема выхода в контекст модели не идёт и по умолчанию не
+    /// публикуется.
     #[test]
-    fn tools_list_is_compact() {
-        let all: Vec<Tool> = ToolKind::ALL.iter().map(|k| k.definition()).collect();
-        let size = serde_json::to_string(&all).unwrap().chars().count();
-        let out: usize = all
-            .iter()
-            .map(|t| {
-                serde_json::to_string(&t.output_schema)
-                    .unwrap()
-                    .chars()
-                    .count()
-            })
-            .sum();
-        eprintln!("tools/list: {size} символов, из них схемы выхода {out}");
-        // Схемы выхода без описаний; поле с именем description сохраняется.
-        let s = serde_json::to_string(&ToolKind::Guide.definition().output_schema).unwrap();
-        assert!(s.contains("\"content\""));
-        // Модель видит имя, описание и схему входа; схема выхода нужна клиенту
-        // для проверки structuredContent и в контекст модели не идёт.
-        let for_model = size - out;
-        assert!(
-            for_model < 25_000,
-            "описания и схемы входа слишком велики: {for_model}"
+    fn model_visible_definitions_are_small() {
+        let (mut descriptions, mut inputs) = (0usize, 0usize);
+        for k in ToolKind::ALL {
+            let t = k.definition(false);
+            let d = t.description.as_deref().unwrap_or_default().chars().count();
+            let i = serde_json::to_string(&*t.input_schema)
+                .unwrap()
+                .chars()
+                .count();
+            eprintln!("{}: описание {d}, схема входа {i}", k.name());
+            descriptions += d;
+            inputs += i;
+        }
+        let list = |structured: bool| {
+            let all: Vec<Tool> = ToolKind::ALL
+                .iter()
+                .map(|k| k.definition(structured))
+                .collect();
+            serde_json::to_string(&all).unwrap().chars().count()
+        };
+        let (plain, structured) = (list(false), list(true));
+        eprintln!(
+            "всего: описания {descriptions}, схемы входа {inputs}, вместе {}; \
+             tools/list {plain} символов, со схемами выхода {structured}",
+            descriptions + inputs
         );
-        assert!(size < 60_000, "tools/list слишком велик: {size}");
+        assert!(inputs <= 4_000, "схемы входа велики: {inputs}");
+        assert!(
+            descriptions + inputs <= 15_000,
+            "описания и схемы входа велики: {}",
+            descriptions + inputs
+        );
+        assert!(plain < 20_000, "tools/list слишком велик: {plain}");
+        assert!(
+            structured < 50_000,
+            "tools/list со схемами выхода: {structured}"
+        );
+        // Схемы выхода без описаний; поле с именем content сохраняется.
+        let s = serde_json::to_string(&*ToolKind::Guide.output_schema()).unwrap();
+        assert!(s.contains("\"content\""));
+        assert!(!s.contains("\"description\":\""));
     }
 }

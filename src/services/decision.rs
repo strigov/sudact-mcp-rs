@@ -4,6 +4,11 @@
 //! идентификатор без раздела ищется по разделам по очереди. «Нет такой
 //! страницы» в одном разделе ведёт к следующему, любая другая ошибка
 //! возвращается сразу: сбой нельзя выдавать за «акта нет».
+//!
+//! Режим по умолчанию — `operative` (шапка и резолютивная часть): полный
+//! текст в контексте модели дорог и выдаётся только по `view=full`, окнами.
+//! Акт целиком — ресурс `sudact://act/{section}/{doc_id}` ([`act_markdown`]):
+//! тот же путь чтения (кэш, затем сайт) и тот же срок, раздел — из адреса.
 
 use std::sync::Arc;
 
@@ -11,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{Clock, clean, with_cancel};
+use super::markdown::{self, ActText};
 use crate::api::{DecisionInput, DecisionOutput, SOURCE, TextFragment, View};
 use crate::domain::ids::{DocLocator, parse_doc_locator};
 use crate::domain::{
@@ -50,6 +56,42 @@ pub(super) async fn run(
                 ),
             )
             .with_action("Повторите вызов через минуту.")
+        })?
+    })
+    .await
+}
+
+/// Акт целиком в Markdown для ресурса `sudact://act/{section}/{doc_id}`:
+/// тот же путь, что у `sudact_get_decision` (сначала кэш, затем сайт), и тот
+/// же срок диалога.
+pub(super) async fn act_markdown(
+    inner: &Arc<Inner>,
+    section: Section,
+    doc_id: DocId,
+    cancel: CancellationToken,
+) -> Result<String, ToolError> {
+    let clock = Clock::start(inner.cfg.deadline);
+    let inner = inner.clone();
+    let refs = [DocRef::new(section, doc_id)];
+    let work = tokio::time::timeout_at(clock.hard, async move {
+        let (d, _) = read(&inner, &refs).await.map_err(|e| match e.code {
+            ErrorCode::NotFound => e.with_action(
+                "Проверьте раздел и doc_id в адресе ресурса: раздел виден в ссылке акта из выдачи.",
+            ),
+            _ => e,
+        })?;
+        Ok(markdown::act_markdown(&d, ActText::Full))
+    });
+    with_cancel(&cancel, async move {
+        work.await.map_err(|_| {
+            ToolError::new(
+                ErrorCode::UpstreamTimeout,
+                format!(
+                    "Чтение акта: sudact не ответил за {} с; это не означает, что акта нет.",
+                    clock.secs()
+                ),
+            )
+            .with_action("Повторите чтение ресурса через минуту.")
         })?
     })
     .await
@@ -121,6 +163,14 @@ fn candidates(input: &DecisionInput, notes: &mut Vec<String>) -> Result<Vec<DocR
     })
 }
 
+fn view_name(v: View) -> &'static str {
+    match v {
+        View::Full => "full",
+        View::Head => "head",
+        View::Operative => "operative",
+    }
+}
+
 async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, ToolError> {
     let mut notes: Vec<String> = Vec::new();
     let max_chars = match input.max_chars {
@@ -138,9 +188,17 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
         }
         Some(n) => n,
     };
+    // По умолчанию — шапка и резолютивная часть; полный текст только по view=full.
     let view = input.view.unwrap_or_default();
     let offset = input.offset.unwrap_or(0);
     let find = clean(&input.find);
+    if view != View::Full && find.is_none() && (input.offset.is_some() || input.max_chars.is_some())
+    {
+        notes.push(format!(
+            "offset и max_chars действуют только с view=full; показан режим {}.",
+            view_name(view)
+        ));
+    }
     let refs = candidates(&input, &mut notes)?;
     let (d, from_cache) = read(&inner, &refs).await?;
     let char_count = d.char_count();

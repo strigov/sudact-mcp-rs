@@ -42,6 +42,7 @@ pub struct SearchInput {
     pub instance: Option<String>,
     /// Результатов на раздел: по умолчанию 10, не больше 50.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 50))]
     pub limit: Option<u32>,
     /// Курсор продолжения из предыдущего ответа.
     #[serde(default)]

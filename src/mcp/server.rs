@@ -12,9 +12,15 @@
 //! Протокол: обслуживаются все версии, которые знает SDK, обеих эпох —
 //! `2024-11-05` … `2025-11-25` через `initialize` и `2026-07-28` без состояния
 //! (версия и возможности клиента в `_meta` каждого запроса). Неизменные списки
-//! (`tools/list`, `prompts/list`, `resources/list`, `skills/*`, `resources/read`,
-//! `server/discover`) отдаются с `ttlMs` = 24 ч и `cacheScope: public`; для
-//! клиентов прежней эпохи SDK сам убирает эти поля.
+//! (`tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`,
+//! `skills/*`, `resources/read` файлов скилла, `server/discover`) отдаются с
+//! `ttlMs` = 24 ч и `cacheScope: public`; для клиентов прежней эпохи SDK сам
+//! убирает эти поля.
+//!
+//! Ресурсы: файлы скилла `skill://…` (с группой stats) и акты
+//! `sudact://act/{section}/{doc_id}` (с группой core, см. [`acts`](super::acts)).
+//! `resources/list` акты не перечисляет — только шаблон в
+//! `resources/templates/list`; чтение акта подчиняется сроку диалога.
 //!
 //! Вызов выключенного или неизвестного инструмента — ошибка протокола `-32602`
 //! «tool not found», как у маршрутизатора инструментов SDK и по спецификации MCP;
@@ -37,7 +43,7 @@ use rmcp::model::{
     ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
     PaginatedRequestParams, ProtocolVersion, ReadResourceDirectoryRequestParams,
     ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
-    ServerCapabilities, ServerConfig, Tool,
+    ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
@@ -48,8 +54,8 @@ use super::render::char_len;
 use super::skills::{SkillSet, skill_set};
 use super::tools::ToolSet;
 use super::{
-    DIALOGUE_DEADLINE, INSTRUCTIONS_MAX_CHARS, LIST_TTL_MS, MAX_RESPONSE_CHARS, PROGRESS_INTERVAL,
-    SERVER_NAME, SERVER_TITLE, prompts,
+    ACT_TTL_MS, DIALOGUE_DEADLINE, INSTRUCTIONS_MAX_CHARS, LIST_TTL_MS, MAX_RESPONSE_CHARS,
+    PROGRESS_INTERVAL, SERVER_NAME, SERVER_TITLE, acts, prompts,
 };
 use crate::assets::{self, Profile};
 use crate::config::{ProfileArg, ToolGroup};
@@ -65,6 +71,10 @@ pub struct McpConfig {
     pub tools: Vec<ToolGroup>,
     /// Текст `instructions` из файла (`--instructions-file`) вместо встроенного.
     pub instructions_override: Option<String>,
+    /// Публиковать `outputSchema` и отвечать со `structuredContent`
+    /// (`--structured-output`). По умолчанию выключено: клиент, получив
+    /// `structuredContent`, отдаёт модели JSON вместо компактного текста.
+    pub structured_output: bool,
 }
 
 impl Default for McpConfig {
@@ -73,6 +83,7 @@ impl Default for McpConfig {
             profile: Profile::None,
             tools: vec![ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service],
             instructions_override: None,
+            structured_output: false,
         }
     }
 }
@@ -107,7 +118,7 @@ impl SudactMcp {
 
     /// Обработчик поверх любого источника ответов (в тестах — подделки).
     pub fn with_backend(backend: Arc<dyn Backend>, cfg: McpConfig) -> Self {
-        let tools = ToolSet::for_groups(&cfg.tools);
+        let tools = ToolSet::for_groups(&cfg.tools, cfg.structured_output);
         let text = cfg
             .instructions_override
             .as_deref()
@@ -131,6 +142,7 @@ impl SudactMcp {
                     deadline: DIALOGUE_DEADLINE,
                     progress_interval: PROGRESS_INTERVAL,
                     max_chars: MAX_RESPONSE_CHARS,
+                    structured: cfg.structured_output,
                 },
                 tools,
                 info,
@@ -147,6 +159,12 @@ impl SudactMcp {
     /// Скилл сервера, если он опубликован.
     fn skills(&self) -> Option<&'static SkillSet> {
         self.stats_published().then(skill_set)
+    }
+
+    /// Ресурсы актов `sudact://act/…` доступны: они продолжают инструменты
+    /// группы core.
+    fn acts_published(&self) -> bool {
+        self.inner.tools.group_enabled(ToolGroup::Core)
     }
 
     /// Срок ответа диалогового инструмента (по умолчанию 60 с).
@@ -319,7 +337,12 @@ impl ServerHandler for SudactMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        Ok(ListResourceTemplatesResult::with_all_items(Vec::new())
+        let items = if self.acts_published() {
+            vec![acts::template()]
+        } else {
+            Vec::new()
+        };
+        Ok(ListResourceTemplatesResult::with_all_items(items)
             .with_ttl_ms(LIST_TTL_MS)
             .with_cache_scope(CacheScope::Public))
     }
@@ -327,8 +350,23 @@ impl ServerHandler for SudactMcp {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
+        let not_found =
+            || McpError::resource_not_found(format!("resource not found: {}", request.uri), None);
+        if let Some(parsed) = acts::parse_act_uri(&request.uri) {
+            if !self.acts_published() {
+                return Err(not_found());
+            }
+            let (section, doc_id) = parsed?;
+            let text = call::read_act(&self.inner.env, section, doc_id, &context).await?;
+            return Ok(ReadResourceResult::new(vec![
+                ResourceContents::text(text, request.uri.clone()).with_mime_type(acts::ACT_MIME),
+            ])
+            .with_ttl_ms(ACT_TTL_MS)
+            .with_cache_scope(CacheScope::Public)
+            .into());
+        }
         self.skills()
             .and_then(|s| s.read(&request.uri))
             .map(|r| {
@@ -336,9 +374,7 @@ impl ServerHandler for SudactMcp {
                     .with_cache_scope(CacheScope::Public)
                     .into()
             })
-            .ok_or_else(|| {
-                McpError::resource_not_found(format!("resource not found: {}", request.uri), None)
-            })
+            .ok_or_else(not_found)
     }
 
     async fn list_skills(

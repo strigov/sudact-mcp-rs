@@ -46,6 +46,7 @@ pub struct SampleStartInput {
     pub instance: Option<String>,
     /// Размер выборки: по умолчанию 50, не больше 200.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 200))]
     pub n: Option<u32>,
     #[serde(default)]
     pub mode: Option<SampleMode>,
@@ -293,7 +294,8 @@ pub struct SampleRowsInput {
     pub job_id: String,
     #[serde(default)]
     pub offset: Option<u32>,
-    /// С текстом (шапка и резолютив) — по 5 строк; без текста — по 50.
+    /// По умолчанию `false`: по 50 строк без текста (карточка, часть, вес).
+    /// `true` — по 5 строк с `text_excerpt` (шапка и резолютив) и `header`.
     #[serde(default)]
     pub with_text: Option<bool>,
 }

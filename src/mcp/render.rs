@@ -2,8 +2,11 @@
 //! casuslegal-synergy.md, 3.3).
 //!
 //! Текстовый блок — полное компактное представление ответа, не JSON: модель
-//! должна получить всё из текста. Те же данные идут объектом в
-//! `structuredContent`. Правила:
+//! должна получить всё из текста. По умолчанию это единственное
+//! представление; с `--structured-output` те же данные идут ещё и объектом в
+//! `structuredContent` (клиент, получив его, может отдать модели только JSON).
+//! Ответ, в котором не весь текст акта, несёт после текста блок
+//! `resource_link` на акт целиком ([`Render::resource_links`]). Правила:
 //!
 //! - подписи по-русски, одна карточка — один блок;
 //! - примечания и подсказки — в конце и только об этом вызове; постоянные
@@ -19,9 +22,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use rmcp::model::Resource;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::acts;
 use crate::api::*;
 use crate::domain::{Card, Header, PageLinks, Quoted, Section, ToolError};
 
@@ -45,6 +50,12 @@ pub trait Render: Serialize {
     /// структуре и возвращает текст усечённой структуры.
     fn fit(&mut self, max: usize) -> String {
         hard_cut(self.render(), max)
+    }
+
+    /// Блоки `resource_link` после текста (вызывается после [`fit`](Self::fit)).
+    /// По умолчанию их нет.
+    fn resource_links(&self) -> Vec<Resource> {
+        Vec::new()
     }
 }
 
@@ -633,7 +644,7 @@ impl Render for DecisionOutput {
         }
         if let Some(n) = self.next_offset {
             ln!(o);
-            ln!(o, "Продолжение текста: offset = {n}");
+            ln!(o, "Продолжение текста: view = full, offset = {n}");
         }
         if !self.fragments.is_empty() {
             ln!(o);
@@ -683,7 +694,7 @@ impl Render for DecisionOutput {
                 if self.view == View::Full {
                     self.next_offset = Some(end);
                     self.notes[note] = format!(
-                        "ответ усечён: текст показан до символа {} из {}; продолжение — offset={end}.",
+                        "ответ усечён: текст показан до символа {} из {}; продолжение — view=full, offset={end}.",
                         group_digits(end as u64),
                         group_digits(self.char_count as u64)
                     );
@@ -714,6 +725,25 @@ impl Render for DecisionOutput {
                 || o.links.judges.pop().is_some()
         })
     }
+
+    /// Ссылка на акт целиком, если в ответе не весь его текст: шапка,
+    /// резолютив, фрагменты, окно полного текста или усечённый текст.
+    fn resource_links(&self) -> Vec<Resource> {
+        if decision_is_complete(self) {
+            Vec::new()
+        } else {
+            vec![acts::link(self.section, &self.doc_id)]
+        }
+    }
+}
+
+/// В ответе весь текст акта: с начала, до конца и без продолжения.
+pub fn decision_is_complete(d: &DecisionOutput) -> bool {
+    d.next_offset.is_none()
+        && d.offset == 0
+        && d.text
+            .as_deref()
+            .is_some_and(|t| char_len(t) == d.char_count)
 }
 
 // ---------------------------------------------------------------- sudact_find_case

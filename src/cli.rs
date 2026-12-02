@@ -65,6 +65,7 @@ async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()
             profile,
             tools: a.tools.clone(),
             instructions_override,
+            structured_output: a.structured_output,
         },
     );
 

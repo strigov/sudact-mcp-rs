@@ -164,7 +164,9 @@ async fn stateless_2026_07_28_over_bearer_and_secret_path() {
             .await
             .expect("tools/call");
         assert_eq!(r.is_error, Some(false));
-        assert!(r.structured_content.is_some());
+        // По умолчанию без structuredContent: модель получает текст.
+        assert!(r.structured_content.is_none());
+        assert!(r.content[0].as_text().is_some_and(|t| !t.text.is_empty()));
         let skills = c.list_skills(None).await.expect("skills/list");
         assert_eq!(skills.skills.len(), 1);
         c.cancel().await.expect("cancel");
@@ -262,7 +264,8 @@ async fn single_stateless_tools_list_post() {
     assert_eq!(tools[0]["name"], "sudact_search");
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[0]["inputSchema"]["type"], "object");
-    assert_eq!(tools[0]["outputSchema"]["type"], "object");
+    // Схемы выхода — только с --structured-output.
+    assert!(tools.iter().all(|t| t.get("outputSchema").is_none()));
     ct.cancel();
 }
 
@@ -399,7 +402,12 @@ async fn sdk_client_reads_early_stream() {
             .expect("tools/call");
         assert!(started.elapsed() >= Duration::from_secs(2));
         assert_eq!(r.is_error, Some(false));
-        assert!(r.structured_content.is_some());
+        assert!(r.structured_content.is_none());
+        assert!(
+            r.content[0]
+                .as_text()
+                .is_some_and(|t| t.text.contains("## Суды общей юрисдикции"))
+        );
         c.cancel().await.expect("cancel");
     }
     ct.cancel();

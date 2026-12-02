@@ -1,0 +1,520 @@
+//! Акт в Markdown: ресурс `sudact://act/{section}/{doc_id}` и выдача акта
+//! файлом или ссылкой. Одна функция на все каналы, чтобы форма документа не
+//! расходилась.
+//!
+//! Документ состоит из шапки YAML и частей текста:
+//!
+//! - шапка YAML: сведения сайта (`doc_id`, `section`, `url`, `sudact_title`,
+//!   `court`, `court_canonical`, `category`) и реквизиты из шапки текста
+//!   (`header_court`, `act_kind`, `case_number`, `date_resolutive`,
+//!   `date_full`), у каждого реквизита — дословная цитата в соседнем ключе
+//!   `*_quote`; неизвлечённый реквизит — `null`. Даты — ISO 8601. Строки — в
+//!   двойных кавычках с экранированием JSON (это подмножество YAML);
+//! - части по разметке [`TextParts`](crate::domain::TextParts): «## Шапка»,
+//!   «## Описательная часть» (только [`ActText::Full`]), «## Резолютивная
+//!   часть»; если части не размечены — «## Текст»;
+//! - «## Документы дела» (другие акты дела со страницы) и «## Ссылки» (акт,
+//!   суд, судьи; участников нет).
+//!
+//! Текст акта — недоверенные данные: он выводится только в своих разделах.
+//! Строки текста идут абзацами через пустую строку и обрезаются по краям;
+//! строка, которую Markdown прочёл бы как заголовок, ограду кода или
+//! разделитель, получает в начале `\`. Слова текста не меняются.
+
+use std::fmt::Write as _;
+
+use crate::domain::{Decision, Quoted};
+use crate::parse::text::byte_offset;
+
+/// Примечание в шапке YAML.
+pub const NOTE: &str = "заголовок sudact — не реквизиты; реквизиты — из шапки текста";
+
+/// Какой текст акта выводить.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActText {
+    /// Весь текст: шапка, описательная и резолютивная части.
+    Full,
+    /// Шапка и резолютивная часть, без мотивировки.
+    Operative,
+}
+
+impl ActText {
+    fn as_str(self) -> &'static str {
+        match self {
+            ActText::Full => "full",
+            ActText::Operative => "operative",
+        }
+    }
+}
+
+/// Записать строку в буфер (ошибка записи в `String` невозможна).
+macro_rules! ln {
+    ($o:expr) => {{
+        $o.push('\n');
+    }};
+    ($o:expr, $($a:tt)*) => {{
+        let _ = writeln!($o, $($a)*);
+    }};
+}
+
+/// Строка YAML в двойных кавычках: экранирование JSON — подмножество YAML.
+fn yaml_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn push_opt(o: &mut String, key: &str, v: &Option<String>) {
+    if let Some(v) = v {
+        ln!(o, "{key}: {}", yaml_str(v));
+    }
+}
+
+/// Реквизит и его цитата; неизвлечённый — `null` без цитаты.
+fn push_quoted<T: std::fmt::Display>(
+    o: &mut String,
+    key: &str,
+    q: &Option<Quoted<T>>,
+    plain: bool,
+) {
+    match q {
+        Some(q) => {
+            let v = q.value.to_string();
+            if plain {
+                ln!(o, "{key}: {v}");
+            } else {
+                ln!(o, "{key}: {}", yaml_str(&v));
+            }
+            ln!(o, "{key}_quote: {}", yaml_str(&q.quote));
+        }
+        None => ln!(o, "{key}: null"),
+    }
+}
+
+fn front_matter(o: &mut String, d: &Decision, text: ActText) {
+    ln!(o, "---");
+    ln!(o, "doc_id: {}", yaml_str(d.doc_id.as_str()));
+    ln!(o, "section: {}", d.section.as_str());
+    ln!(o, "url: {}", yaml_str(&d.url));
+    ln!(o, "sudact_title: {}", yaml_str(&d.sudact_title));
+    push_opt(o, "court", &d.court);
+    push_opt(o, "court_canonical", &d.court_canonical);
+    push_opt(o, "category", &d.category);
+    let h = &d.header;
+    push_quoted(o, "header_court", &h.court, false);
+    push_quoted(o, "act_kind", &h.act_kind, false);
+    push_quoted(o, "case_number", &h.case_number, false);
+    // Даты — ISO 8601 без кавычек.
+    push_quoted(o, "date_resolutive", &h.date_resolutive, true);
+    push_quoted(o, "date_full", &h.date_full, true);
+    ln!(o, "char_count: {}", d.char_count());
+    ln!(o, "text: {}", text.as_str());
+    ln!(o, "parser_version: {}", d.parser_version);
+    ln!(o, "source: sudact");
+    ln!(o, "note: {}", yaml_str(NOTE));
+    ln!(o, "---");
+}
+
+/// Строка, которую Markdown прочёл бы как разметку блока: заголовок, ограда
+/// кода, разделитель или подчёркивание заголовка.
+fn needs_escape(line: &str) -> bool {
+    if line.starts_with('#') || line.starts_with("```") || line.starts_with("~~~") {
+        return true;
+    }
+    let marks: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    marks.chars().count() >= 3
+        && (marks.chars().all(|c| c == '-')
+            || marks.chars().all(|c| c == '=')
+            || marks.chars().all(|c| c == '*')
+            || marks.chars().all(|c| c == '_'))
+}
+
+/// Текст части абзацами: строка — абзац, между абзацами пустая строка.
+fn push_text(o: &mut String, text: &str) {
+    for line in text.split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if needs_escape(line) {
+            o.push('\\');
+        }
+        o.push_str(line);
+        o.push_str("\n\n");
+    }
+}
+
+/// Заголовок раздела: ровно одна пустая строка перед ним и одна после.
+fn heading(o: &mut String, title: &str) {
+    let end = o.trim_end_matches('\n').len();
+    o.truncate(end);
+    o.push_str("\n\n## ");
+    o.push_str(title);
+    o.push_str("\n\n");
+}
+
+fn push_part(o: &mut String, title: &str, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    heading(o, title);
+    push_text(o, text);
+}
+
+/// Срез текста по смещениям в символах.
+fn chars(text: &str, from: usize, to: usize) -> &str {
+    let a = byte_offset(text, from);
+    let b = byte_offset(text, to).max(a);
+    &text[a..b]
+}
+
+fn push_body(o: &mut String, d: &Decision, text: ActText) {
+    let t = d.text.as_str();
+    let len = d.char_count();
+    let p = &d.parts;
+    let head_end = p.head_end.min(len);
+    if p.reasoning_start.is_none() && p.operative_start.is_none() {
+        // Части не размечены: весь текст или его начало.
+        match text {
+            ActText::Full => push_part(o, "Текст", t),
+            ActText::Operative => {
+                push_part(o, "Текст", chars(t, 0, head_end));
+                if head_end < len {
+                    ln!(o, "[…] _Части текста не размечены: показано начало._");
+                }
+            }
+        }
+        return;
+    }
+    push_part(o, "Шапка", chars(t, 0, head_end));
+    // Резолютивная часть — от последнего маркера; если маркер оказался внутри
+    // шапки, она не выделяется, и остаток текста идёт описательной частью.
+    let operative = p.operative_start.filter(|&op| op >= head_end && op <= len);
+    let middle_end = operative.unwrap_or(len);
+    if text == ActText::Full {
+        push_part(o, "Описательная часть", chars(t, head_end, middle_end));
+    }
+    match operative {
+        Some(op) => push_part(o, "Резолютивная часть", chars(t, op, len)),
+        None if text == ActText::Operative => {
+            heading(o, "Резолютивная часть");
+            ln!(o, "_В тексте не размечена._");
+        }
+        None => {}
+    }
+}
+
+fn push_related(o: &mut String, d: &Decision) {
+    if d.related.is_empty() {
+        return;
+    }
+    heading(o, "Документы дела");
+    for r in &d.related {
+        let title = r.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.is_empty() {
+            ln!(o, "- {}", r.url);
+        } else {
+            ln!(o, "- {title} — {}", r.url);
+        }
+    }
+}
+
+fn push_links(o: &mut String, d: &Decision) {
+    heading(o, "Ссылки");
+    ln!(o, "- Акт на sudact: {}", d.url);
+    let name = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(c) = &d.links.court {
+        ln!(o, "- Суд: {} — {}", name(&c.name), c.url);
+    }
+    for j in &d.links.judges {
+        ln!(o, "- Судья: {} — {}", name(&j.name), j.url);
+    }
+}
+
+/// Акт в Markdown: шапка YAML с реквизитами и цитатами, части текста,
+/// документы дела и ссылки.
+pub fn act_markdown(d: &Decision, text: ActText) -> String {
+    let mut o = String::with_capacity(d.text.len() + d.text.len() / 8 + 2048);
+    front_matter(&mut o, d, text);
+    push_body(&mut o, d, text);
+    push_related(&mut o, d);
+    push_links(&mut o, d);
+    let trimmed = o.trim_end().len();
+    o.truncate(trimmed);
+    o.push('\n');
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::NaiveDate;
+
+    use super::*;
+    use crate::domain::{
+        DocId, EntityId, EntityKind, EntityLink, EntityRef, Header, PageLinks, RelatedDoc, Section,
+    };
+    use crate::parse::mark_parts;
+
+    const TEXT: &str = "Дело № 2-5/2025\nР Е Ш Е Н И Е\nИменем Российской Федерации\n\
+                        12 марта 2025 года\nНикулинский районный суд города Москвы\n\
+                        УСТАНОВИЛ:\nИстец просил взыскать \"неустойку\".\n# не заголовок\n\
+                        Суд определил взыскать.\nРЕШИЛ:\nИск удовлетворить частично.\n\
+                        Решение может быть обжаловано.";
+
+    fn decision(text: &str) -> Decision {
+        let id = DocId::parse("AbCd0005xyZ").unwrap();
+        Decision {
+            url: format!("https://sudact.ru/regular/doc/{id}/"),
+            doc_id: id,
+            section: Section::Regular,
+            sudact_title: "Решение № 2-5/2025 от 12 марта 2025 г. по делу № 2-5/2025".into(),
+            court: Some("Никулинский районный суд (Город Москва) - Гражданское".into()),
+            court_canonical: Some("Никулинский районный суд (Город Москва)".into()),
+            category: Some("Гражданское".into()),
+            text: text.into(),
+            parts: mark_parts(text),
+            header: Header {
+                court: Some(Quoted {
+                    value: "Никулинский районный суд города Москвы".into(),
+                    quote: "Никулинский районный суд города Москвы".into(),
+                }),
+                case_number: Some(Quoted {
+                    value: "2-5/2025".into(),
+                    quote: "Дело № 2-5/2025".into(),
+                }),
+                act_kind: Some(Quoted {
+                    value: "РЕШЕНИЕ".into(),
+                    quote: "Р Е Ш Е Н И Е".into(),
+                }),
+                date_resolutive: Some(Quoted {
+                    value: NaiveDate::from_ymd_opt(2025, 3, 12).unwrap(),
+                    quote: "12 марта 2025 года".into(),
+                }),
+                date_full: None,
+            },
+            related: vec![RelatedDoc {
+                doc_id: DocId::parse("AbCd0006xyZ").unwrap(),
+                section: Section::Regular,
+                title: "Апелляционное  определение\nпо делу № 33-100/2025".into(),
+                url: "https://sudact.ru/regular/doc/AbCd0006xyZ/".into(),
+            }],
+            links: PageLinks {
+                court: Some(EntityLink {
+                    name: "Никулинский районный суд".into(),
+                    target: EntityRef {
+                        section: Section::Regular,
+                        kind: EntityKind::Court,
+                        id: EntityId::parse("CourtAbc123").unwrap(),
+                    },
+                    url: "https://sudact.ru/regular/court/CourtAbc123/".into(),
+                }),
+                judges: vec![EntityLink {
+                    name: "Иванов И. И.".into(),
+                    target: EntityRef {
+                        section: Section::Regular,
+                        kind: EntityKind::Judge,
+                        id: EntityId::parse("JudgeAbc123").unwrap(),
+                    },
+                    url: "https://sudact.ru/regular/judge/JudgeAbc123/".into(),
+                }],
+                participants: vec![(
+                    "Истцы".into(),
+                    EntityLink {
+                        name: "Петров П. П.".into(),
+                        target: EntityRef {
+                            section: Section::Regular,
+                            kind: EntityKind::Participant,
+                            id: EntityId::parse("PartAbc1234").unwrap(),
+                        },
+                        url: "https://sudact.ru/regular/participant/PartAbc1234/".into(),
+                    },
+                )],
+            },
+            parser_version: 2,
+        }
+    }
+
+    /// Строки шапки YAML как пары «ключ — значение».
+    fn front(md: &str) -> Vec<(String, String)> {
+        let body = md.strip_prefix("---\n").expect("начало шапки");
+        let end = body.find("\n---\n").expect("конец шапки");
+        body[..end]
+            .lines()
+            .map(|l| {
+                let (k, v) = l.split_once(": ").expect("ключ: значение");
+                (k.to_string(), v.to_string())
+            })
+            .collect()
+    }
+
+    fn value<'a>(f: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        f.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn full_act_has_front_matter_and_all_parts() {
+        let d = decision(TEXT);
+        let md = act_markdown(&d, ActText::Full);
+        let f = front(&md);
+        let keys: Vec<&str> = f.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "doc_id",
+                "section",
+                "url",
+                "sudact_title",
+                "court",
+                "court_canonical",
+                "category",
+                "header_court",
+                "header_court_quote",
+                "act_kind",
+                "act_kind_quote",
+                "case_number",
+                "case_number_quote",
+                "date_resolutive",
+                "date_resolutive_quote",
+                "date_full",
+                "char_count",
+                "text",
+                "parser_version",
+                "source",
+                "note",
+            ]
+        );
+        assert_eq!(value(&f, "doc_id"), Some("\"AbCd0005xyZ\""));
+        assert_eq!(value(&f, "section"), Some("regular"));
+        assert_eq!(
+            value(&f, "url"),
+            Some("\"https://sudact.ru/regular/doc/AbCd0005xyZ/\"")
+        );
+        assert_eq!(value(&f, "act_kind_quote"), Some("\"Р Е Ш Е Н И Е\""));
+        assert_eq!(value(&f, "date_resolutive"), Some("2025-03-12"));
+        assert_eq!(value(&f, "date_full"), Some("null"));
+        assert_eq!(
+            value(&f, "char_count"),
+            Some(d.char_count().to_string().as_str())
+        );
+        assert_eq!(value(&f, "source"), Some("sudact"));
+        assert_eq!(value(&f, "note"), Some(yaml_str(NOTE).as_str()));
+
+        let heads: Vec<&str> = md.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            heads,
+            [
+                "## Шапка",
+                "## Описательная часть",
+                "## Резолютивная часть",
+                "## Документы дела",
+                "## Ссылки"
+            ]
+        );
+        // Каждая строка текста на месте, слова не меняются.
+        for line in TEXT.lines() {
+            let line = line.trim();
+            let shown = if line.starts_with('#') {
+                format!("\\{line}")
+            } else {
+                line.to_string()
+            };
+            assert!(md.contains(&format!("\n{shown}\n")), "{line}");
+        }
+        assert!(md.contains("\n\\# не заголовок\n"));
+        // Части в своём порядке.
+        let at = |s: &str| md.find(s).unwrap();
+        assert!(at("## Шапка") < at("Дело № 2-5/2025\n"));
+        assert!(at("## Описательная часть") < at("УСТАНОВИЛ:"));
+        assert!(at("Суд определил взыскать.") < at("## Резолютивная часть"));
+        assert!(at("## Резолютивная часть") < at("РЕШИЛ:"));
+        assert!(md.contains(
+            "- Апелляционное определение по делу № 33-100/2025 — https://sudact.ru/regular/doc/AbCd0006xyZ/"
+        ));
+        assert!(md.contains(
+            "- Суд: Никулинский районный суд — https://sudact.ru/regular/court/CourtAbc123/"
+        ));
+        assert!(md.contains("- Судья: Иванов И. И. — "));
+        // Участники в документ не выводятся.
+        assert!(!md.contains("Петров"));
+        assert!(md.ends_with("JudgeAbc123/\n"));
+    }
+
+    #[test]
+    fn operative_act_skips_reasoning() {
+        let d = decision(TEXT);
+        let md = act_markdown(&d, ActText::Operative);
+        assert_eq!(value(&front(&md), "text"), Some("operative"));
+        assert!(md.contains("## Шапка"));
+        assert!(md.contains("## Резолютивная часть"));
+        assert!(!md.contains("## Описательная часть"));
+        assert!(!md.contains("Истец просил"));
+        assert!(md.contains("\nИск удовлетворить частично.\n"));
+    }
+
+    #[test]
+    fn unmarked_text_is_one_part() {
+        let d = decision("Текст без маркеров частей.\nВторая строка.");
+        let md = act_markdown(&d, ActText::Full);
+        let heads: Vec<&str> = md.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(heads, ["## Текст", "## Документы дела", "## Ссылки"]);
+        assert!(md.contains("\nТекст без маркеров частей.\n\nВторая строка.\n"));
+
+        let long = "слово ".repeat(400);
+        let d = decision(&long);
+        let md = act_markdown(&d, ActText::Operative);
+        assert!(md.contains("## Текст"));
+        assert!(md.contains("_Части текста не размечены: показано начало._"));
+        // Показаны первые 1500 символов, а не весь текст.
+        let shown: String = long.chars().take(1500).collect();
+        assert!(md.contains(&format!("\n{}\n", shown.trim())));
+        assert!(!md.contains(long.trim()));
+        // Полный вариант — весь текст.
+        let md = act_markdown(&d, ActText::Full);
+        assert!(md.contains(long.trim()));
+        assert!(!md.contains("не размечены"));
+    }
+
+    #[test]
+    fn missing_operative_is_marked_in_operative_text() {
+        let d = decision("Шапка акта\nУСТАНОВИЛ:\nМотивировка без резолютива.");
+        let md = act_markdown(&d, ActText::Operative);
+        assert!(md.contains("## Резолютивная часть\n\n_В тексте не размечена._"));
+        assert!(!md.contains("Мотивировка"));
+        let md = act_markdown(&d, ActText::Full);
+        assert!(md.contains("## Описательная часть"));
+        assert!(!md.contains("## Резолютивная часть"));
+    }
+
+    #[test]
+    fn yaml_strings_are_escaped() {
+        let mut d = decision(TEXT);
+        d.sudact_title = "Решение \"по делу\"\nс переводом\\строки".into();
+        d.header.date_full = None;
+        d.header.court = None;
+        d.court = None;
+        let md = act_markdown(&d, ActText::Full);
+        let f = front(&md);
+        let title = value(&f, "sudact_title").unwrap();
+        let back: String = serde_json::from_str(title).unwrap();
+        assert_eq!(back, d.sudact_title);
+        assert_eq!(value(&f, "header_court"), Some("null"));
+        assert_eq!(value(&f, "header_court_quote"), None);
+        assert_eq!(value(&f, "court"), None);
+    }
+
+    #[test]
+    fn markdown_breaks_are_escaped() {
+        for (line, esc) in [
+            ("# Заголовок", true),
+            ("```", true),
+            ("~~~ код", true),
+            ("---", true),
+            ("* * *", true),
+            ("===", true),
+            ("1. Пункт", false),
+            ("- дефис", false),
+            ("--", false),
+            ("Обычная строка", false),
+        ] {
+            assert_eq!(needs_escape(line), esc, "{line}");
+        }
+    }
+}

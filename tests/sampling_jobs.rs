@@ -181,7 +181,7 @@ async fn blocked_fails_with_partial_report() {
         .rows(SampleRowsInput {
             job_id: st.job_id.clone(),
             offset: None,
-            with_text: None,
+            with_text: Some(true),
         })
         .await
         .unwrap();
@@ -285,7 +285,7 @@ async fn text_failure_is_recorded_per_row() {
         .rows(SampleRowsInput {
             job_id: st.job_id.clone(),
             offset: None,
-            with_text: None,
+            with_text: Some(true),
         })
         .await
         .unwrap()
@@ -364,16 +364,37 @@ async fn rows_are_paged_by_5_and_50() {
             .unwrap()
         }
     };
+    // По умолчанию — без текста, по 50, даже у задания с текстами; на первой
+    // странице примечание, как получить тексты.
     let p = rows(None, None).await;
     assert_eq!(p.total_rows, 12);
+    assert_eq!(p.rows.len(), 12);
+    assert_eq!(p.next_offset, None);
+    assert!(!p.truncated);
+    assert!(
+        p.rows
+            .iter()
+            .all(|r| r.text_excerpt.is_none() && r.header.is_none() && r.text_error.is_none())
+    );
+    assert!(p.rows.iter().all(|r| r.weight > 0.0 && !r.part.is_empty()));
+    assert!(
+        p.notes.iter().any(|n| n.contains("with_text=true")),
+        "{:?}",
+        p.notes
+    );
+    let p = rows(Some(3), None).await;
+    assert_eq!(p.rows.len(), 9);
+    assert!(!p.notes.iter().any(|n| n.contains("with_text=true")));
+    // Тексты — по явному with_text=true, по 5.
+    let p = rows(None, Some(true)).await;
     assert_eq!(p.rows.len(), 5);
     assert_eq!(p.next_offset, Some(5));
-    assert!(!p.truncated);
     assert!(
         p.rows
             .iter()
             .all(|r| r.text_excerpt.is_some() && r.header.is_some())
     );
+    assert!(p.notes.is_empty(), "{:?}", p.notes);
     assert_eq!(p.rows[0].index, 0);
     let p = rows(Some(10), Some(true)).await;
     assert_eq!(p.rows.len(), 2);
@@ -387,7 +408,7 @@ async fn rows_are_paged_by_5_and_50() {
             .iter()
             .all(|r| r.text_excerpt.is_none() && r.header.is_none())
     );
-    assert!(p.rows.iter().all(|r| r.weight > 0.0 && !r.part.is_empty()));
+    assert!(p.notes.is_empty(), "{:?}", p.notes);
     let p = rows(Some(40), None).await;
     assert!(p.rows.is_empty());
     assert!(p.notes.iter().any(|n| n.contains("за пределами")));
@@ -554,12 +575,14 @@ async fn rows_of_job_without_texts_default_to_50_without_text() {
             .unwrap()
         }
     };
-    // по умолчанию — как собрано задание: без текста, по 50
+    // по умолчанию — без текста, по 50; звать за текстами незачем: их нет
     let p = rows(None).await;
     assert_eq!(p.rows.len(), 12);
     assert_eq!(p.next_offset, None);
     assert!(
-        !p.notes.iter().any(|n| n.contains("ещё нет")),
+        !p.notes
+            .iter()
+            .any(|n| n.contains("ещё нет") || n.contains("with_text=true")),
         "{:?}",
         p.notes
     );

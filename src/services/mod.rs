@@ -21,6 +21,7 @@ mod case;
 mod common;
 mod courts;
 mod decision;
+pub mod markdown;
 mod search;
 pub mod source;
 mod status;
@@ -33,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::*;
 use crate::assets::{Profile, TOOL_NAMES};
-use crate::domain::{Dicts, ToolError};
+use crate::domain::{Dicts, DocId, Section, ToolError};
 use crate::store::Store;
 use crate::upstream::Upstream;
 
@@ -150,6 +151,23 @@ impl Services {
         let started = std::time::Instant::now();
         let r = decision::run(&self.inner, input, cancel).await;
         log_call("sudact_get_decision", started, &r);
+        r
+    }
+
+    /// Ресурс `sudact://act/{section}/{doc_id}`: акт целиком в Markdown
+    /// ([`markdown::act_markdown`], [`ActText::Full`](markdown::ActText::Full)).
+    /// Акт берётся тем же путём, что у `sudact_get_decision`: сначала кэш, затем
+    /// сайт; действует срок диалога. В журнал идёт только исход и время, без
+    /// идентификатора акта.
+    pub async fn act_resource(
+        &self,
+        section: Section,
+        doc_id: DocId,
+        cancel: CancellationToken,
+    ) -> Result<String, ToolError> {
+        let started = std::time::Instant::now();
+        let r = decision::act_markdown(&self.inner, section, doc_id, cancel).await;
+        log_call("resource_act", started, &r);
         r
     }
 

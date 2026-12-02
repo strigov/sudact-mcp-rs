@@ -207,6 +207,10 @@ pub struct Fake {
     pub search_calls: AtomicUsize,
     /// Токен отмены, переданный в `search`, сработал.
     pub search_cancelled: Arc<AtomicBool>,
+    /// Сколько раз читался ресурс акта.
+    pub act_calls: AtomicUsize,
+    /// Токен отмены, переданный в `act_resource`, сработал.
+    pub act_cancelled: Arc<AtomicBool>,
 }
 
 impl Fake {
@@ -245,12 +249,56 @@ impl Backend for Fake {
         ]))
     }
 
+    /// `view=full` — весь текст акта; по умолчанию (operative) — шапка и
+    /// резолютив из длинного акта.
     async fn get_decision(
         &self,
-        _input: DecisionInput,
+        input: DecisionInput,
         _cancel: CancellationToken,
     ) -> Result<DecisionOutput, ToolError> {
-        Ok(decision_output("Текст акта.".into(), 0, 11))
+        if input.view == Some(View::Full) {
+            return Ok(decision_output("Текст акта.".into(), 0, 11));
+        }
+        let mut out = decision_output(
+            "Дело № 2-5/2025\nРЕШЕНИЕ\n[…]\nРЕШИЛ:\nИск удовлетворить.".into(),
+            0,
+            5000,
+        );
+        out.view = input.view.unwrap_or_default();
+        Ok(out)
+    }
+
+    async fn act_resource(
+        &self,
+        section: Section,
+        doc_id: DocId,
+        cancel: CancellationToken,
+    ) -> Result<String, ToolError> {
+        self.act_calls.fetch_add(1, Ordering::SeqCst);
+        match doc_id.as_str() {
+            "Missing0001" => Err(ToolError::new(
+                ErrorCode::NotFound,
+                format!("Акта {doc_id} нет в разделе {section} на sudact."),
+            )),
+            "Blocked0001" => Err(ToolError {
+                retry_after_secs: Some(900),
+                ..ToolError::new(ErrorCode::UpstreamBlocked, "sudact ограничил доступ.")
+            }),
+            "Slow000001" => {
+                // Будущее сценария бросают по сроку: отмену видит отдельная задача.
+                let flag = self.act_cancelled.clone();
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    flag.store(true, Ordering::SeqCst);
+                });
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(String::new())
+            }
+            _ => Ok(format!(
+                "---\ndoc_id: \"{doc_id}\"\nsection: {}\nsource: sudact\n---\n\n## Шапка\n\nДело № 2-5/2025\n",
+                section.as_str()
+            )),
+        }
     }
 
     async fn find_case(
@@ -343,4 +391,12 @@ impl Backend for Fake {
 /// Обработчик поверх подделки.
 pub fn server(fake: Arc<Fake>, cfg: McpConfig) -> SudactMcp {
     SudactMcp::with_backend(fake, cfg)
+}
+
+/// Настройка со `structuredContent` и схемами выхода (`--structured-output`).
+pub fn structured() -> McpConfig {
+    McpConfig {
+        structured_output: true,
+        ..McpConfig::default()
+    }
 }

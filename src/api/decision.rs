@@ -6,15 +6,20 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{DocId, Header, PageLinks, RelatedDoc, Section};
 
 /// Режим чтения акта.
+///
+/// По умолчанию — `operative`: шапка и резолютивная часть, без мотивировки.
+/// Полный текст — только по явному `view=full` и окнами (`offset`,
+/// `max_chars`): полный акт в контексте модели дорог, а целиком его можно
+/// получить ресурсом `sudact://act/{section}/{doc_id}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum View {
     /// Текст с `offset`, не больше `max_chars`.
-    #[default]
     Full,
     /// Шапка: первые строки до описательной части.
     Head,
-    /// Шапка и резолютивная часть.
+    /// Шапка и резолютивная часть (по умолчанию).
+    #[default]
     Operative,
 }
 
@@ -27,12 +32,13 @@ pub struct DecisionInput {
     /// Раздел, если передан только `doc_id`; без него разделы перебираются.
     #[serde(default)]
     pub section: Option<Section>,
+    /// Режим чтения: по умолчанию `operative` (шапка и резолютивная часть).
     #[serde(default)]
     pub view: Option<View>,
-    /// Смещение в символах для `view=full`.
+    /// Смещение в символах; только для `view=full`.
     #[serde(default)]
     pub offset: Option<usize>,
-    /// Не больше символов текста: по умолчанию 30 000.
+    /// Не больше символов текста для `view=full`: по умолчанию 30 000.
     #[serde(default)]
     pub max_chars: Option<usize>,
     /// Найти в тексте: вернуть фрагменты вокруг совпадений (до 10) вместо текста.
