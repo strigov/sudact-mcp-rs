@@ -60,6 +60,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Наименьший период обслуживания: чаще чистить незачем.
 const MIN_MAINTENANCE_PERIOD: Duration = Duration::from_secs(1);
 
+/// Ключ `meta` для номера базы ([`Store::instance_id`]).
+const META_INSTANCE_ID: &str = "instance_id";
+
 /// Время для столбцов базы: миллисекунды Unix.
 pub fn db_time(t: DateTime<Utc>) -> i64 {
     t.timestamp_millis()
@@ -259,6 +262,11 @@ impl Store {
         &self.inner.cfg
     }
 
+    /// База в памяти: всё пропадает вместе с процессом.
+    pub fn is_memory(&self) -> bool {
+        self.inner.path.is_none()
+    }
+
     /// Выполняет `f` в пуле блокирующих задач, без захвата соединения.
     async fn blocking<F, T>(&self, f: F) -> anyhow::Result<T>
     where
@@ -434,6 +442,27 @@ impl Store {
                     r.get(0)
                 })
                 .optional()?)
+        })
+        .await
+    }
+
+    /// Номер этой базы: случайный, создаётся при первом обращении и хранится
+    /// в `meta`. У базы в файле он общий для всех процессов на ней, у базы в
+    /// памяти — свой у процесса. По нему обслуживание выгрузок узнаёт
+    /// выгрузки заданий своей базы (`export::JobTag`). О запросах не говорит
+    /// ничего.
+    pub async fn instance_id(&self) -> anyhow::Result<String> {
+        let fresh = crate::export::random_hex(16)?;
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+                params![META_INSTANCE_ID, fresh],
+            )?;
+            Ok(conn.query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_INSTANCE_ID],
+                |r| r.get(0),
+            )?)
         })
         .await
     }

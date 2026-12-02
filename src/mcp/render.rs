@@ -29,6 +29,7 @@ use serde_json::Value;
 use super::acts;
 use crate::api::*;
 use crate::domain::{Card, Header, PageLinks, Quoted, Section, ToolError};
+use crate::parse::parts::GAP;
 
 /// Записать строку в буфер (ошибка записи в `String` невозможна).
 macro_rules! ln {
@@ -597,6 +598,25 @@ fn view_label(v: View) -> &'static str {
     }
 }
 
+/// Какие символы акта показаны текстом ответа длиной `len` с `offset`: без
+/// пропуска — один отрезок; с пропуском `gap` (на его месте — «[…]») — до
+/// пропуска и после него, сколько поместилось (текст мог быть усечён).
+fn shown_ranges(offset: usize, len: usize, gap: Option<TextGap>) -> Vec<(usize, usize)> {
+    let Some(g) = gap else {
+        return vec![(offset, offset + len)];
+    };
+    let before = g.start.saturating_sub(offset);
+    if len <= before {
+        return vec![(offset, offset + len)];
+    }
+    let marker = char_len(GAP);
+    let after = len - before;
+    if after <= marker {
+        return vec![(offset, g.start)];
+    }
+    vec![(offset, g.start), (g.end, g.end + (after - marker))]
+}
+
 impl Render for DecisionOutput {
     fn render(&self) -> String {
         let mut o = String::new();
@@ -630,17 +650,32 @@ impl Render for DecisionOutput {
         push_header(&mut o, &self.header, "");
 
         if let Some(t) = &self.text {
-            let end = self.offset + char_len(t);
+            let ranges = shown_ranges(self.offset, char_len(t), self.gap);
+            let shown: Vec<String> = ranges
+                .iter()
+                .map(|(a, b)| format!("{}–{}", group_digits(*a as u64), group_digits(*b as u64)))
+                .collect();
             ln!(o);
             ln!(
                 o,
-                "Текст ({}; символы {}–{} из {}):",
+                "Текст ({}; символы {} из {}):",
                 view_label(self.view),
-                group_digits(self.offset as u64),
-                group_digits(end as u64),
+                shown.join(" и "),
                 group_digits(self.char_count as u64)
             );
             ln!(o, "{}", t.trim_end());
+            if let Some(g) = self.gap
+                && char_len(t) > g.start.saturating_sub(self.offset)
+            {
+                ln!(o);
+                ln!(
+                    o,
+                    "Пропуск «[…]» — описательная часть, символы {}–{}: view = full, offset = {}",
+                    group_digits(g.start as u64),
+                    group_digits(g.end as u64),
+                    g.start
+                );
+            }
         }
         if let Some(n) = self.next_offset {
             ln!(o);
@@ -741,6 +776,7 @@ impl Render for DecisionOutput {
 pub fn decision_is_complete(d: &DecisionOutput) -> bool {
     d.next_offset.is_none()
         && d.offset == 0
+        && d.gap.is_none()
         && d.text
             .as_deref()
             .is_some_and(|t| char_len(t) == d.char_count)
@@ -1302,7 +1338,10 @@ fn push_row(o: &mut String, r: &SampleRow) {
         ln!(o, "{}", t.trim_end());
     }
     if let Some(e) = &r.text_error {
-        ln!(o, "   Текст не получен: {}", one_line(e));
+        // Причина одной строкой; «текст не получен:» в ней не повторяется.
+        let e = one_line(e);
+        let e = e.strip_prefix("текст не получен: ").unwrap_or(&e);
+        ln!(o, "   Текст не получен: {e}");
     }
 }
 

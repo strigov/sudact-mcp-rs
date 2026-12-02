@@ -141,6 +141,7 @@ pub fn decision_output(text: String, offset: usize, char_count: usize) -> Decisi
         view: View::Full,
         offset,
         text: Some(text),
+        gap: None,
         next_offset: None,
         fragments: vec![],
         related: vec![RelatedDoc {

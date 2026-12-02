@@ -77,7 +77,9 @@ pub struct BundleSpec<'a> {
     pub text: ExportText,
     pub format: ExportFormat,
     pub job: Option<&'a JobMeta>,
-    /// Акты, которые не выгружены: перечисляются в `README.md`.
+    /// Акты, которые не выгружены: перечисляются в `README.md`. Элемент здесь
+    /// — уже проверенная ссылка, `doc_id` или номер в списке, а не текст
+    /// пользователя: тот в файлы набора не пишется (architecture.md, 7).
     pub failed: &'a [ExportFailure],
 }
 

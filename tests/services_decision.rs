@@ -6,6 +6,7 @@ use services_common::*;
 use sudact_mcp::api::{DecisionInput, View};
 use sudact_mcp::assets::Profile;
 use sudact_mcp::domain::{ErrorCode, Section, UpstreamError};
+use sudact_mcp::mcp::render::Render;
 use sudact_mcp::parse;
 
 const URL: &str = "https://sudact.ru/regular/doc/T13cdsfA411P/?regular-txt=x";
@@ -25,6 +26,19 @@ fn full(url_or_id: &str) -> DecisionInput {
     }
 }
 
+/// Число с разделением разрядов пробелом, как в ответе: 12345 → «12 345».
+fn digits(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn fake_with_act() -> std::sync::Arc<FakeUpstream> {
     let fake = FakeUpstream::empty();
     fake.with_decision(fixture_decision());
@@ -39,7 +53,35 @@ async fn default_view_is_operative() {
     let d = fixture_decision();
     let out = svc.get_decision(input(URL), token()).await.unwrap();
     assert_eq!(out.view, View::Operative);
+    // Диапазоны символов — настоящие: шапка с 0, резолютив с начала маркера;
+    // пропущенная описательная часть читается с конца шапки.
+    let rendered = out.render();
+    let (a, b, n) = (
+        d.parts.head_end,
+        d.parts.operative_start.unwrap(),
+        d.char_count(),
+    );
+    assert!(0 < a && a < b && b < n);
+    assert!(
+        rendered.contains(&format!(
+            "Текст (шапка и резолютивная часть; символы 0–{} и {}–{} из {}):",
+            digits(a),
+            digits(b),
+            digits(n),
+            digits(n)
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "символы {}–{}: view = full, offset = {a}",
+            digits(a),
+            digits(b)
+        )),
+        "{rendered}"
+    );
     let op = out.text.unwrap();
+    assert!(!rendered.contains(&format!("символы 0–{} ", digits(op.chars().count()))));
     assert!(op.contains("\n[…]\nРЕШИЛ:"));
     assert!(op.chars().count() < d.char_count());
     assert_eq!(out.next_offset, None);

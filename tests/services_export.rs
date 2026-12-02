@@ -418,6 +418,108 @@ async fn partial_failures_are_listed_never_dropped() {
     );
 }
 
+/// Всё, что записано в каталог `root`: тексты файлов и записи архивов.
+fn all_written(root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let bytes = std::fs::read(&p).unwrap();
+            if p.extension().is_some_and(|x| x == "zip") {
+                let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+                for i in 0..z.len() {
+                    let mut f = z.by_index(i).unwrap();
+                    let name = format!("{}!{}", p.display(), f.name().expect("имя в архиве"));
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut f, &mut s).unwrap();
+                    out.push((name, s));
+                }
+            } else {
+                out.push((
+                    p.display().to_string(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Неудавшиеся элементы `items` попадают в файлы набора только проверенными
+/// реквизитами: ни текст запроса из ссылки (`?regular-txt=`), ни свободный
+/// текст, ни кусок нераспознанной ссылки на диск не пишутся. В ответе
+/// инструмента элемент возвращается как есть.
+#[tokio::test]
+async fn failed_items_text_never_reaches_bundle_files() {
+    let items = [
+        "https://sudact.ru/regular/doc/AbCdEf0001/",
+        "https://sudact.ru/regular/doc/AbCdEf0009/?regular-txt=Иванов+развод+алименты#snippet",
+        "взыскание неустойки с ООО Ромашка",
+        "https://sudact.ru/Petrov-alimenty/doc/AbCdEf0008/",
+    ];
+    let secrets = ["Иванов", "алименты", "Ромашка", "regular-txt", "Petrov"];
+    let check = |root: &Path| {
+        let written = all_written(root);
+        assert!(written.iter().any(|(n, _)| n.ends_with("README.md")));
+        for (name, text) in &written {
+            for s in secrets {
+                assert!(!text.contains(s), "{s} в {name}:\n{text}");
+            }
+        }
+        let readme = &written
+            .iter()
+            .find(|(n, _)| n.ends_with("README.md") && !n.contains('!'))
+            .unwrap()
+            .1;
+        assert!(
+            readme.contains("- https://sudact.ru/regular/doc/AbCdEf0009/ — not_found:"),
+            "{readme}"
+        );
+        assert!(
+            readme.contains("- элемент №3 списка items — invalid_argument:"),
+            "{readme}"
+        );
+        assert!(
+            readme.contains("- элемент №4 списка items — invalid_argument:"),
+            "{readme}"
+        );
+    };
+    let raw_in_response = |out: &ExportOutput| {
+        let mut failed: Vec<&str> = out.failed.iter().map(|f| f.item.as_str()).collect();
+        failed.sort_unstable();
+        let mut want = items[1..].to_vec();
+        want.sort_unstable();
+        assert_eq!(failed, want);
+    };
+
+    // Папкой (stdio).
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeUpstream::empty();
+    fake.with_decision(act(Section::Regular, "AbCdEf0001", "2-1/2025"));
+    let svc = services_with(&fake, files_cfg(tmp.path()), memory_store());
+    let out = svc.export(input(&items), token()).await.unwrap();
+    assert_eq!(out.files.len(), 1);
+    raw_in_response(&out);
+    check(tmp.path());
+
+    // Ссылками (HTTP): каталог сервера и архив.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = link_store(tmp.path(), Some("https://mcp.example.org"));
+    let cfg = ServicesConfig {
+        export: ExportConfig::Link(store),
+        ..config(Profile::None)
+    };
+    let svc = services_with(&fake, cfg, memory_store());
+    let out = svc.export(input(&items), token()).await.unwrap();
+    raw_in_response(&out);
+    check(tmp.path());
+}
+
 #[tokio::test]
 async fn nothing_exported_is_an_error_and_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -495,6 +597,45 @@ async fn deadline_returns_what_is_done() {
     assert_eq!(std::fs::read_dir(dir.join("acts")).unwrap().count(), 2);
 }
 
+/// Кэш актов выключен (`--no-doc-cache`): повтор вызова прочтёт всё заново,
+/// поэтому совет «полученные акты уже в кэше» был бы ложью.
+#[tokio::test]
+async fn deadline_advice_without_doc_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeUpstream::empty();
+    let ids = ["AbCdEf0001", "AbCdEf0002", "AbCdEf0003"];
+    for d in ids {
+        fake.with_decision(act(Section::Regular, d, "2-1/2025"));
+    }
+    *fake.decision_delay.lock().unwrap() = Some(Duration::from_millis(700));
+    let cfg = ServicesConfig {
+        deadline: Duration::from_millis(2400),
+        ..files_cfg(tmp.path())
+    };
+    let store = sudact_mcp::store::Store::open(
+        None,
+        sudact_mcp::store::StoreConfig {
+            doc_cache_enabled: false,
+            ..sudact_mcp::store::StoreConfig::default()
+        },
+    )
+    .unwrap();
+    let svc = services_with(&fake, cfg, store);
+    let mut i = input(&ids);
+    i.section = Some(Section::Regular);
+    let out = svc.export(i, token()).await.unwrap();
+    assert!(!out.failed.is_empty(), "{out:?}");
+    for f in &out.failed {
+        assert_eq!(f.error.code, ErrorCode::UpstreamTimeout);
+        let action = f.error.action.as_deref().unwrap();
+        assert!(!action.contains("уже в кэше"), "{action}");
+        assert!(action.contains("--no-doc-cache"), "{action}");
+        assert!(action.contains("items"), "{action}");
+    }
+    let readme = read(PathBuf::from(out.dir.as_deref().unwrap()).join("README.md"));
+    assert!(!readme.contains("уже в кэше"), "{readme}");
+}
+
 fn job_rows_stub(total: u32, rows: Vec<SampleRow>) -> JobRowsFn {
     Arc::new(move |job_id: String, max: u32| {
         let rows = rows.clone();
@@ -512,7 +653,13 @@ fn job_rows_stub(total: u32, rows: Vec<SampleRow>) -> JobRowsFn {
                 total_rows: total,
                 rows,
                 report: None,
-                expires_at: None,
+                bound: sudact_mcp::export::JobBound {
+                    tag: sudact_mcp::export::JobTag {
+                        store: "db".into(),
+                        key: "k".into(),
+                    },
+                    not_after: Utc::now() + chrono::Duration::hours(24),
+                },
             })
         }
         .boxed()

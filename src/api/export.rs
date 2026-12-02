@@ -185,6 +185,7 @@ pub struct JobRows {
     pub rows: Vec<SampleRow>,
     /// Отчёт о методике, если он построен.
     pub report: Option<SampleReport>,
-    /// Когда задание удалится целиком (RFC 3339).
-    pub expires_at: Option<String>,
+    /// Метка задания и момент его удаления: выгрузка задания по ссылке
+    /// живёт не дольше задания и удаляется вместе с ним.
+    pub bound: crate::export::JobBound,
 }

@@ -305,6 +305,30 @@ async fn text_failure_is_recorded_per_row() {
         }
     }
     assert_eq!(st.progress.texts_fetched, 2);
+
+    // Строки по умолчанию (без текста, по 50) несут причину, по которой
+    // текста нет: по ним считают исключённые строки (methodology.md).
+    let out = h
+        .sampler
+        .rows(SampleRowsInput {
+            job_id: st.job_id.clone(),
+            offset: None,
+            with_text: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.rows.len(), 3);
+    for r in &out.rows {
+        assert!(r.text_excerpt.is_none() && r.header.is_none());
+        if r.card.doc_id.as_str() == bad {
+            assert!(r.text_error.as_deref().unwrap().contains("недоступен"));
+        } else {
+            assert!(r.text_error.is_none());
+        }
+    }
+    use sudact_mcp::mcp::render::Render;
+    let text = out.render();
+    assert_eq!(text.matches("Текст не получен").count(), 1, "{text}");
 }
 
 #[tokio::test]

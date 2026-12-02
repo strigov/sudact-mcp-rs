@@ -10,7 +10,8 @@
 //!   (`header_court`, `act_kind`, `case_number`, `date_resolutive`,
 //!   `date_full`), у каждого реквизита — дословная цитата в соседнем ключе
 //!   `*_quote`; неизвлечённый реквизит — `null`. Даты — ISO 8601. Строки — в
-//!   двойных кавычках с экранированием JSON (это подмножество YAML);
+//!   двойных кавычках; знаки, которых YAML не допускает или читает как
+//!   перевод строки, — последовательностями `\uXXXX` (`yaml_str`);
 //! - части по разметке [`TextParts`](crate::domain::TextParts): «## Шапка»,
 //!   «## Описательная часть» (только [`ActText::Full`]), «## Резолютивная
 //!   часть»; если части не размечены — «## Текст»;
@@ -58,9 +59,36 @@ macro_rules! ln {
     }};
 }
 
-/// Строка YAML в двойных кавычках: экранирование JSON — подмножество YAML.
+/// Строка YAML в двойных кавычках, одной строкой. Экранируется всё, чего
+/// YAML 1.2 не допускает в потоке (управляющие знаки C0 и C1, DEL, U+FFFE,
+/// U+FFFF: читатель YAML отвергает такой файл целиком), переводы строки — и
+/// те, что считает переводом строки YAML 1.1 (NEL, U+2028, U+2029: внутри
+/// кавычек они свернулись бы в пробел), — и BOM. Последовательность
+/// `\uXXXX` читается обратно тем же знаком; результат — заодно строка JSON.
 fn yaml_str(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{feff}'
+            | '\u{fffe}'
+            | '\u{ffff}' => {
+                let _ = write!(o, "\\u{:04X}", u32::from(c));
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
 }
 
 fn push_opt(o: &mut String, key: &str, v: &Option<String>) {
@@ -607,6 +635,144 @@ mod tests {
         assert_eq!(value(&f, "header_court"), Some("null"));
         assert_eq!(value(&f, "header_court_quote"), None);
         assert_eq!(value(&f, "court"), None);
+    }
+
+    /// Знак, который YAML 1.2 допускает в потоке как есть (c-printable).
+    fn c_printable(c: char) -> bool {
+        matches!(u32::from(c),
+            0x09 | 0x0A | 0x0D | 0x20..=0x7E | 0x85 | 0xA0..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10_FFFF)
+    }
+
+    /// Разбор однострочной строки YAML в двойных кавычках по правилам
+    /// YAML 1.2 (escape-последовательности 5.7). Строже читателей YAML:
+    /// неэкранированными допускаются только знаки c-printable, кроме
+    /// переводов строки YAML 1.2 и 1.1 (LF, CR, NEL, U+2028, U+2029: внутри
+    /// кавычек они свернулись бы в пробел) и BOM.
+    fn parse_yaml_dq(s: &str) -> Result<String, String> {
+        let inner = s
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .ok_or_else(|| format!("не в кавычках: {s:?}"))?;
+        let hex = |it: &mut std::str::Chars<'_>, n: usize| -> Result<char, String> {
+            let h: String = it.by_ref().take(n).collect();
+            u32::from_str_radix(&h, 16)
+                .ok()
+                .filter(|_| h.len() == n)
+                .and_then(char::from_u32)
+                .ok_or_else(|| format!("плохая последовательность \\{h}"))
+        };
+        let mut out = String::new();
+        let mut it = inner.chars();
+        while let Some(c) = it.next() {
+            match c {
+                '\\' => {
+                    let e = it.next().ok_or("обрыв после \\")?;
+                    out.push(match e {
+                        '0' => '\0',
+                        'a' => '\u{7}',
+                        'b' => '\u{8}',
+                        't' | '\t' => '\t',
+                        'n' => '\n',
+                        'v' => '\u{b}',
+                        'f' => '\u{c}',
+                        'r' => '\r',
+                        'e' => '\u{1b}',
+                        ' ' => ' ',
+                        '"' => '"',
+                        '/' => '/',
+                        '\\' => '\\',
+                        'N' => '\u{85}',
+                        '_' => '\u{a0}',
+                        'L' => '\u{2028}',
+                        'P' => '\u{2029}',
+                        'x' => hex(&mut it, 2)?,
+                        'u' => hex(&mut it, 4)?,
+                        'U' => hex(&mut it, 8)?,
+                        other => return Err(format!("неизвестная последовательность \\{other}")),
+                    });
+                }
+                '"' => return Err("кавычка без экранирования".into()),
+                '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{feff}' => {
+                    return Err(format!("U+{:04X} без экранирования", u32::from(c)));
+                }
+                c if !c_printable(c) => {
+                    return Err(format!("недопустимый в YAML знак U+{:04X}", u32::from(c)));
+                }
+                c => out.push(c),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Любая строка сайта даёт строку YAML, которая читается обратно без
+    /// изменений: управляющие знаки C0 и C1, DEL, NEL, U+2028/2029, BOM,
+    /// U+FFFE/U+FFFF, суррогатные соседи, астральные знаки.
+    #[test]
+    fn yaml_strings_survive_odd_characters() {
+        let mut odd: Vec<char> = (0u32..=0x2ff).filter_map(char::from_u32).collect();
+        odd.extend(
+            [
+                0x2028, 0x2029, 0x200b, 0xfeff, 0xfffe, 0xffff, 0xfffd, 0xd7ff, 0xe000, 0xfdd0,
+                0x1_0000, 0x1_f600, 0x10_ffff,
+            ]
+            .into_iter()
+            .filter_map(char::from_u32),
+        );
+        let mut samples: Vec<String> = odd
+            .iter()
+            .flat_map(|c| [c.to_string(), format!("Дело{c}№ 2-5/2025 «{c}»")])
+            .collect();
+        // Случайные сочетания (линейный конгруэнтный генератор: воспроизводимо).
+        let mut x: u64 = 0x5eed;
+        for _ in 0..2000 {
+            let mut s = String::new();
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            for _ in 0..(1 + (x >> 59)) {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                s.push(odd[usize::try_from(x >> 33).unwrap() % odd.len()]);
+            }
+            samples.push(s);
+        }
+        for s in &samples {
+            let y = yaml_str(s);
+            assert_eq!(parse_yaml_dq(&y).as_deref(), Ok(s.as_str()), "{s:?} → {y}");
+            // Строка YAML — заодно строка JSON.
+            assert_eq!(&serde_json::from_str::<String>(&y).unwrap(), s, "{y}");
+        }
+
+        // Через шапку документа: каждое строковое значение читается обратно.
+        let nasty = "Решение\u{96}по делу\u{7f}\u{85}\u{2028}\u{feff}\u{fffe}\u{ffff}\u{81}\u{9d}";
+        let mut d = decision(TEXT);
+        d.sudact_title = nasty.into();
+        d.court = Some(format!("Суд{nasty}"));
+        d.category = Some(nasty.into());
+        if let Some(q) = d.header.case_number.as_mut() {
+            q.quote = format!("Дело\u{85}№ 2-5/2025{nasty}");
+        }
+        let md = act_markdown(&d, ActText::Full);
+        let body = md.strip_prefix("---\n").unwrap();
+        let block = &body[..body.find("\n---\n").unwrap()];
+        assert!(
+            !block
+                .chars()
+                .any(|c| !c_printable(c)
+                    || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{feff}')),
+            "{block:?}"
+        );
+        let f = front(&md);
+        for (k, v) in &f {
+            if v.starts_with('"') {
+                assert!(parse_yaml_dq(v).is_ok(), "{k}: {v}");
+            }
+        }
+        let back = |k: &str| parse_yaml_dq(value(&f, k).unwrap()).unwrap();
+        assert_eq!(back("sudact_title"), nasty);
+        assert_eq!(back("court"), format!("Суд{nasty}"));
+        assert_eq!(back("category"), nasty);
+        assert_eq!(
+            back("case_number_quote"),
+            format!("Дело\u{85}№ 2-5/2025{nasty}")
+        );
     }
 
     #[test]

@@ -176,8 +176,10 @@ pub struct ServeArgs {
     #[arg(long)]
     pub insecure_no_auth: bool,
 
-    /// Каталог выгрузок `sudact_export` при stdio: папка набора создаётся в нём.
-    /// По умолчанию — ./sudact-export относительно рабочего каталога процесса.
+    /// Каталог выгрузок `sudact_export`. При stdio в нём создаётся папка набора
+    /// (по умолчанию ./sudact-export относительно рабочего каталога процесса);
+    /// по HTTP в нём лежат выгрузки по ссылке (по умолчанию <data-dir>/exports,
+    /// без каталога данных — sudact-mcp-rs-exports во временном каталоге).
     #[arg(long, env = "SUDACT_EXPORT_DIR")]
     pub export_dir: Option<PathBuf>,
 
@@ -301,8 +303,13 @@ pub enum JobsAction {
     List,
     /// Отменить задание.
     Cancel { job_id: String },
-    /// Удалить задание целиком.
-    Delete { job_id: String },
+    /// Удалить задание целиком — вместе с его выгрузками по ссылке.
+    Delete {
+        job_id: String,
+        /// Каталог выгрузок службы по ссылке; по умолчанию — <data-dir>/exports.
+        #[arg(long, env = "SUDACT_EXPORT_DIR")]
+        export_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Args)]

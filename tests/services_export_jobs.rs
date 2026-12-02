@@ -6,16 +6,159 @@ mod sampling_common;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use sampling_common::*;
 use sudact_mcp::api::*;
 use sudact_mcp::assets::Profile;
 use sudact_mcp::domain::{Dicts, ErrorCode};
-use sudact_mcp::export::ExportConfig;
+use sudact_mcp::export::{DEFAULT_CAP_BYTES, ExportConfig, LinkStore};
 use sudact_mcp::mcp::render::Render;
 use sudact_mcp::services::{JobRowsFn, Services, ServicesConfig, ServicesDeps};
 use sudact_mcp::upstream::Upstream;
 
+fn rfc3339(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+/// Выгрузка задания по ссылке: токен и срок.
+async fn link_export(svc: &Services, job_id: &str) -> (String, DateTime<Utc>, ExportOutput) {
+    let out = svc
+        .export(
+            ExportInput {
+                job_id: Some(job_id.to_string()),
+                ..ExportInput::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let token = out
+        .zip_url
+        .as_deref()
+        .and_then(|u| u.strip_prefix("https://mcp.example.org/x/"))
+        .and_then(|r| r.strip_suffix("/bundle.zip"))
+        .expect("адрес архива")
+        .to_string();
+    let expires = rfc3339(out.expires_at.as_deref().unwrap());
+    (token, expires, out)
+}
+
+/// Выгрузка задания несёт его параметры (текст запроса), поэтому живёт не
+/// дольше задания: срок ссылки — не позже удаления задания, а удаление
+/// задания (`jobs delete`, `fresh: true`, другим процессом) удаляет и её.
+#[tokio::test]
+async fn link_job_export_never_outlives_its_job() {
+    let h = harness(FakeUpstream::new(corpus(&[(2025, 40)]), Quirks::default()));
+    // Часы заданий — настоящие: срок задания сравнивается со сроком ссылки.
+    h.clock.set(Utc::now());
+    let mut i = input();
+    i.n = Some(4);
+    let (start, st) = run(&h.sampler, i.clone()).await;
+    assert_eq!(st.state, JobState::Done);
+    let job_id = start.job_id.unwrap();
+    let job_expires = rfc3339(st.expires_at.as_deref().unwrap());
+
+    // Срок выгрузки 168 ч, задание удалится через 24 ч.
+    let tmp = tempfile::tempdir().unwrap();
+    let links = LinkStore::new(
+        tmp.path().to_path_buf(),
+        Some("https://mcp.example.org".into()),
+        std::time::Duration::from_secs(168 * 3600),
+        DEFAULT_CAP_BYTES,
+    );
+    // Как в сборке приложения: удалило задание — обслуживание выгрузок сразу.
+    let (l, s) = (links.clone(), h.store.clone());
+    h.sampler.on_jobs_removed(Arc::new(move || {
+        let (l, s) = (l.clone(), s.clone());
+        Box::pin(async move { sudact_mcp::app::sweep_exports(&l, &s).await })
+    }));
+    let svc = services_to(&h, ExportConfig::Link(links.clone()));
+
+    let (token, expires, out) = link_export(&svc, &job_id).await;
+    assert!(expires <= job_expires, "{expires} > {job_expires}");
+    assert!(expires > Utc::now() + chrono::Duration::hours(23));
+    assert!(
+        out.notes.iter().any(|n| n.contains("не дольше задания")),
+        "{:?}",
+        out.notes
+    );
+    let readme = links.resolve(&token, "README.md", Utc::now()).unwrap();
+    let readme = std::fs::read_to_string(readme.file).unwrap();
+    assert!(readme.contains("«текст запроса»: неустойка"));
+    // Сроки в ответах — с точностью до секунды.
+    let after_job = job_expires + chrono::Duration::seconds(1);
+    assert!(links.resolve(&token, "README.md", after_job).is_none());
+
+    // jobs delete — выгрузка удалена сразу.
+    h.sampler.delete(&job_id).await.unwrap();
+    assert!(links.resolve(&token, "README.md", Utc::now()).is_none());
+    assert!(!tmp.path().join(&token).exists());
+    let e = svc
+        .export(
+            ExportInput {
+                job_id: Some(job_id.clone()),
+                ..ExportInput::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::JobNotFound);
+
+    // fresh: true — выгрузка прежнего исполнения удалена, новая создаётся.
+    let (start, _) = run(&h.sampler, i.clone()).await;
+    assert_eq!(start.job_id.as_deref(), Some(job_id.as_str()));
+    let (old, _, _) = link_export(&svc, &job_id).await;
+    let mut again = i.clone();
+    again.fresh = Some(true);
+    let (start, _) = run(&h.sampler, again).await;
+    assert_eq!(start.job_id.as_deref(), Some(job_id.as_str()));
+    assert!(
+        !tmp.path().join(&old).exists(),
+        "выгрузка прежнего исполнения"
+    );
+    let (new, _, _) = link_export(&svc, &job_id).await;
+    assert!(tmp.path().join(&new).exists());
+
+    // Задание удалено другим процессом (команда jobs delete): обслуживание
+    // службы находит выгрузку без задания и удаляет её; прочее не трогает.
+    let plain = svc
+        .export(
+            ExportInput {
+                items: Some(vec![out.files[0].url.clone()]),
+                ..ExportInput::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let id = job_id.clone();
+    h.store
+        .call(move |c| sudact_mcp::store::jobs::delete_job(c, &id))
+        .await
+        .unwrap();
+    assert!(tmp.path().join(&new).exists());
+    sudact_mcp::app::sweep_exports(&links, &h.store).await;
+    assert!(!tmp.path().join(&new).exists());
+    let plain_token = plain
+        .zip_url
+        .as_deref()
+        .and_then(|u| u.strip_prefix("https://mcp.example.org/x/"))
+        .and_then(|r| r.strip_suffix("/bundle.zip"))
+        .unwrap();
+    assert!(tmp.path().join(plain_token).exists());
+}
+
 fn services(h: &Harness, dir: &std::path::Path) -> Services {
+    services_to(
+        h,
+        ExportConfig::Files {
+            dir: dir.to_path_buf(),
+        },
+    )
+}
+
+fn services_to(h: &Harness, export: ExportConfig) -> Services {
     let sampler = h.sampler.clone();
     let job_rows: JobRowsFn = Arc::new(move |job_id, max| {
         let s = sampler.clone();
@@ -25,9 +168,7 @@ fn services(h: &Harness, dir: &std::path::Path) -> Services {
     Services::new(ServicesDeps {
         cfg: ServicesConfig {
             profile: Profile::None,
-            export: ExportConfig::Files {
-                dir: dir.to_path_buf(),
-            },
+            export,
             ..ServicesConfig::default()
         },
         upstream,

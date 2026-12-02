@@ -54,6 +54,16 @@ pub struct TextFragment {
     pub text: String,
 }
 
+/// Пропуск в тексте ответа: символы акта `[start, end)` не показаны, на их
+/// месте — «[…]» (описательная часть в режиме `operative`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TextGap {
+    /// Первый пропущенный символ: с него читается пропуск (`view=full`, `offset`).
+    pub start: usize,
+    /// Первый символ после пропуска.
+    pub end: usize,
+}
+
 /// Ответ `sudact_get_decision`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionOutput {
@@ -80,6 +90,11 @@ pub struct DecisionOutput {
     /// Текст (для `full`, `head`, `operative`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Пропуск внутри `text` (`operative`: описательная часть между шапкой
+    /// и резолютивом). Тогда `text` — символы `[offset, gap.start)`, «[…]» и
+    /// символы с `gap.end`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<TextGap>,
     /// Смещение продолжения, если текст не закончился.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,

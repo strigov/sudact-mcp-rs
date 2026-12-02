@@ -259,6 +259,15 @@ pub fn get_job(conn: &Connection, job_id: &str) -> anyhow::Result<Option<JobReco
         .optional()?)
 }
 
+/// Номера всех заданий и их исполнений (для обслуживания выгрузок).
+pub fn run_ids(conn: &Connection) -> anyhow::Result<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare("SELECT job_id, run_id FROM jobs")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Все задания: новые первыми.
 pub fn list_jobs(conn: &Connection) -> anyhow::Result<Vec<JobRecord>> {
     let mut stmt = conn.prepare(&format!(

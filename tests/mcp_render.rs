@@ -241,6 +241,79 @@ fn decision_truncates_text_with_continuation() {
     assert!(text.contains(&format!("Продолжение текста: view = full, offset = {next}")));
 }
 
+/// Шапка и резолютив: диапазоны символов — настоящие, а не «0–длина ответа»;
+/// пропущенная описательная часть читается с конца шапки. При усечении
+/// диапазоны считаются по тому, что осталось.
+#[test]
+fn decision_operative_reports_real_ranges() {
+    // Акт 20 000 символов: шапка 0–1 200, мотивировка 1 200–15 000, резолютив 15 000–20 000.
+    let head = "Ш".repeat(1200);
+    let op = "Р".repeat(5000);
+    let mut out = decision_output(format!("{head}\n[…]\n{op}"), 0, 20_000);
+    out.view = View::Operative;
+    out.gap = Some(TextGap {
+        start: 1200,
+        end: 15_000,
+    });
+    let text = out.render();
+    assert!(
+        text.contains(
+            "Текст (шапка и резолютивная часть; символы 0–1 200 и 15 000–20 000 из 20 000):"
+        ),
+        "{text}"
+    );
+    assert!(text.contains(
+        "Пропуск «[…]» — описательная часть, символы 1 200–15 000: view = full, offset = 1200"
+    ));
+    assert!(!text.contains("символы 0–6 205"), "{text}");
+    assert!(out.resource_links().len() == 1);
+
+    // Усечено внутри резолютива: второй отрезок короче.
+    let mut cut = out.clone();
+    cut.text = Some(format!("{head}\n[…]\n{}", "Р".repeat(100)));
+    assert!(
+        cut.render()
+            .contains("символы 0–1 200 и 15 000–15 100 из 20 000):")
+    );
+    // Усечено внутри шапки: пропуска в тексте нет.
+    cut.text = Some("Ш".repeat(700));
+    let t = cut.render();
+    assert!(t.contains("символы 0–700 из 20 000):"), "{t}");
+    assert!(!t.contains("Пропуск «[…]»"), "{t}");
+
+    // Ответ, которому пришлось ужаться, — те же правила.
+    let mut big = out.clone();
+    big.text = Some(format!("{head}\n[…]\n{}", "Р\n".repeat(30_000)));
+    big.char_count = 80_000;
+    big.gap = Some(TextGap {
+        start: 1200,
+        end: 20_000,
+    });
+    let (t, v) = respond(big, MAX_RESPONSE_CHARS).unwrap();
+    assert_eq!(v["truncated"], true);
+    let kept = char_len(v["text"].as_str().unwrap());
+    let end = 20_000 + kept - 1200 - char_len("\n[…]\n");
+    let digits = |n: usize| {
+        let s = n.to_string();
+        let mut o = String::new();
+        for (i, c) in s.chars().enumerate() {
+            if i > 0 && (s.len() - i).is_multiple_of(3) {
+                o.push(' ');
+            }
+            o.push(c);
+        }
+        o
+    };
+    assert!(
+        t.contains(&format!(
+            "символы 0–1 200 и 20 000–{} из 80 000):",
+            digits(end)
+        )),
+        "{}",
+        t.lines().find(|l| l.starts_with("Текст (")).unwrap_or("")
+    );
+}
+
 /// Ссылка на акт целиком — только когда в ответе не весь текст акта.
 #[test]
 fn decision_links_the_whole_act_when_text_is_partial() {

@@ -73,9 +73,25 @@ fn public_base(a: &ServeArgs) -> anyhow::Result<Option<String>> {
         .map(|h| format!("https://{h}")))
 }
 
+/// Каталог выгрузок по ссылке: `--export-dir`, иначе `<data-dir>/exports`,
+/// без каталога данных — постоянный каталог во временном каталоге системы
+/// ([`links::temp_root`](crate::export::links::temp_root)): после перезапуска
+/// обслуживание находит и удаляет наборы прежнего процесса.
+fn link_root(
+    export_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(match (export_dir, data_dir) {
+        (Some(d), _) => crate::export::files::absolute(d)
+            .with_context(|| format!("каталог выгрузок {}", d.display()))?,
+        (None, Some(d)) => d.join("exports"),
+        (None, None) => crate::export::links::temp_root(),
+    })
+}
+
 /// Доставка `sudact_export` по транспорту: stdio — папка (`--export-dir` или
 /// `./sudact-export`, путь от рабочего каталога процесса); HTTP — ссылки, наборы
-/// в `<data-dir>/exports` или во временном каталоге процесса.
+/// в каталоге [`link_root`].
 fn export_config(g: &crate::config::GlobalArgs, a: &ServeArgs) -> anyhow::Result<ExportConfig> {
     Ok(match a.transport {
         Transport::Stdio => {
@@ -89,13 +105,7 @@ fn export_config(g: &crate::config::GlobalArgs, a: &ServeArgs) -> anyhow::Result
             }
         }
         Transport::Http => {
-            let root = match &g.data_dir {
-                Some(d) => d.join("exports"),
-                None => std::env::temp_dir().join(format!(
-                    "sudact-mcp-exports-{}",
-                    crate::export::random_hex(8)?
-                )),
-            };
+            let root = link_root(a.export_dir.as_deref(), g.data_dir.as_deref())?;
             let base = public_base(a)?;
             if base.is_none() {
                 tracing::warn!(
@@ -115,6 +125,18 @@ fn export_config(g: &crate::config::GlobalArgs, a: &ServeArgs) -> anyhow::Result
 async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()> {
     let profile: Profile = profile_from_arg(a.profile);
     let export = export_config(g, &a)?;
+    if let ExportConfig::Link(l) = &export
+        && a.export_dir.is_none()
+        && g.data_dir.is_none()
+    {
+        // Имя во временном каталоге предсказуемо: каталог — только свой и закрытый.
+        crate::export::links::prepare_private_root(l.root()).with_context(|| {
+            format!(
+                "каталог выгрузок {} не подходит; задайте --export-dir или --data-dir",
+                l.root().display()
+            )
+        })?;
+    }
     let app = App::build_with_export(g, profile, tool_names(&a.tools), export).await?;
     app.spawn_background();
 
@@ -645,11 +667,25 @@ async fn jobs(g: &crate::config::GlobalArgs, a: JobsArgs) -> anyhow::Result<()> 
             .cancel(&job_id)
             .await
             .map(|v| serde_json::to_value(v).unwrap_or_default()),
-        JobsAction::Delete { job_id } => app
-            .sampler
-            .delete(&job_id)
-            .await
-            .map(|_| serde_json::json!({ "deleted": job_id })),
+        JobsAction::Delete { job_id, export_dir } => match app.sampler.delete(&job_id).await {
+            Ok(()) => {
+                // Выгрузки задания по ссылке несут его параметры: прочь вместе
+                // с ним, не дожидаясь обслуживания службы.
+                let removed = match link_root(export_dir.as_deref(), g.data_dir.as_deref()) {
+                    Ok(root) => drop_deleted_job_exports(root, &app.store).await,
+                    Err(e) => Err(e),
+                };
+                let removed = removed
+                    .inspect_err(|e| {
+                        eprintln!(
+                            "задание удалено, его выгрузки по ссылке — нет: {e:#}; служба удалит их при обслуживании (до 10 минут)"
+                        )
+                    })
+                    .ok();
+                Ok(serde_json::json!({ "deleted": job_id, "exports_removed": removed }))
+            }
+            Err(e) => Err(e),
+        },
     };
     match r {
         Ok(v) => print_json(&v),
@@ -658,6 +694,21 @@ async fn jobs(g: &crate::config::GlobalArgs, a: JobsArgs) -> anyhow::Result<()> 
             bail!("{}", e.message)
         }
     }
+}
+
+/// Удаляет из каталога выгрузок службы `root` выгрузки заданий этой базы,
+/// которых в ней больше нет. Возвращает число удалённых.
+async fn drop_deleted_job_exports(
+    root: std::path::PathBuf,
+    store: &crate::store::Store,
+) -> anyhow::Result<u32> {
+    let live = crate::sampling::live_export_jobs(store, Utc::now()).await?;
+    let links = LinkStore::new(root, None, crate::export::DEFAULT_TTL, DEFAULT_CAP_BYTES);
+    let n = tokio::task::spawn_blocking(move || links.drop_orphans(&live))
+        .await
+        .context("удаление выгрузок прервалось")?
+        .context("выгрузки задания не удалены")?;
+    Ok(n)
 }
 
 fn hash_token(a: HashTokenArgs) -> anyhow::Result<()> {
@@ -813,13 +864,36 @@ mod tests {
             "MCP.example.org",
         ]);
         s.public_url = None;
+        s.export_dir = None;
         match export_config(&g, &s).expect("настройка") {
             ExportConfig::Link(l) => {
                 assert_eq!(l.public_base(), Some("https://mcp.example.org"));
                 assert_eq!(l.ttl(), Duration::from_secs(s.export_ttl_hours * 3600));
+                // Без каталога данных — постоянный каталог во временном
+                // каталоге системы, а не новый случайный на каждый процесс.
+                assert_eq!(l.root(), crate::export::links::temp_root());
+                assert!(l.root().starts_with(std::env::temp_dir()));
             }
             other => panic!("{other:?}"),
         }
+        // С каталогом данных — <data-dir>/exports; --export-dir сильнее.
+        let mut gd = g.clone();
+        gd.data_dir = Some("/var/lib/sudact".into());
+        match export_config(&gd, &s).expect("настройка") {
+            ExportConfig::Link(l) => {
+                assert_eq!(l.root(), Path::new("/var/lib/sudact/exports"));
+            }
+            other => panic!("{other:?}"),
+        }
+        s.export_dir = Some("rel/x".into());
+        match export_config(&gd, &s).expect("настройка") {
+            ExportConfig::Link(l) => {
+                assert!(l.root().is_absolute());
+                assert!(l.root().ends_with("rel/x"));
+            }
+            other => panic!("{other:?}"),
+        }
+        s.export_dir = None;
         s.public_url = Some("https://files.example.org/base/".into());
         match export_config(&g, &s).expect("настройка") {
             ExportConfig::Link(l) => {

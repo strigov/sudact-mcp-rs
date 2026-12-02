@@ -317,6 +317,43 @@ impl Shared {
 struct Inner {
     shared: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    on_removed: Mutex<Option<JobsRemovedFn>>,
+}
+
+/// Вызывается после того, как этот процесс удалил задание (`jobs delete`,
+/// `fresh: true`, истёкшее задание при обращении к нему): выгрузки
+/// удалённого задания убираются сразу, не дожидаясь обхода обслуживания.
+pub type JobsRemovedFn = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// Метка выгрузки задания (`export::JobTag::key`): хэш номера задания и
+/// номера исполнения. У пересозданного задания (`fresh: true`) метка другая;
+/// ни запроса, ни номера задания по ней не узнать.
+pub fn export_key(job_id: &str, run_id: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"sudact-export\0");
+    h.update(job_id.as_bytes());
+    h.update(b"\0");
+    h.update(run_id.to_le_bytes());
+    let mut key = hex::encode(h.finalize());
+    key.truncate(32);
+    key
+}
+
+/// Задания базы `store` для обслуживания выгрузок по ссылке
+/// ([`LinkStore::cleanup_with`](crate::export::LinkStore::cleanup_with)).
+/// `as_of` — момент до чтения: выгрузки, созданные позже, не трогаются.
+pub async fn live_export_jobs(
+    store: &Store,
+    as_of: DateTime<Utc>,
+) -> anyhow::Result<crate::export::LiveJobs> {
+    let id = store.instance_id().await?;
+    let runs = store.call(|c| jobs::run_ids(c)).await?;
+    Ok(crate::export::LiveJobs {
+        store: id,
+        keys: runs.iter().map(|(j, r)| export_key(j, *r)).collect(),
+        as_of,
+    })
 }
 
 impl Drop for Inner {
@@ -431,18 +468,20 @@ fn status_output(rec: &JobRecord, with_report: bool) -> SampleStatusOutput {
     }
 }
 
+/// Строка для ответа. Без текста (`with_text = false`) — без шапки и
+/// резолютива, но с причиной, по которой текста нет (`text_error`): она
+/// короткая, а по ней считают строки, исключённые из кодирования.
 fn row_output(r: jobs::RowRecord, with_text: bool) -> Option<SampleRow> {
     let card: Card = serde_json::from_str(&r.card_json).ok()?;
-    let (header, text_excerpt, text_error) = if with_text {
+    let (header, text_excerpt) = if with_text {
         (
             r.header_json
                 .as_deref()
                 .and_then(|h| serde_json::from_str::<Header>(h).ok()),
             r.text_excerpt,
-            r.text_error,
         )
     } else {
-        (None, None, None)
+        (None, None)
     };
     Some(SampleRow {
         index: r.row_index,
@@ -451,7 +490,7 @@ fn row_output(r: jobs::RowRecord, with_text: bool) -> Option<SampleRow> {
         card,
         header,
         text_excerpt,
-        text_error,
+        text_error: r.text_error,
     })
 }
 
@@ -514,12 +553,25 @@ impl Sampler {
                     plans: Mutex::new(HashMap::new()),
                 }),
                 worker: Mutex::new(None),
+                on_removed: Mutex::new(None),
             }),
         }
     }
 
     fn sh(&self) -> &Arc<Shared> {
         &self.inner.shared
+    }
+
+    /// Что сделать после удаления задания этим процессом ([`JobsRemovedFn`]).
+    pub fn on_jobs_removed(&self, f: JobsRemovedFn) {
+        *lock(&self.inner.on_removed) = Some(f);
+    }
+
+    async fn jobs_removed(&self) {
+        let f = lock(&self.inner.on_removed).clone();
+        if let Some(f) = f {
+            f().await;
+        }
     }
 
     /// Запускает фоновый обработчик, если он ещё не запущен (нужна среда tokio).
@@ -620,6 +672,7 @@ impl Sampler {
                 .call(move |c| jobs::delete_job(c, &id))
                 .await
                 .map_err(store_error)?;
+            self.jobs_removed().await;
             return Ok(None);
         }
         Ok(Some(rec))
@@ -808,6 +861,8 @@ impl Sampler {
                 .await
                 .map_err(store_error)?;
             sh.cancel_active(&id);
+            // Выгрузки прежнего исполнения несут его параметры: прочь вместе с ним.
+            self.jobs_removed().await;
         }
         let now = sh.now();
         let progress = JobProgress {
@@ -1045,7 +1100,8 @@ impl Sampler {
         Ok(out)
     }
 
-    /// Удаление задания целиком (команда `jobs delete`).
+    /// Удаление задания целиком (команда `jobs delete`); выгрузки задания
+    /// по ссылке убирает обработчик [`Sampler::on_jobs_removed`].
     pub async fn delete(&self, job_id: &str) -> Result<(), ToolError> {
         let job_id = job_id.trim();
         let id = job_id.to_string();
@@ -1057,6 +1113,7 @@ impl Sampler {
             .map_err(store_error)?;
         self.sh().cancel_active(job_id);
         if removed {
+            self.jobs_removed().await;
             Ok(())
         } else {
             Err(job_not_found(job_id))
@@ -1064,13 +1121,23 @@ impl Sampler {
     }
 
     /// Строки задания для выгрузки (`sudact_export`): первые `max` строк без
-    /// текстов (тексты актов выгрузка берёт из кэша), всего строк, состояние и
-    /// отчёт о методике, если он построен. Нет задания — `job_not_found`.
+    /// текстов (тексты актов выгрузка берёт из кэша), всего строк, состояние,
+    /// отчёт о методике, если он построен, метка задания и момент его
+    /// удаления (у выполняемого — сейчас плюс срок хранения: раньше оно не
+    /// удалится). Нет задания или его срок истёк — `job_not_found`.
     pub async fn export_rows(&self, job_id: &str, max: u32) -> Result<JobRows, ToolError> {
         let rec = self
-            .load(job_id)
+            .existing(job_id.trim())
             .await?
             .ok_or_else(|| job_not_found(job_id.trim()))?;
+        let not_after = match rec.expires_at {
+            Some(ms) => from_db_time(ms),
+            None => self.sh().now() + self.sh().retention(),
+        };
+        let tag = crate::export::JobTag {
+            store: self.sh().store.instance_id().await.map_err(store_error)?,
+            key: export_key(&rec.job_id, rec.run_id),
+        };
         let id = rec.job_id.clone();
         let (total, rows) = self
             .sh()
@@ -1087,7 +1154,7 @@ impl Sampler {
                 .filter_map(|r| row_output(r, false))
                 .collect(),
             report: parse_json(&rec.report_json),
-            expires_at: rec.expires_at.map(rfc3339),
+            bound: crate::export::JobBound { tag, not_after },
         })
     }
 

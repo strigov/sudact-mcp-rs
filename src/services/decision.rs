@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::Inner;
 use super::common::{Clock, clean, with_cancel};
 use super::markdown::{self, ActText};
-use crate::api::{DecisionInput, DecisionOutput, SOURCE, TextFragment, View};
+use crate::api::{DecisionInput, DecisionOutput, SOURCE, TextFragment, TextGap, View};
 use crate::domain::ids::{DocLocator, parse_doc_locator};
 use crate::domain::{
     Decision, DocId, DocRef, ErrorCode, Priority, Section, ToolError, UpstreamError,
@@ -205,6 +205,7 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
 
     let mut out_offset = 0;
     let mut text = None;
+    let mut gap = None;
     let mut next_offset = None;
     let mut fragments = Vec::new();
     if let Some(needle) = &find {
@@ -238,7 +239,13 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
                     match (operative(&d.text, &d.parts), d.parts.operative_start) {
                         // Описательной части нет: шапка переходит прямо в резолютив.
                         (Some(_), Some(start)) if start <= d.parts.head_end => d.text.clone(),
-                        (Some(op), _) => format!("{h}{GAP}{op}"),
+                        (Some(op), start) => {
+                            gap = start.map(|end| TextGap {
+                                start: d.parts.head_end,
+                                end,
+                            });
+                            format!("{h}{GAP}{op}")
+                        }
                         (None, _) => {
                             notes.push(
                                 "резолютивная часть не размечена; используйте view=full или find."
@@ -266,6 +273,7 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
         view,
         offset: out_offset,
         text,
+        gap,
         next_offset,
         fragments,
         related: d.related,

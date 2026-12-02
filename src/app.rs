@@ -12,7 +12,7 @@ use chrono::{NaiveDate, Utc};
 use crate::assets::Profile;
 use crate::config::{GlobalArgs, ToolGroup};
 use crate::domain::Dicts;
-use crate::export::ExportConfig;
+use crate::export::{ExportConfig, LinkStore, LiveJobs};
 use crate::parse;
 use crate::sampling::{Sampler, SamplerConfig, SamplerDeps};
 use crate::services::{
@@ -156,6 +156,15 @@ impl App {
             now: None,
         });
 
+        if let ExportConfig::Link(links) = &export {
+            // Задание удалено этим процессом — его выгрузки по ссылке сразу прочь.
+            let (links, st) = (links.clone(), store.clone());
+            sampler.on_jobs_removed(Arc::new(move || {
+                let (links, st) = (links.clone(), st.clone());
+                Box::pin(async move { sweep_exports(&links, &st).await })
+            }));
+        }
+
         let s2 = sampler.clone();
         let jobs_summary: JobsSummaryFn = Arc::new(move || {
             let s = s2.clone();
@@ -194,11 +203,12 @@ impl App {
 
     /// Фоновые работы сервера: обслуживание хранилища, сохранение суточного
     /// счётчика, продолжение незавершённых заданий, удаление истёкших
-    /// выгрузок по ссылке (при запуске и каждые 10 минут).
+    /// выгрузок по ссылке и выгрузок удалённых заданий (при запуске и каждые
+    /// 10 минут).
     pub fn spawn_background(&self) {
         self.store.spawn_maintenance(Duration::from_secs(3600));
         if let ExportConfig::Link(links) = &self.export {
-            spawn_export_cleanup(links.clone());
+            spawn_export_cleanup(links.clone(), self.store.clone());
         }
         // Ручка — лишь ожидание завершения уже начатых заданий; сам обработчик
         // заданий живёт, пока жив `Sampler`.
@@ -214,32 +224,79 @@ impl App {
         });
     }
 
-    /// Сохраняет суточный счётчик (при остановке).
+    /// Остановка: сохраняет суточный счётчик. У базы в памяти задания
+    /// пропадают вместе с процессом — их выгрузки по ссылке удаляются тоже.
     pub async fn shutdown(&self) {
         persist_daily(&self.store, &self.client).await;
+        if let ExportConfig::Link(links) = &self.export
+            && self.store.is_memory()
+        {
+            drop_all_job_exports(links, &self.store).await;
+        }
     }
 }
 
-/// Удаляет истёкшие выгрузки по ссылке сразу и затем каждые
-/// [`CLEANUP_EVERY`](crate::export::CLEANUP_EVERY). В журнал — только числа.
-fn spawn_export_cleanup(links: crate::export::LinkStore) {
+/// Обслуживание выгрузок по ссылке ([`LinkStore::cleanup_with`]): истёкшие и
+/// брошенные наборы, выгрузки удалённых и пересозданных заданий этой базы,
+/// потолок объёма. Задания не прочитались — только сроки и объём. В журнал —
+/// только числа.
+pub async fn sweep_exports(links: &LinkStore, store: &Store) {
+    let live = match crate::sampling::live_export_jobs(store, Utc::now()).await {
+        Ok(l) => Some(l),
+        Err(e) => {
+            tracing::warn!(error = %e, "выгрузки: задания не прочитаны, выгрузки удалённых заданий не проверены");
+            None
+        }
+    };
+    let l = links.clone();
+    match tokio::task::spawn_blocking(move || l.cleanup_with(Utc::now(), live.as_ref())).await {
+        Ok(Ok(st)) if st.expired + st.orphaned + st.evicted > 0 => tracing::info!(
+            expired = st.expired,
+            orphaned = st.orphaned,
+            evicted = st.evicted,
+            kept = st.kept,
+            bytes = st.bytes,
+            "выгрузки: обслуживание"
+        ),
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "выгрузки: обслуживание не выполнено"),
+        Err(e) => tracing::warn!(error = %e, "выгрузки: задача обслуживания сорвалась"),
+    }
+}
+
+/// Удаляет все выгрузки заданий базы `store` (база в памяти при остановке).
+async fn drop_all_job_exports(links: &LinkStore, store: &Store) {
+    let id = match store.instance_id().await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(error = %e, "выгрузки заданий не удалены: номер базы не прочитан");
+            return;
+        }
+    };
+    let none = LiveJobs {
+        store: id,
+        keys: Default::default(),
+        as_of: Utc::now(),
+    };
+    let l = links.clone();
+    match tokio::task::spawn_blocking(move || l.drop_orphans(&none)).await {
+        Ok(Ok(n)) if n > 0 => {
+            tracing::info!(orphaned = n, "выгрузки заданий удалены при остановке")
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "выгрузки заданий не удалены при остановке"),
+        Err(e) => tracing::warn!(error = %e, "выгрузки: задача удаления сорвалась"),
+    }
+}
+
+/// Обслуживает выгрузки по ссылке сразу и затем каждые
+/// [`CLEANUP_EVERY`](crate::export::CLEANUP_EVERY) ([`sweep_exports`]).
+fn spawn_export_cleanup(links: LinkStore, store: Store) {
     tokio::spawn(async move {
         let mut t = tokio::time::interval(crate::export::CLEANUP_EVERY);
         loop {
             t.tick().await;
-            let l = links.clone();
-            match tokio::task::spawn_blocking(move || l.cleanup(Utc::now())).await {
-                Ok(Ok(st)) if st.expired + st.evicted > 0 => tracing::info!(
-                    expired = st.expired,
-                    evicted = st.evicted,
-                    kept = st.kept,
-                    bytes = st.bytes,
-                    "выгрузки: обслуживание"
-                ),
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::warn!(error = %e, "выгрузки: обслуживание не выполнено"),
-                Err(e) => tracing::warn!(error = %e, "выгрузки: задача обслуживания сорвалась"),
-            }
+            sweep_exports(&links, &store).await;
         }
     });
 }
