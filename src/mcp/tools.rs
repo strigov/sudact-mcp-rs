@@ -840,13 +840,15 @@ mod tests {
              tools/list {plain} символов, со схемами выхода {structured}",
             descriptions + inputs
         );
+        // Пределы описаний — те же, что в тестах `assets`: до 7 000 вместе.
+        assert!(descriptions <= 7_000, "описания велики: {descriptions}");
         assert!(inputs <= 4_000, "схемы входа велики: {inputs}");
         assert!(
-            descriptions + inputs <= 15_000,
+            descriptions + inputs <= 11_000,
             "описания и схемы входа велики: {}",
             descriptions + inputs
         );
-        assert!(plain < 20_000, "tools/list слишком велик: {plain}");
+        assert!(plain < 14_000, "tools/list слишком велик: {plain}");
         assert!(
             structured < 50_000,
             "tools/list со схемами выхода: {structured}"
