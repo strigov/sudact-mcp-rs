@@ -12,9 +12,12 @@ use chrono::{NaiveDate, Utc};
 use crate::assets::Profile;
 use crate::config::{GlobalArgs, ToolGroup};
 use crate::domain::Dicts;
+use crate::export::ExportConfig;
 use crate::parse;
 use crate::sampling::{Sampler, SamplerConfig, SamplerDeps};
-use crate::services::{JobsSummaryFn, Services, ServicesConfig, ServicesDeps, SudactSource};
+use crate::services::{
+    JobRowsFn, JobsSummaryFn, Services, ServicesConfig, ServicesDeps, SudactSource,
+};
 use crate::store::{Store, StoreConfig};
 use crate::upstream::{Interpreters, SudactClient, Upstream, UpstreamConfig};
 
@@ -39,6 +42,8 @@ pub struct App {
     pub services: Services,
     pub sampler: Sampler,
     pub dicts: Arc<Dicts>,
+    /// Доставка `sudact_export` (папка или ссылки).
+    pub export: ExportConfig,
 }
 
 /// Имена инструментов включённых групп (architecture.md, 8.1).
@@ -52,6 +57,7 @@ pub fn tool_names(groups: &[ToolGroup]) -> Vec<String> {
                 "sudact_find_case",
                 "sudact_find_court",
                 "sudact_list_filters",
+                "sudact_export",
             ],
             ToolGroup::Stats => &[
                 "sudact_find_candidates",
@@ -105,11 +111,21 @@ pub fn open_store(g: &GlobalArgs) -> anyhow::Result<Store> {
 }
 
 impl App {
-    /// Собирает приложение.
+    /// Собирает приложение; выгрузка — папкой в `./sudact-export`.
     pub async fn build(
         g: &GlobalArgs,
         profile: Profile,
         tools: Vec<String>,
+    ) -> anyhow::Result<App> {
+        App::build_with_export(g, profile, tools, ExportConfig::default()).await
+    }
+
+    /// Собирает приложение с заданной доставкой выгрузки (`sudact_export`).
+    pub async fn build_with_export(
+        g: &GlobalArgs,
+        profile: Profile,
+        tools: Vec<String>,
+        export: ExportConfig,
     ) -> anyhow::Result<App> {
         let dicts = load_dicts(g)?;
         let store = open_store(g)?;
@@ -145,17 +161,24 @@ impl App {
             let s = s2.clone();
             Box::pin(async move { s.summary().await })
         });
+        let s3 = sampler.clone();
+        let job_rows: JobRowsFn = Arc::new(move |job_id, max| {
+            let s = s3.clone();
+            Box::pin(async move { s.export_rows(&job_id, max).await })
+        });
         let services = Services::new(ServicesDeps {
             cfg: ServicesConfig {
                 profile,
                 tools,
                 deadline: DIALOG_DEADLINE,
+                export: export.clone(),
             },
             upstream,
             source: Some(source.clone()),
             store: store.clone(),
             dicts: dicts.clone(),
             jobs_summary: Some(jobs_summary),
+            job_rows: Some(job_rows),
         });
 
         Ok(App {
@@ -165,13 +188,18 @@ impl App {
             services,
             sampler,
             dicts,
+            export,
         })
     }
 
     /// Фоновые работы сервера: обслуживание хранилища, сохранение суточного
-    /// счётчика, продолжение незавершённых заданий.
+    /// счётчика, продолжение незавершённых заданий, удаление истёкших
+    /// выгрузок по ссылке (при запуске и каждые 10 минут).
     pub fn spawn_background(&self) {
         self.store.spawn_maintenance(Duration::from_secs(3600));
+        if let ExportConfig::Link(links) = &self.export {
+            spawn_export_cleanup(links.clone());
+        }
         // Ручка — лишь ожидание завершения уже начатых заданий; сам обработчик
         // заданий живёт, пока жив `Sampler`.
         drop(self.sampler.resume_pending());
@@ -190,6 +218,30 @@ impl App {
     pub async fn shutdown(&self) {
         persist_daily(&self.store, &self.client).await;
     }
+}
+
+/// Удаляет истёкшие выгрузки по ссылке сразу и затем каждые
+/// [`CLEANUP_EVERY`](crate::export::CLEANUP_EVERY). В журнал — только числа.
+fn spawn_export_cleanup(links: crate::export::LinkStore) {
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(crate::export::CLEANUP_EVERY);
+        loop {
+            t.tick().await;
+            let l = links.clone();
+            match tokio::task::spawn_blocking(move || l.cleanup(Utc::now())).await {
+                Ok(Ok(st)) if st.expired + st.evicted > 0 => tracing::info!(
+                    expired = st.expired,
+                    evicted = st.evicted,
+                    kept = st.kept,
+                    bytes = st.bytes,
+                    "выгрузки: обслуживание"
+                ),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, "выгрузки: обслуживание не выполнено"),
+                Err(e) => tracing::warn!(error = %e, "выгрузки: задача обслуживания сорвалась"),
+            }
+        }
+    });
 }
 
 async fn restore_daily(store: &Store, client: &SudactClient) {

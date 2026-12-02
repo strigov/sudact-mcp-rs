@@ -44,6 +44,7 @@ pub enum ToolKind {
     FindCase,
     FindCourt,
     ListFilters,
+    Export,
     FindCandidates,
     SampleStart,
     SampleStatus,
@@ -54,12 +55,13 @@ pub enum ToolKind {
 
 impl ToolKind {
     /// Все инструменты в порядке architecture.md, 8.1.
-    pub const ALL: [ToolKind; 11] = [
+    pub const ALL: [ToolKind; 12] = [
         ToolKind::Search,
         ToolKind::GetDecision,
         ToolKind::FindCase,
         ToolKind::FindCourt,
         ToolKind::ListFilters,
+        ToolKind::Export,
         ToolKind::FindCandidates,
         ToolKind::SampleStart,
         ToolKind::SampleStatus,
@@ -76,6 +78,7 @@ impl ToolKind {
             ToolKind::FindCase => "sudact_find_case",
             ToolKind::FindCourt => "sudact_find_court",
             ToolKind::ListFilters => "sudact_list_filters",
+            ToolKind::Export => "sudact_export",
             ToolKind::FindCandidates => "sudact_find_candidates",
             ToolKind::SampleStart => "sudact_sample_start",
             ToolKind::SampleStatus => "sudact_sample_status",
@@ -96,7 +99,8 @@ impl ToolKind {
             | ToolKind::GetDecision
             | ToolKind::FindCase
             | ToolKind::FindCourt
-            | ToolKind::ListFilters => ToolGroup::Core,
+            | ToolKind::ListFilters
+            | ToolKind::Export => ToolGroup::Core,
             ToolKind::FindCandidates
             | ToolKind::SampleStart
             | ToolKind::SampleStatus
@@ -113,6 +117,7 @@ impl ToolKind {
             ToolKind::FindCase => "Акты по номеру дела",
             ToolKind::FindCourt => "Название суда для фильтра",
             ToolKind::ListFilters => "Значения фильтров раздела",
+            ToolKind::Export => "Выгрузка актов в файлы",
             ToolKind::FindCandidates => "Кандидаты в редкие решения",
             ToolKind::SampleStart => "Запуск сбора выборки",
             ToolKind::SampleStatus => "Состояние сбора выборки",
@@ -122,10 +127,11 @@ impl ToolKind {
         }
     }
 
-    /// Инструмент ничего не меняет. Исключение — запуск сбора выборки:
-    /// он создаёт задание (повторный запуск возвращает то же задание).
+    /// Инструмент ничего не меняет. Исключения: запуск сбора выборки создаёт
+    /// задание (повторный запуск возвращает то же задание), выгрузка пишет
+    /// файлы (каждый вызов — новый набор, чужие файлы не трогаются).
     pub fn read_only(self) -> bool {
-        !matches!(self, ToolKind::SampleStart)
+        !matches!(self, ToolKind::SampleStart | ToolKind::Export)
     }
 
     /// Инструмент обращается к sudact (открытый мир).
@@ -136,6 +142,7 @@ impl ToolKind {
                 | ToolKind::GetDecision
                 | ToolKind::FindCase
                 | ToolKind::FindCourt
+                | ToolKind::Export
                 | ToolKind::FindCandidates
                 | ToolKind::SampleStart
                 | ToolKind::Status
@@ -173,6 +180,7 @@ impl ToolKind {
             ToolKind::FindCase => input::<FindCaseInput>(),
             ToolKind::FindCourt => input::<FindCourtInput>(),
             ToolKind::ListFilters => input::<ListFiltersInput>(),
+            ToolKind::Export => input::<ExportInput>(),
             ToolKind::FindCandidates => input::<FindCandidatesInput>(),
             ToolKind::SampleStart => input::<SampleStartInput>(),
             ToolKind::SampleStatus => input::<SampleStatusInput>(),
@@ -193,6 +201,7 @@ impl ToolKind {
             ToolKind::FindCase => output::<FindCaseOutput>(),
             ToolKind::FindCourt => output::<FindCourtOutput>(),
             ToolKind::ListFilters => output::<ListFiltersOutput>(),
+            ToolKind::Export => output::<ExportOutput>(),
             ToolKind::FindCandidates => output::<FindCandidatesOutput>(),
             ToolKind::SampleStart => output::<SampleStartOutput>(),
             ToolKind::SampleStatus => output::<SampleStatusOutput>(),
@@ -533,14 +542,15 @@ mod tests {
     #[test]
     fn group_filtering() {
         let set = ToolSet::for_groups(&[ToolGroup::Core], false);
-        assert_eq!(set.tools().len(), 5);
+        assert_eq!(set.tools().len(), 6);
+        assert!(set.resolve("sudact_export").is_some());
         assert!(set.resolve("sudact_search").is_some());
         assert!(set.resolve("sudact_sample_start").is_none());
         let all = ToolSet::for_groups(
             &[ToolGroup::Service, ToolGroup::Core, ToolGroup::Stats],
             false,
         );
-        assert_eq!(all.tools().len(), 11);
+        assert_eq!(all.tools().len(), 12);
         // Один и тот же набор разделяется.
         let again = ToolSet::for_groups(
             &[ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service],
@@ -583,6 +593,7 @@ mod tests {
             ToolKind::FindCase => raw::<FindCaseInput>(),
             ToolKind::FindCourt => raw::<FindCourtInput>(),
             ToolKind::ListFilters => raw::<ListFiltersInput>(),
+            ToolKind::Export => raw::<ExportInput>(),
             ToolKind::FindCandidates => raw::<FindCandidatesInput>(),
             ToolKind::SampleStart => raw::<SampleStartInput>(),
             ToolKind::SampleStatus => raw::<SampleStatusInput>(),
@@ -633,7 +644,9 @@ mod tests {
                 "\"description\"",
                 "\"title\"",
                 "\"default\"",
-                "\"format\"",
+                // Ключевое слово `format` (строка: "uint32"); параметр с
+                // именем format (`sudact_export`) — объект и шумом не считается.
+                "\"format\":\"",
                 "\"nullable\"",
                 "anyOf",
                 "oneOf",
@@ -697,6 +710,34 @@ mod tests {
             candidates["properties"]["queries"],
             json!({"type": "array", "items": {"type": "string"}})
         );
+
+        let export = input_value(ToolKind::Export);
+        assert_eq!(
+            export["properties"]["items"],
+            json!({"type": "array", "items": {"type": "string"}})
+        );
+        assert_eq!(
+            export["properties"]["text"],
+            json!({"type": "string", "enum": ["full", "operative"]})
+        );
+        assert_eq!(
+            export["properties"]["format"],
+            json!({"type": "string", "enum": ["md", "txt"]})
+        );
+        assert_eq!(export["properties"]["job_id"], json!({"type": "string"}));
+        assert!(export.get("required").is_none());
+    }
+
+    #[test]
+    fn export_annotations() {
+        let a = ToolKind::Export.annotations();
+        assert_eq!(a.title.as_deref(), Some("Выгрузка актов в файлы"));
+        assert_eq!(a.read_only_hint, Some(false));
+        assert_eq!(a.destructive_hint, Some(false));
+        assert_eq!(a.idempotent_hint, Some(true));
+        assert_eq!(a.open_world_hint, Some(true));
+        assert_eq!(ToolKind::Export.group(), ToolGroup::Core);
+        assert!(ToolKind::Export.interactive());
     }
 
     #[test]

@@ -60,6 +60,10 @@ regex = "1"
 percent-encoding = "2"
 url = "2"
 subtle = "2"
+# Архив выгрузки актов (sudact_export): только сжатие deflate через flate2.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# Токены ссылок на выгрузку и случайная часть имени набора.
+getrandom = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

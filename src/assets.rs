@@ -77,12 +77,13 @@ impl FromStr for Profile {
 }
 
 /// Имена всех инструментов сервера (architecture.md, 8.1).
-pub const TOOL_NAMES: [&str; 11] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "sudact_search",
     "sudact_get_decision",
     "sudact_find_case",
     "sudact_find_court",
     "sudact_list_filters",
+    "sudact_export",
     "sudact_find_candidates",
     "sudact_sample_start",
     "sudact_sample_status",
@@ -109,6 +110,7 @@ pub fn tool_description(name: &str) -> Option<&'static str> {
         "sudact_find_case" => asset!("tools/sudact_find_case.md"),
         "sudact_find_court" => asset!("tools/sudact_find_court.md"),
         "sudact_list_filters" => asset!("tools/sudact_list_filters.md"),
+        "sudact_export" => asset!("tools/sudact_export.md"),
         "sudact_find_candidates" => asset!("tools/sudact_find_candidates.md"),
         "sudact_sample_start" => asset!("tools/sudact_sample_start.md"),
         "sudact_sample_status" => asset!("tools/sudact_sample_status.md"),
@@ -324,7 +326,7 @@ mod tests {
     }
 
     /// Параметры каждого инструмента — контракт с волной 2 (схемы входа).
-    const TOOL_PARAMS: [(&str, &[&str]); 11] = [
+    const TOOL_PARAMS: [(&str, &[&str]); 12] = [
         (
             "sudact_search",
             &[
@@ -359,6 +361,10 @@ mod tests {
         ),
         ("sudact_find_court", &["name", "section", "area"]),
         ("sudact_list_filters", &["section"]),
+        (
+            "sudact_export",
+            &["items", "section", "job_id", "text", "format", "name"],
+        ),
         (
             "sudact_find_candidates",
             &[

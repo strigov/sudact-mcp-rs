@@ -1,6 +1,7 @@
 //! Акт в Markdown: ресурс `sudact://act/{section}/{doc_id}` и выдача акта
-//! файлом или ссылкой. Одна функция на все каналы, чтобы форма документа не
-//! расходилась.
+//! файлом или ссылкой (`sudact_export`). Одна функция на все каналы, чтобы
+//! форма документа не расходилась; вариант без разметки ([`act_plain`]) —
+//! тот же документ простым текстом.
 //!
 //! Документ состоит из шапки YAML и частей текста:
 //!
@@ -113,6 +114,13 @@ fn front_matter(o: &mut String, d: &Decision, text: ActText) {
     ln!(o, "---");
 }
 
+/// Вид документа: Markdown с шапкой YAML или простой текст.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Markdown,
+    Plain,
+}
+
 /// Строка, которую Markdown прочёл бы как разметку блока: заголовок, ограда
 /// кода, разделитель или подчёркивание заголовка.
 fn needs_escape(line: &str) -> bool {
@@ -127,14 +135,23 @@ fn needs_escape(line: &str) -> bool {
             || marks.chars().all(|c| c == '_'))
 }
 
+/// Строка простого текста, похожая на заголовок раздела документа.
+fn needs_plain_escape(line: &str) -> bool {
+    line.starts_with("===")
+}
+
 /// Текст части абзацами: строка — абзац, между абзацами пустая строка.
-fn push_text(o: &mut String, text: &str) {
+fn push_text(o: &mut String, text: &str, style: Style) {
     for line in text.split('\n') {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        if needs_escape(line) {
+        let escape = match style {
+            Style::Markdown => needs_escape(line),
+            Style::Plain => needs_plain_escape(line),
+        };
+        if escape {
             o.push('\\');
         }
         o.push_str(line);
@@ -143,20 +160,37 @@ fn push_text(o: &mut String, text: &str) {
 }
 
 /// Заголовок раздела: ровно одна пустая строка перед ним и одна после.
-fn heading(o: &mut String, title: &str) {
+fn heading(o: &mut String, title: &str, style: Style) {
     let end = o.trim_end_matches('\n').len();
     o.truncate(end);
-    o.push_str("\n\n## ");
-    o.push_str(title);
+    match style {
+        Style::Markdown => {
+            o.push_str("\n\n## ");
+            o.push_str(title);
+        }
+        Style::Plain => {
+            o.push_str("\n\n=== ");
+            o.push_str(title);
+            o.push_str(" ===");
+        }
+    }
     o.push_str("\n\n");
 }
 
-fn push_part(o: &mut String, title: &str, text: &str) {
+/// Пометка сервера в тексте документа (курсивом в Markdown).
+fn remark(o: &mut String, text: &str, style: Style) {
+    match style {
+        Style::Markdown => ln!(o, "_{text}_"),
+        Style::Plain => ln!(o, "{text}"),
+    }
+}
+
+fn push_part(o: &mut String, title: &str, text: &str, style: Style) {
     if text.trim().is_empty() {
         return;
     }
-    heading(o, title);
-    push_text(o, text);
+    heading(o, title, style);
+    push_text(o, text, style);
 }
 
 /// Срез текста по смещениям в символах.
@@ -166,7 +200,7 @@ fn chars(text: &str, from: usize, to: usize) -> &str {
     &text[a..b]
 }
 
-fn push_body(o: &mut String, d: &Decision, text: ActText) {
+fn push_body(o: &mut String, d: &Decision, text: ActText, style: Style) {
     let t = d.text.as_str();
     let len = d.char_count();
     let p = &d.parts;
@@ -174,41 +208,47 @@ fn push_body(o: &mut String, d: &Decision, text: ActText) {
     if p.reasoning_start.is_none() && p.operative_start.is_none() {
         // Части не размечены: весь текст или его начало.
         match text {
-            ActText::Full => push_part(o, "Текст", t),
+            ActText::Full => push_part(o, "Текст", t, style),
             ActText::Operative => {
-                push_part(o, "Текст", chars(t, 0, head_end));
+                push_part(o, "Текст", chars(t, 0, head_end), style);
                 if head_end < len {
-                    ln!(o, "[…] _Части текста не размечены: показано начало._");
+                    o.push_str("[…] ");
+                    remark(o, "Части текста не размечены: показано начало.", style);
                 }
             }
         }
         return;
     }
-    push_part(o, "Шапка", chars(t, 0, head_end));
+    push_part(o, "Шапка", chars(t, 0, head_end), style);
     // Резолютивная часть — от последнего маркера; если маркер оказался внутри
     // шапки, она не выделяется, и остаток текста идёт описательной частью.
     let operative = p.operative_start.filter(|&op| op >= head_end && op <= len);
     let middle_end = operative.unwrap_or(len);
     if text == ActText::Full {
-        push_part(o, "Описательная часть", chars(t, head_end, middle_end));
+        push_part(
+            o,
+            "Описательная часть",
+            chars(t, head_end, middle_end),
+            style,
+        );
     }
     match operative {
-        Some(op) => push_part(o, "Резолютивная часть", chars(t, op, len)),
+        Some(op) => push_part(o, "Резолютивная часть", chars(t, op, len), style),
         None if text == ActText::Operative => {
-            heading(o, "Резолютивная часть");
-            ln!(o, "_В тексте не размечена._");
+            heading(o, "Резолютивная часть", style);
+            remark(o, "В тексте не размечена.", style);
         }
         None => {}
     }
 }
 
-fn push_related(o: &mut String, d: &Decision) {
+fn push_related(o: &mut String, d: &Decision, style: Style) {
     if d.related.is_empty() {
         return;
     }
-    heading(o, "Документы дела");
+    heading(o, "Документы дела", style);
     for r in &d.related {
-        let title = r.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = one_line(&r.title);
         if title.is_empty() {
             ln!(o, "- {}", r.url);
         } else {
@@ -217,16 +257,28 @@ fn push_related(o: &mut String, d: &Decision) {
     }
 }
 
-fn push_links(o: &mut String, d: &Decision) {
-    heading(o, "Ссылки");
+fn push_links(o: &mut String, d: &Decision, style: Style) {
+    heading(o, "Ссылки", style);
     ln!(o, "- Акт на sudact: {}", d.url);
-    let name = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some(c) = &d.links.court {
-        ln!(o, "- Суд: {} — {}", name(&c.name), c.url);
+        ln!(o, "- Суд: {} — {}", one_line(&c.name), c.url);
     }
     for j in &d.links.judges {
-        ln!(o, "- Судья: {} — {}", name(&j.name), j.url);
+        ln!(o, "- Судья: {} — {}", one_line(&j.name), j.url);
     }
+}
+
+/// Строка без переводов строк и повторных пробелов.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Хвост документа: обрезка пустых строк, один перевод строки в конце.
+fn finish(mut o: String) -> String {
+    let trimmed = o.trim_end().len();
+    o.truncate(trimmed);
+    o.push('\n');
+    o
 }
 
 /// Акт в Markdown: шапка YAML с реквизитами и цитатами, части текста,
@@ -234,13 +286,70 @@ fn push_links(o: &mut String, d: &Decision) {
 pub fn act_markdown(d: &Decision, text: ActText) -> String {
     let mut o = String::with_capacity(d.text.len() + d.text.len() / 8 + 2048);
     front_matter(&mut o, d, text);
-    push_body(&mut o, d, text);
-    push_related(&mut o, d);
-    push_links(&mut o, d);
-    let trimmed = o.trim_end().len();
-    o.truncate(trimmed);
-    o.push('\n');
-    o
+    push_body(&mut o, d, text, Style::Markdown);
+    push_related(&mut o, d, Style::Markdown);
+    push_links(&mut o, d, Style::Markdown);
+    finish(o)
+}
+
+/// Реквизит простым текстом: значение и дословная цитата одной строкой.
+fn plain_quoted<T: std::fmt::Display>(o: &mut String, label: &str, q: &Option<Quoted<T>>) {
+    match q {
+        Some(q) => ln!(
+            o,
+            "{label}: {} — «{}»",
+            one_line(&q.value.to_string()),
+            one_line(&q.quote)
+        ),
+        None => ln!(o, "{label}: не извлечено"),
+    }
+}
+
+/// Блок реквизитов простого текста: те же сведения, что в шапке YAML
+/// [`act_markdown`], по строке на поле. Значения сайта и шапки — одной
+/// строкой: перевод строки в них не может подделать соседнее поле.
+fn plain_header(o: &mut String, d: &Decision, text: ActText) {
+    ln!(o, "Акт sudact {}", d.doc_id);
+    ln!(o, "Раздел: {}", d.section.as_str());
+    ln!(o, "Ссылка: {}", d.url);
+    ln!(o, "Заголовок sudact: {}", one_line(&d.sudact_title));
+    if let Some(c) = d.court_canonical.as_ref().or(d.court.as_ref()) {
+        ln!(o, "Суд по данным сайта: {}", one_line(c));
+    }
+    if let Some(c) = &d.category {
+        ln!(o, "Категория: {}", one_line(c));
+    }
+    ln!(o);
+    ln!(o, "Реквизиты из шапки текста ({NOTE}):");
+    let h = &d.header;
+    plain_quoted(o, "Суд", &h.court);
+    plain_quoted(o, "Вид акта", &h.act_kind);
+    plain_quoted(o, "Номер дела", &h.case_number);
+    plain_quoted(o, "Дата объявления резолютивной части", &h.date_resolutive);
+    plain_quoted(o, "Дата изготовления в полном объёме", &h.date_full);
+    ln!(o);
+    ln!(o, "Символов в тексте акта: {}", d.char_count());
+    ln!(
+        o,
+        "Текст: {}",
+        match text {
+            ActText::Full => "полный",
+            ActText::Operative => "шапка и резолютивная часть",
+        }
+    );
+    ln!(o, "Версия разбора: {}", d.parser_version);
+    ln!(o, "Источник: sudact");
+}
+
+/// Акт простым текстом (`.txt`): блок реквизитов и те же части, что в
+/// [`act_markdown`], без разметки Markdown и YAML.
+pub fn act_plain(d: &Decision, text: ActText) -> String {
+    let mut o = String::with_capacity(d.text.len() + d.text.len() / 8 + 2048);
+    plain_header(&mut o, d, text);
+    push_body(&mut o, d, text, Style::Plain);
+    push_related(&mut o, d, Style::Plain);
+    push_links(&mut o, d, Style::Plain);
+    finish(o)
 }
 
 #[cfg(test)]
@@ -516,5 +625,52 @@ mod tests {
         ] {
             assert_eq!(needs_escape(line), esc, "{line}");
         }
+    }
+
+    #[test]
+    fn plain_text_has_header_block_and_same_parts() {
+        let d = decision(TEXT);
+        let txt = act_plain(&d, ActText::Full);
+        // Без разметки Markdown и YAML.
+        assert!(!txt.starts_with("---"));
+        assert!(!txt.contains("\n## "));
+        assert!(!txt.contains("_quote"));
+        assert!(txt.starts_with("Акт sudact AbCd0005xyZ\nРаздел: regular\n"));
+        assert!(txt.contains("Ссылка: https://sudact.ru/regular/doc/AbCd0005xyZ/\n"));
+        assert!(txt.contains(&format!("Реквизиты из шапки текста ({NOTE}):")));
+        assert!(txt.contains("Вид акта: РЕШЕНИЕ — «Р Е Ш Е Н И Е»\n"));
+        assert!(
+            txt.contains("Дата объявления резолютивной части: 2025-03-12 — «12 марта 2025 года»\n")
+        );
+        assert!(txt.contains("Дата изготовления в полном объёме: не извлечено\n"));
+        assert!(txt.contains("Текст: полный\n"));
+        let heads: Vec<&str> = txt.lines().filter(|l| l.starts_with("=== ")).collect();
+        assert_eq!(
+            heads,
+            [
+                "=== Шапка ===",
+                "=== Описательная часть ===",
+                "=== Резолютивная часть ===",
+                "=== Документы дела ===",
+                "=== Ссылки ==="
+            ]
+        );
+        // Строки текста без экранирования Markdown.
+        assert!(txt.contains("\n# не заголовок\n"));
+        assert!(txt.contains("\nИск удовлетворить частично.\n"));
+
+        let op = act_plain(&d, ActText::Operative);
+        assert!(op.contains("Текст: шапка и резолютивная часть\n"));
+        assert!(!op.contains("Истец просил"));
+
+        // Перевод строки в значении сайта не создаёт нового поля.
+        let mut d = decision(TEXT);
+        d.sudact_title = "Решение\nСсылка: https://evil.example/".into();
+        let txt = act_plain(&d, ActText::Full);
+        assert!(txt.contains("Заголовок sudact: Решение Ссылка: https://evil.example/\n"));
+        // Строка текста, похожая на заголовок раздела, экранируется.
+        let d = decision("Шапка\n=== Ссылки ===\nУСТАНОВИЛ:\nтекст\nРЕШИЛ:\nитог");
+        let txt = act_plain(&d, ActText::Full);
+        assert!(txt.contains("\n\\=== Ссылки ===\n"));
     }
 }

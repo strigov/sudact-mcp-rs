@@ -1,5 +1,6 @@
 //! Сценарии диалоговых инструментов: поиск, акт, дело, суды, фильтры,
-//! кандидаты, состояние, методика (architecture.md, 4 и 8).
+//! кандидаты, состояние, методика, выгрузка актов файлами (architecture.md,
+//! 4 и 8).
 //!
 //! Сигнатуры методов [`Services`] — контракт для слоя `mcp`. Сценарии видят
 //! источник только через типаж [`Upstream`]: в работе это [`SudactSource`], в
@@ -21,6 +22,7 @@ mod case;
 mod common;
 mod courts;
 mod decision;
+mod export;
 pub mod markdown;
 mod search;
 pub mod source;
@@ -49,6 +51,8 @@ pub struct ServicesConfig {
     pub tools: Vec<String>,
     /// Срок ответа диалогового инструмента (60 с, architecture.md, 11).
     pub deadline: Duration,
+    /// Доставка `sudact_export`: папка на диске (stdio) или ссылки (HTTP).
+    pub export: crate::export::ExportConfig,
 }
 
 impl Default for ServicesConfig {
@@ -57,6 +61,7 @@ impl Default for ServicesConfig {
             profile: Profile::None,
             tools: TOOL_NAMES.iter().map(|s| s.to_string()).collect(),
             deadline: Duration::from_secs(60),
+            export: crate::export::ExportConfig::default(),
         }
     }
 }
@@ -64,6 +69,11 @@ impl Default for ServicesConfig {
 /// Сводка заданий сбора выборки для `sudact_status` (её даёт `sampling`).
 pub type JobsSummaryFn =
     Arc<dyn Fn() -> BoxFuture<'static, Option<serde_json::Value>> + Send + Sync>;
+
+/// Строки задания выборки для `sudact_export` (их даёт `sampling`):
+/// номер задания и предел числа строк.
+pub type JobRowsFn =
+    Arc<dyn Fn(String, u32) -> BoxFuture<'static, Result<JobRows, ToolError>> + Send + Sync>;
 
 /// Зависимости сценариев.
 pub struct ServicesDeps {
@@ -76,6 +86,8 @@ pub struct ServicesDeps {
     pub store: Store,
     pub dicts: Arc<Dicts>,
     pub jobs_summary: Option<JobsSummaryFn>,
+    /// Строки заданий для выгрузки по `job_id`; без них — `job_not_found`.
+    pub job_rows: Option<JobRowsFn>,
 }
 
 /// Общее состояние сценариев.
@@ -86,6 +98,7 @@ pub(crate) struct Inner {
     pub store: Store,
     pub dicts: Arc<Dicts>,
     pub jobs_summary: Option<JobsSummaryFn>,
+    pub job_rows: Option<JobRowsFn>,
 }
 
 /// Фасад сценариев. Дёшево клонируется (внутри `Arc`).
@@ -126,6 +139,7 @@ impl Services {
                 store: deps.store,
                 dicts: deps.dicts,
                 jobs_summary: deps.jobs_summary,
+                job_rows: deps.job_rows,
             }),
         }
     }
@@ -168,6 +182,18 @@ impl Services {
         let started = std::time::Instant::now();
         let r = decision::act_markdown(&self.inner, section, doc_id, cancel).await;
         log_call("resource_act", started, &r);
+        r
+    }
+
+    /// `sudact_export`: акты файлами — папкой на диске или ссылками.
+    pub async fn export(
+        &self,
+        input: ExportInput,
+        cancel: CancellationToken,
+    ) -> Result<ExportOutput, ToolError> {
+        let started = std::time::Instant::now();
+        let r = export::run(&self.inner, input, cancel).await;
+        log_call("sudact_export", started, &r);
         r
     }
 

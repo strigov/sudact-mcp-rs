@@ -222,13 +222,14 @@ async fn tools_list_with_cache_hints_titles_annotations_schemas() {
                 | "sudact_get_decision"
                 | "sudact_find_case"
                 | "sudact_find_court"
+                | "sudact_export"
                 | "sudact_find_candidates"
                 | "sudact_sample_start"
                 | "sudact_status"
         );
         assert_eq!(a.open_world_hint, Some(open), "{}", t.name);
-        if t.name == "sudact_sample_start" {
-            assert_eq!(a.read_only_hint, Some(false));
+        if t.name == "sudact_sample_start" || t.name == "sudact_export" {
+            assert_eq!(a.read_only_hint, Some(false), "{}", t.name);
             assert_eq!(a.idempotent_hint, Some(true));
             assert_eq!(a.destructive_hint, Some(false));
         } else {
@@ -243,7 +244,7 @@ async fn tools_list_with_cache_hints_titles_annotations_schemas() {
     // Прежняя эпоха: SDK убирает подсказки кэширования, список тот же.
     let (c, _) = legacy(server(Fake::new(), McpConfig::default())).await;
     let page = c.list_tools(None).await.expect("tools/list");
-    assert_eq!(page.tools.len(), 11);
+    assert_eq!(page.tools.len(), 12);
     assert_eq!(page.ttl_ms, None);
     assert!(page.tools.iter().all(|t| t.output_schema.is_none()));
     c.cancel().await.unwrap();
@@ -254,7 +255,7 @@ async fn tools_list_with_cache_hints_titles_annotations_schemas() {
         legacy(server(Fake::new(), structured())).await,
     ] {
         let page = c.list_tools(None).await.expect("tools/list");
-        assert_eq!(page.tools.len(), 11);
+        assert_eq!(page.tools.len(), 12);
         for t in &page.tools {
             let out = t.output_schema.as_ref().expect("outputSchema");
             assert_eq!(out["type"], "object", "{}", t.name);
@@ -286,7 +287,8 @@ async fn only_enabled_groups_are_listed_and_callable() {
             "sudact_get_decision",
             "sudact_find_case",
             "sudact_find_court",
-            "sudact_list_filters"
+            "sudact_list_filters",
+            "sudact_export"
         ]
     );
     // Выключенный инструмент неотличим от несуществующего: -32602.
@@ -395,6 +397,48 @@ async fn success_is_one_text_block_without_structured_content() {
         c.cancel().await.unwrap();
     }
     assert_eq!(fake.search_calls.load(Ordering::SeqCst), 2);
+}
+
+/// `sudact_export`: ответ — перечень файлов текстом, без `structuredContent`;
+/// ошибка задания — `isError` с кодом; лишнее поле — `invalid_argument`.
+#[tokio::test]
+async fn export_tool_lists_files() {
+    let (c, _) = modern(server(Fake::new(), McpConfig::default())).await;
+    let r = c
+        .call_tool(call(
+            "sudact_export",
+            json!({"items": ["AbCd0000xyZ"], "name": "link"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.is_error, Some(false));
+    assert!(r.structured_content.is_none());
+    assert_eq!(r.content.len(), 1, "только текст");
+    let text = text_of(&r);
+    assert!(
+        text.starts_with("Выгрузка sudact-20261202-a1b2c3: 2 акта по ссылке"),
+        "{text}"
+    );
+    assert!(text.contains("1. acts/regular_AbCd0000xyZ.md — "), "{text}");
+    let r = c
+        .call_tool(call("sudact_export", json!({"job_id": "missing"})))
+        .await
+        .unwrap();
+    assert_eq!(r.is_error, Some(true));
+    assert_eq!(
+        r.meta.as_ref().unwrap()["sudact/error"]["code"],
+        "job_not_found"
+    );
+    let r = c
+        .call_tool(call(
+            "sudact_export",
+            json!({"items": ["x"], "view": "full"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.is_error, Some(true));
+    assert!(text_of(&r).contains("ошибка invalid_argument"));
+    c.cancel().await.unwrap();
 }
 
 /// С `--structured-output` — прежнее поведение: текст и `structuredContent`

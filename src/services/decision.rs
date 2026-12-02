@@ -32,7 +32,7 @@ const FIND_RADIUS: usize = 300;
 const FIND_MAX: usize = 10;
 
 /// Порядок перебора разделов для голого `doc_id`.
-const PROBE: [Section; 4] = [
+pub(super) const PROBE: [Section; 4] = [
     Section::Regular,
     Section::Arbitral,
     Section::Magistrate,
@@ -98,7 +98,7 @@ pub(super) async fn act_markdown(
 }
 
 /// Акт из кэша или с сайта; второе значение — взят ли из кэша.
-async fn read(inner: &Inner, refs: &[DocRef]) -> Result<(Decision, bool), ToolError> {
+pub(super) async fn read(inner: &Inner, refs: &[DocRef]) -> Result<(Decision, bool), ToolError> {
     if let Some(src) = &inner.source {
         for r in refs {
             if let Some(d) = src.decision_cached(r).await {

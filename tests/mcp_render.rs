@@ -614,3 +614,115 @@ fn candidates_query_errors_keep_all_details() {
         "{text}"
     );
 }
+
+#[test]
+fn export_lists_files_without_act_text() {
+    let out = export_output(2, false);
+    let text = out.render();
+    assert!(text.starts_with(
+        "Выгрузка sudact-20261202-a1b2c3: 2 акта в папке /home/u/proj/sudact-export/sudact-20261202-a1b2c3\n"
+    ));
+    assert!(text.contains("README.md (оговорки об источнике)"));
+    assert!(text.contains(
+        "1. acts/regular_AbCd0000xyZ.md — Никулинский районный суд (Город Москва); дело 2-0/2025; РЕШЕНИЕ; 2025-03-12; 12 345 симв."
+    ));
+    assert!(!text.contains("Архив"));
+
+    let out = export_output(1, true);
+    let text = out.render();
+    let token = "ab".repeat(32);
+    assert!(text.starts_with(
+        "Выгрузка sudact-20261202-a1b2c3: 1 акт по ссылке; ссылки действуют до 2026-12-03T10:00:00Z\n"
+    ));
+    assert!(text.contains(&format!(
+        "Архив (все файлы): https://mcp.example.org/x/{token}/bundle.zip"
+    )));
+    assert!(text.contains(&format!(
+        "Оглавление: https://mcp.example.org/x/{token}/index.md"
+    )));
+    assert!(text.contains(&format!(
+        "Файл по отдельности: https://mcp.example.org/x/{token}/<путь файла из перечня>"
+    )));
+    // Ссылки на отдельные файлы — не построчно.
+    assert_eq!(text.matches("/x/").count(), 3);
+
+    let mut out = export_output(5, false);
+    out.files[1].part = Some("2025".into());
+    out.files[1].weight = Some(12.5);
+    out.files[2].date_full = Some("2025-03-19".into());
+    out.files[3].date_resolutive = None;
+    out.files[4] = ExportFile {
+        court: None,
+        case_number: None,
+        act_kind: None,
+        date_resolutive: None,
+        date_full: None,
+        ..out.files[4].clone()
+    };
+    let text = out.render();
+    assert!(text.contains("; часть 2025; вес 12,5"));
+    assert!(text.contains("2025-03-12, в полном объёме 2025-03-19;"));
+    assert!(text.contains(
+        "— Никулинский районный суд (Город Москва); дело 2-3/2025; РЕШЕНИЕ; даты не извлечены; 12 345 симв."
+    ));
+    assert!(text.contains("5. acts/regular_AbCd0004xyZ.md — даты не извлечены; 12 345 симв."));
+    assert!(text.contains("Выгрузка sudact-20261202-a1b2c3: 5 актов"));
+}
+
+#[test]
+fn export_failures_are_grouped_and_complete() {
+    let mut out = export_output(1, false);
+    let late = ToolError::new(
+        ErrorCode::UpstreamTimeout,
+        "Акт не запрашивался: время вызова (60 с) на исходе.",
+    )
+    .with_action("Повторите вызов — полученные акты уже в кэше.");
+    for i in 0..3 {
+        out.failed.push(ExportFailure {
+            item: format!("https://sudact.ru/regular/doc/Late{i:04}xx/"),
+            error: late.clone(),
+        });
+    }
+    out.failed.push(ExportFailure {
+        item: "плохая\nссылка".into(),
+        error: ToolError::invalid("ссылка ведёт не на sudact.ru."),
+    });
+    out.notes.push("Выгружено 1 из 5.".into());
+    let text = out.render();
+    assert!(text.contains("Не выгружены (4):"));
+    assert!(
+        text.contains(
+            "- upstream_timeout: Акт не запрашивался: время вызова (60 с) на исходе. (3)"
+        )
+    );
+    assert!(text.contains("  Что делать: Повторите вызов — полученные акты уже в кэше."));
+    assert!(text.contains(
+        "  Акты: https://sudact.ru/regular/doc/Late0000xx/; https://sudact.ru/regular/doc/Late0001xx/; https://sudact.ru/regular/doc/Late0002xx/"
+    ));
+    assert!(
+        text.contains(
+            "- invalid_argument: ссылка ведёт не на sudact.ru. (1)\n  Акты: плохая ссылка"
+        )
+    );
+    assert!(text.trim_end().ends_with("- Выгружено 1 из 5."));
+}
+
+#[test]
+fn export_truncates_the_file_list_not_the_bundle() {
+    let mut out = export_output(400, true);
+    let (text, value) = respond(out.clone(), MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS, "{}", char_len(&text));
+    assert_eq!(value["truncated"], true);
+    let shown = value["files"].as_array().unwrap().len();
+    assert!(shown > 100 && shown < 400, "{shown}");
+    assert!(text.contains(&format!(
+        "ответ усечён: в перечне {shown} из 400 файлов; полный перечень — index.md, невыгруженные — README.md набора."
+    )));
+    // Архив и оглавление на месте.
+    assert!(text.contains("Архив (все файлы): "));
+    // Перечень помещается — усечения нет.
+    out.files.truncate(10);
+    let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert_eq!(value["truncated"], false);
+    assert!(!text.contains("ответ усечён"));
+}

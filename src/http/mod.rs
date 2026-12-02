@@ -1,4 +1,5 @@
-//! HTTP-слой (axum): маршруты, авторизация, `/healthz`, `/readyz` (architecture.md, 11–13).
+//! HTTP-слой (axum): маршруты, авторизация, `/healthz`, `/readyz`, скачивание
+//! выгрузок `/x/<токен>/<файл>` (architecture.md, 11–13).
 //!
 //! Сервис MCP — `StreamableHttpService` из `rmcp` без сессий: клиенты ревизии
 //! `2026-07-28` и прежние (через `initialize`) обслуживаются на одном адресе.
@@ -9,6 +10,7 @@
 //! соединение по простою ([`stream`]).
 
 pub mod auth;
+pub mod download;
 pub mod stream;
 
 use std::io;
@@ -21,7 +23,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get};
 use futures::future::BoxFuture;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
@@ -43,6 +45,8 @@ pub struct HttpConfig {
     pub secret_path: Option<String>,
     /// `/mcp` без токена (только локальная отладка).
     pub insecure_no_auth: bool,
+    /// Выгрузки по ссылке (`sudact_export`): маршрут `/x/<токен>/<файл>`.
+    pub exports: Option<crate::export::LinkStore>,
 }
 
 /// Готовность сервера для `/readyz`.
@@ -108,8 +112,9 @@ async fn bearer_guard(State(st): State<AuthState>, req: Request, next: Next) -> 
     }
 }
 
-/// Ответ на несуществующий адрес. Тот же ответ — на неверный секрет пути.
-fn not_found() -> Response {
+/// Ответ на несуществующий адрес. Тот же ответ — на неверный секрет пути и
+/// на неизвестную или истёкшую выгрузку.
+pub(crate) fn not_found() -> Response {
     let mut r = StatusCode::NOT_FOUND.into_response();
     r.headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
@@ -161,6 +166,8 @@ fn route_label(path: &str) -> &'static str {
         "healthz"
     } else if path == "/readyz" {
         "readyz"
+    } else if path.starts_with("/x/") {
+        "export"
     } else {
         "other"
     }
@@ -228,6 +235,15 @@ where
         );
     }
 
+    if let Some(store) = &cfg.exports {
+        // Без авторизации: секрет — токен в адресе. Метод, отличный от GET и
+        // HEAD, — тот же 404, что у неизвестного адреса.
+        app = app.route(
+            "/x/{token}/{*path}",
+            any(download::download).with_state(store.clone()),
+        );
+    }
+
     app.fallback(|| async { not_found() })
         .layer(middleware::from_fn(log_requests))
 }
@@ -268,6 +284,7 @@ mod tests {
             ),
             secret_path: secret.map(str::to_string),
             insecure_no_auth: false,
+            exports: None,
         }
     }
 
@@ -448,5 +465,9 @@ mod tests {
     fn labels_hide_secret() {
         assert_eq!(route_label("/c/abcdef/mcp"), "secret");
         assert_eq!(route_label("/mcp"), "mcp");
+        assert_eq!(
+            route_label(&format!("/x/{}/bundle.zip", "ab".repeat(32))),
+            "export"
+        );
     }
 }

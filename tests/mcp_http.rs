@@ -57,6 +57,7 @@ fn app_with(ct: &CancellationToken, fake: Arc<Fake>) -> axum::Router {
         bearer: BearerCheck::new(parse_token_hashes(&[hash_token(TOKEN)]).expect("хэш")),
         secret_path: Some(secret()),
         insecure_no_auth: false,
+        exports: None,
     };
     let ready: ReadyFn = Arc::new(|| {
         Box::pin(async {
@@ -117,7 +118,7 @@ async fn legacy_initialize_and_tools_list_with_bearer() {
     assert!(info.capabilities.supports_skills());
 
     let page = c.list_tools(None).await.expect("tools/list");
-    assert_eq!(page.tools.len(), 11);
+    assert_eq!(page.tools.len(), 12);
     let r = c
         .call_tool(
             CallToolRequestParams::new("sudact_search").with_arguments(
@@ -156,7 +157,7 @@ async fn stateless_2026_07_28_over_bearer_and_secret_path() {
             ProtocolVersion::V_2026_07_28
         );
         let page = c.list_tools(None).await.expect("tools/list");
-        assert_eq!(page.tools.len(), 11);
+        assert_eq!(page.tools.len(), 12);
         assert_eq!(page.ttl_ms, Some(LIST_TTL_MS));
         assert_eq!(page.cache_scope, Some(CacheScope::Public));
         let r = c
@@ -260,7 +261,7 @@ async fn single_stateless_tools_list_post() {
     assert_eq!(result["ttlMs"], LIST_TTL_MS);
     assert_eq!(result["cacheScope"], "public");
     let tools = result["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     assert_eq!(tools[0]["name"], "sudact_search");
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[0]["inputSchema"]["type"], "object");

@@ -8,12 +8,14 @@
 //! документа — только `doc_id` (строка), номер дела — только `case_number`.
 
 pub mod decision;
+pub mod export;
 pub mod find_case;
 pub mod misc;
 pub mod sample;
 pub mod search;
 
 pub use decision::*;
+pub use export::*;
 pub use find_case::*;
 pub use misc::*;
 pub use sample::*;
@@ -126,6 +128,8 @@ mod tests {
         obj::<SampleStatusOutput>();
         obj::<SampleRowsInput>();
         obj::<SampleRowsOutput>();
+        obj::<ExportInput>();
+        obj::<ExportOutput>();
     }
 
     #[test]

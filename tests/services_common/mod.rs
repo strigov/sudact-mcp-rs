@@ -191,6 +191,8 @@ pub struct FakeUpstream {
     pub judge_pages: Mutex<HashMap<u32, SearchPage>>,
     /// Задержка ответа поиска по разделу.
     pub delays: Mutex<HashMap<Section, Duration>>,
+    /// Задержка ответа акта.
+    pub decision_delay: Mutex<Option<Duration>>,
     pub search_calls: Mutex<Vec<SearchRequest>>,
     pub decision_calls: Mutex<Vec<DocRef>>,
     pub article_calls: Mutex<Vec<(Section, String)>>,
@@ -207,6 +209,7 @@ impl FakeUpstream {
             articles: Mutex::new(Ok(Vec::new())),
             judge_pages: Mutex::new(HashMap::new()),
             delays: Mutex::new(HashMap::new()),
+            decision_delay: Mutex::new(None),
             search_calls: Mutex::new(Vec::new()),
             decision_calls: Mutex::new(Vec::new()),
             article_calls: Mutex::new(Vec::new()),
@@ -286,6 +289,10 @@ impl Upstream for FakeUpstream {
 
     async fn decision(&self, doc: &DocRef, _prio: Priority) -> Result<Decision, UpstreamError> {
         self.decision_calls.lock().unwrap().push(doc.clone());
+        let delay = *self.decision_delay.lock().unwrap();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         self.decisions
             .lock()
             .unwrap()
@@ -366,6 +373,7 @@ pub fn services_with(fake: &Arc<FakeUpstream>, cfg: ServicesConfig, store: Store
         store,
         dicts: Arc::new(Dicts::embedded().clone()),
         jobs_summary: None,
+        job_rows: None,
     })
 }
 

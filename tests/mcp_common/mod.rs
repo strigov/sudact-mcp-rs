@@ -180,6 +180,49 @@ pub fn sample_row(i: u32, excerpt_chars: usize) -> SampleRow {
     }
 }
 
+/// Выгруженный акт: суд, дело, даты, длина файла.
+pub fn export_file(i: usize, link: bool) -> ExportFile {
+    let id = doc_id(i);
+    let file = format!("acts/regular_{id}.md");
+    ExportFile {
+        url: format!("https://sudact.ru/regular/doc/{id}/"),
+        resource_uri: format!("sudact://act/regular/{id}"),
+        download_url: link.then(|| format!("https://mcp.example.org/x/{}/{file}", "ab".repeat(32))),
+        file,
+        doc_id: id,
+        section: Section::Regular,
+        chars: 12_345,
+        act_kind: Some("РЕШЕНИЕ".into()),
+        case_number: Some(format!("2-{i}/2025")),
+        date_resolutive: Some("2025-03-12".into()),
+        date_full: None,
+        court: Some("Никулинский районный суд (Город Москва)".into()),
+        part: None,
+        weight: None,
+    }
+}
+
+/// Ответ `sudact_export` с `n` файлами: папка или ссылки.
+pub fn export_output(n: usize, link: bool) -> ExportOutput {
+    let token = "ab".repeat(32);
+    ExportOutput {
+        delivery: if link {
+            ExportDelivery::Link
+        } else {
+            ExportDelivery::Files
+        },
+        bundle: "sudact-20261202-a1b2c3".into(),
+        dir: (!link).then(|| "/home/u/proj/sudact-export/sudact-20261202-a1b2c3".into()),
+        zip_url: link.then(|| format!("https://mcp.example.org/x/{token}/bundle.zip")),
+        index_url: link.then(|| format!("https://mcp.example.org/x/{token}/index.md")),
+        expires_at: link.then(|| "2026-12-03T10:00:00Z".into()),
+        files: (0..n).map(|i| export_file(i, link)).collect(),
+        failed: vec![],
+        notes: vec![],
+        truncated: false,
+    }
+}
+
 pub fn status_output() -> StatusOutput {
     StatusOutput {
         version: "0.1.0".into(),
@@ -315,6 +358,22 @@ impl Backend for Fake {
         _cancel: CancellationToken,
     ) -> Result<FindCourtOutput, ToolError> {
         panic!("паника в подделке");
+    }
+
+    /// `job_id` = "missing" — `job_not_found`; иначе набор из двух актов
+    /// (ссылки — если задано имя `link`).
+    async fn export(
+        &self,
+        input: ExportInput,
+        _cancel: CancellationToken,
+    ) -> Result<ExportOutput, ToolError> {
+        if input.job_id.as_deref() == Some("missing") {
+            return Err(ToolError::new(
+                ErrorCode::JobNotFound,
+                "Задание missing не найдено.",
+            ));
+        }
+        Ok(export_output(2, input.name.as_deref() == Some("link")))
     }
 
     fn list_filters(&self, input: ListFiltersInput) -> Result<ListFiltersOutput, ToolError> {

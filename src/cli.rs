@@ -1,27 +1,29 @@
-//! Команды командной строки: `serve`, `search`, `get`, `build-dicts`,
-//! `capture-fixtures`, `doctor`, `jobs`, `hash-token`.
+//! Команды командной строки: `serve`, `search`, `get`, `export`,
+//! `build-dicts`, `capture-fixtures`, `doctor`, `jobs`, `hash-token`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use chrono::Utc;
 use rmcp::ServiceExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{CanaryRecord, DecisionInput, Scope, SearchInput, View};
+use crate::api::{CanaryRecord, DecisionInput, ExportInput, Scope, SearchInput, View};
 use crate::app::{App, tool_names};
 use crate::assets::Profile;
 use crate::config::{
-    BuildDictsArgs, CaptureArgs, Cli, Command, DoctorArgs, GetArgs, HashTokenArgs, JobsAction,
-    JobsArgs, SearchArgs, ServeArgs, ToolGroup, Transport,
+    BuildDictsArgs, CaptureArgs, Cli, Command, DoctorArgs, ExportArgs, GetArgs, HashTokenArgs,
+    JobsAction, JobsArgs, SearchArgs, ServeArgs, ToolGroup, Transport,
 };
 use crate::domain::{
     Dicts, DocId, DocRef, EntityId, EntityKind, EntityRef, PARSER_VERSION, Priority, SearchRequest,
     Section, SiteQuery,
 };
+use crate::export::{DEFAULT_CAP_BYTES, DEFAULT_EXPORT_DIR, ExportConfig, LinkStore};
 use crate::http::{self, BearerCheck, HttpConfig, ReadyReport};
 use crate::mcp::render::Render;
 use crate::mcp::{McpConfig, SudactMcp, profile_from_arg};
@@ -38,6 +40,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::CaptureFixtures(a) => capture(&cli.global, a).await,
         Command::Doctor(a) => doctor(&cli.global, a).await,
         Command::Jobs(a) => jobs(&cli.global, a).await,
+        Command::Export(a) => export(&cli.global, a).await,
         Command::HashToken(a) => hash_token(a),
     }
 }
@@ -46,9 +49,73 @@ fn all_groups() -> Vec<ToolGroup> {
     vec![ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service]
 }
 
+/// Внешний адрес для ссылок на выгрузки: `--public-url` или
+/// `https://<первый --public-host>`; иначе `None` (выгрузка по HTTP откажет).
+fn public_base(a: &ServeArgs) -> anyhow::Result<Option<String>> {
+    if let Some(u) = a
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        let ok = url::Url::parse(u)
+            .ok()
+            .is_some_and(|p| matches!(p.scheme(), "https" | "http") && p.host_str().is_some());
+        if !ok {
+            bail!("--public-url: ожидается адрес вида https://mcp.example.ru, получено «{u}»");
+        }
+        return Ok(Some(u.trim_end_matches('/').to_string()));
+    }
+    Ok(a.public_hosts
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .find(|h| !h.is_empty())
+        .map(|h| format!("https://{h}")))
+}
+
+/// Доставка `sudact_export` по транспорту: stdio — папка (`--export-dir` или
+/// `./sudact-export`, путь от рабочего каталога процесса); HTTP — ссылки, наборы
+/// в `<data-dir>/exports` или во временном каталоге процесса.
+fn export_config(g: &crate::config::GlobalArgs, a: &ServeArgs) -> anyhow::Result<ExportConfig> {
+    Ok(match a.transport {
+        Transport::Stdio => {
+            let dir = a
+                .export_dir
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_EXPORT_DIR));
+            ExportConfig::Files {
+                dir: crate::export::files::absolute(&dir)
+                    .with_context(|| format!("каталог выгрузок {}", dir.display()))?,
+            }
+        }
+        Transport::Http => {
+            let root = match &g.data_dir {
+                Some(d) => d.join("exports"),
+                None => std::env::temp_dir().join(format!(
+                    "sudact-mcp-exports-{}",
+                    crate::export::random_hex(8)?
+                )),
+            };
+            let base = public_base(a)?;
+            if base.is_none() {
+                tracing::warn!(
+                    "не задан ни --public-url, ни --public-host: sudact_export по HTTP будет отвечать ошибкой"
+                );
+            }
+            ExportConfig::Link(LinkStore::new(
+                root,
+                base,
+                Duration::from_secs(a.export_ttl_hours.saturating_mul(3600)),
+                DEFAULT_CAP_BYTES,
+            ))
+        }
+    })
+}
+
 async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()> {
     let profile: Profile = profile_from_arg(a.profile);
-    let app = App::build(g, profile, tool_names(&a.tools)).await?;
+    let export = export_config(g, &a)?;
+    let app = App::build_with_export(g, profile, tool_names(&a.tools), export).await?;
     app.spawn_background();
 
     let instructions_override = match &a.instructions_file {
@@ -110,6 +177,10 @@ async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()
                 bearer: BearerCheck::new(hashes),
                 secret_path: a.secret_path.clone(),
                 insecure_no_auth: a.insecure_no_auth,
+                exports: match &app.export {
+                    ExportConfig::Link(l) => Some(l.clone()),
+                    ExportConfig::Files { .. } => None,
+                },
             };
             let store = app.store.clone();
             let client = app.client.clone();
@@ -254,6 +325,63 @@ async fn get(g: &crate::config::GlobalArgs, a: GetArgs) -> anyhow::Result<()> {
         Err(e) => {
             print_json(&e)?;
             bail!("акт не получен: {}", e.message)
+        }
+    }
+}
+
+/// Значение перечисления из строки так, как оно приходит в JSON.
+fn wire_enum<T: serde::de::DeserializeOwned>(what: &str, v: &str) -> anyhow::Result<T> {
+    serde_json::from_value(serde_json::Value::String(v.trim().to_string()))
+        .with_context(|| format!("неизвестное значение {what}: {v}"))
+}
+
+async fn export(g: &crate::config::GlobalArgs, a: ExportArgs) -> anyhow::Result<()> {
+    if a.job.is_some() {
+        require_service_store(g, "export --job")?;
+    }
+    let section = match &a.section {
+        Some(s) => Some(s.parse::<Section>().map_err(anyhow::Error::msg)?),
+        None => None,
+    };
+    let input = ExportInput {
+        items: (!a.items.is_empty()).then(|| a.items.clone()),
+        section,
+        job_id: a.job.clone(),
+        text: a
+            .text
+            .as_deref()
+            .map(|t| wire_enum("--text", t))
+            .transpose()?,
+        format: a
+            .format
+            .as_deref()
+            .map(|f| wire_enum("--format", f))
+            .transpose()?,
+        name: a.name.clone(),
+    };
+    let dir = crate::export::files::absolute(&a.out)
+        .with_context(|| format!("каталог {}", a.out.display()))?;
+    let app = App::build_with_export(
+        g,
+        Profile::None,
+        tool_names(&all_groups()),
+        ExportConfig::Files { dir },
+    )
+    .await?;
+    let out = app.services.export(input, CancellationToken::new()).await;
+    app.shutdown().await;
+    match out {
+        Ok(o) => {
+            if a.json {
+                print_json(&o)
+            } else {
+                println!("{}", o.render());
+                Ok(())
+            }
+        }
+        Err(e) => {
+            print_json(&e)?;
+            bail!("выгрузка не выполнена: {}", e.message)
         }
     }
 }
@@ -597,6 +725,116 @@ mod tests {
         run(parse(&["sudact-mcp-rs", "jobs", "list"], Some(dir.path())))
             .await
             .expect("список заданий");
+    }
+
+    /// `export` проверяет вход до обращения к сайту; выгрузка задания требует
+    /// базы службы, как `jobs`.
+    #[tokio::test]
+    async fn export_checks_input_before_any_request() {
+        let dir = tempfile::tempdir().expect("каталог");
+        let out = dir.path().join("out");
+        let out = out.to_str().expect("путь");
+        let e = err_of(run(parse(&["sudact-mcp-rs", "export", "--out", out], None)).await);
+        assert!(e.contains("выгрузка не выполнена"), "{e}");
+        let e = err_of(
+            run(parse(
+                &["sudact-mcp-rs", "export", "--job", "abc", "--out", out],
+                None,
+            ))
+            .await,
+        );
+        assert!(e.contains("--data-dir"), "{e}");
+        for (flag, value) in [("--text", "all"), ("--format", "pdf")] {
+            let e = err_of(
+                run(parse(
+                    &[
+                        "sudact-mcp-rs",
+                        "export",
+                        flag,
+                        value,
+                        "--out",
+                        out,
+                        "AbCdEf12",
+                    ],
+                    None,
+                ))
+                .await,
+            );
+            assert!(e.contains(flag), "{e}");
+        }
+        let e = err_of(
+            run(parse(
+                &[
+                    "sudact-mcp-rs",
+                    "export",
+                    "--section",
+                    "moon",
+                    "--out",
+                    out,
+                    "AbCdEf12",
+                ],
+                None,
+            ))
+            .await,
+        );
+        assert!(e.contains("moon"), "{e}");
+        assert!(!dir.path().join("out").exists(), "папка не создана");
+    }
+
+    /// Доставка выгрузки по транспорту: stdio — абсолютная папка, HTTP —
+    /// ссылки с адресом из --public-url или первого --public-host.
+    #[test]
+    fn export_config_by_transport() {
+        let serve = |args: &[&str]| match Cli::try_parse_from(args).expect("аргументы") {
+            Cli {
+                command: Command::Serve(s),
+                mut global,
+            } => {
+                global.data_dir = None;
+                (global, s)
+            }
+            other => panic!("{other:?}"),
+        };
+        let (g, mut s) = serve(&["sudact-mcp-rs", "serve"]);
+        s.export_dir = Some("rel/out".into());
+        match export_config(&g, &s).expect("настройка") {
+            ExportConfig::Files { dir } => {
+                assert!(dir.is_absolute());
+                assert!(dir.ends_with("rel/out"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let (g, mut s) = serve(&[
+            "sudact-mcp-rs",
+            "serve",
+            "--transport",
+            "http",
+            "--public-host",
+            "MCP.example.org",
+        ]);
+        s.public_url = None;
+        match export_config(&g, &s).expect("настройка") {
+            ExportConfig::Link(l) => {
+                assert_eq!(l.public_base(), Some("https://mcp.example.org"));
+                assert_eq!(l.ttl(), Duration::from_secs(s.export_ttl_hours * 3600));
+            }
+            other => panic!("{other:?}"),
+        }
+        s.public_url = Some("https://files.example.org/base/".into());
+        match export_config(&g, &s).expect("настройка") {
+            ExportConfig::Link(l) => {
+                assert_eq!(l.public_base(), Some("https://files.example.org/base"));
+            }
+            other => panic!("{other:?}"),
+        }
+        s.public_url = Some("files.example.org".into());
+        assert!(export_config(&g, &s).is_err());
+        s.public_url = None;
+        s.public_hosts.clear();
+        match export_config(&g, &s).expect("настройка") {
+            ExportConfig::Link(l) => assert_eq!(l.public_base(), None),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// `doctor --record` без каталога данных отказывает до обращения к сайту:

@@ -585,6 +585,7 @@ async fn status_without_network() {
             profile: Profile::Casuslegal,
             tools: vec!["sudact_search".into(), "sudact_status".into()],
             deadline: Duration::from_secs(60),
+            ..ServicesConfig::default()
         },
         upstream,
         source: None,
@@ -593,6 +594,7 @@ async fn status_without_network() {
         jobs_summary: Some(Arc::new(|| {
             async { Some(serde_json::json!({ "running": 1 })) }.boxed()
         })),
+        job_rows: None,
     });
     let out = svc.status().await.unwrap();
     assert_eq!(out.version, env!("CARGO_PKG_VERSION"));

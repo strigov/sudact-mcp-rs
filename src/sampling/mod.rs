@@ -1063,6 +1063,34 @@ impl Sampler {
         }
     }
 
+    /// Строки задания для выгрузки (`sudact_export`): первые `max` строк без
+    /// текстов (тексты актов выгрузка берёт из кэша), всего строк, состояние и
+    /// отчёт о методике, если он построен. Нет задания — `job_not_found`.
+    pub async fn export_rows(&self, job_id: &str, max: u32) -> Result<JobRows, ToolError> {
+        let rec = self
+            .load(job_id)
+            .await?
+            .ok_or_else(|| job_not_found(job_id.trim()))?;
+        let id = rec.job_id.clone();
+        let (total, rows) = self
+            .sh()
+            .store
+            .call(move |c| Ok((jobs::count_rows(c, &id)?, jobs::load_rows(c, &id, 0, max)?)))
+            .await
+            .map_err(store_error)?;
+        Ok(JobRows {
+            job_id: rec.job_id.clone(),
+            state: state_of(&rec.state),
+            total_rows: total,
+            rows: rows
+                .into_iter()
+                .filter_map(|r| row_output(r, false))
+                .collect(),
+            report: parse_json(&rec.report_json),
+            expires_at: rec.expires_at.map(rfc3339),
+        })
+    }
+
     /// Все задания без отчётов (команда `jobs list`).
     pub async fn list(&self) -> Result<Vec<SampleStatusOutput>, ToolError> {
         let recs = self

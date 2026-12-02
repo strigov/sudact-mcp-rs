@@ -47,6 +47,13 @@ pub trait Backend: Send + Sync + 'static {
     /// Без обращений к сайту.
     fn list_filters(&self, input: ListFiltersInput) -> Result<ListFiltersOutput, ToolError>;
 
+    /// `sudact_export`: акты файлами (папка или ссылки).
+    async fn export(
+        &self,
+        input: ExportInput,
+        cancel: CancellationToken,
+    ) -> Result<ExportOutput, ToolError>;
+
     async fn find_candidates(
         &self,
         input: FindCandidatesInput,
@@ -123,6 +130,14 @@ impl Backend for Facades {
 
     fn list_filters(&self, input: ListFiltersInput) -> Result<ListFiltersOutput, ToolError> {
         self.services.list_filters(input)
+    }
+
+    async fn export(
+        &self,
+        input: ExportInput,
+        cancel: CancellationToken,
+    ) -> Result<ExportOutput, ToolError> {
+        self.services.export(input, cancel).await
     }
 
     async fn find_candidates(

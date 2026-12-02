@@ -1384,6 +1384,172 @@ impl Render for SampleRowsOutput {
     }
 }
 
+// ---------------------------------------------------------------- sudact_export
+
+/// «1 акт», «2 акта», «5 актов».
+fn acts_word(n: usize) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, r) if r != 11 => "акт",
+        (2..=4, r) if !(12..=14).contains(&r) => "акта",
+        _ => "актов",
+    }
+}
+
+/// Строка файла: путь, суд, дело, вид акта, даты, длина; для выборки —
+/// часть и вес. Текст акта не выводится.
+fn push_export_file(o: &mut String, num: usize, f: &ExportFile) {
+    let mut facts: Vec<String> = Vec::new();
+    if let Some(c) = &f.court {
+        facts.push(one_line(c));
+    }
+    if let Some(n) = &f.case_number {
+        facts.push(format!("дело {}", one_line(n)));
+    }
+    if let Some(k) = &f.act_kind {
+        facts.push(one_line(k));
+    }
+    facts.push(match (&f.date_resolutive, &f.date_full) {
+        (Some(r), Some(full)) => format!("{r}, в полном объёме {full}"),
+        (Some(r), None) => r.clone(),
+        (None, Some(full)) => format!("в полном объёме {full}"),
+        (None, None) => "даты не извлечены".into(),
+    });
+    facts.push(format!("{} симв.", group_digits(f.chars as u64)));
+    if let Some(p) = &f.part {
+        facts.push(format!("часть {}", one_line(p)));
+    }
+    if let Some(w) = f.weight {
+        facts.push(format!("вес {}", fmt_float(w, 3)));
+    }
+    ln!(o, "{num}. {} — {}", f.file, facts.join("; "));
+}
+
+/// Невыгруженные акты, сгруппированные по одинаковой ошибке.
+fn push_export_failures(o: &mut String, failed: &[ExportFailure]) {
+    if failed.is_empty() {
+        return;
+    }
+    let mut groups: Vec<(&ToolError, Vec<&str>)> = Vec::new();
+    for f in failed {
+        match groups.iter_mut().find(|(e, _)| {
+            e.code == f.error.code && e.message == f.error.message && e.action == f.error.action
+        }) {
+            Some((_, items)) => items.push(&f.item),
+            None => groups.push((&f.error, vec![f.item.as_str()])),
+        }
+    }
+    ln!(o);
+    ln!(o, "Не выгружены ({}):", failed.len());
+    for (e, items) in groups {
+        ln!(
+            o,
+            "- {}: {} ({})",
+            e.code.as_str(),
+            one_line(&e.message),
+            items.len()
+        );
+        push_error_tail(o, "  ", e);
+        let shown: Vec<String> = items
+            .iter()
+            .map(|i| crate::parse::text::ellipsize(&one_line(i), 120))
+            .collect();
+        ln!(o, "  Акты: {}", shown.join("; "));
+    }
+}
+
+impl Render for ExportOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        let n = self.files.len();
+        match self.delivery {
+            ExportDelivery::Files => {
+                ln!(
+                    o,
+                    "Выгрузка {}: {n} {} в папке {}",
+                    self.bundle,
+                    acts_word(n),
+                    self.dir.as_deref().unwrap_or("—")
+                );
+                ln!(
+                    o,
+                    "В папке: README.md (оговорки об источнике), index.csv и index.md (оглавление), acts/ (по файлу на акт)."
+                );
+            }
+            ExportDelivery::Link => {
+                let until = self
+                    .expires_at
+                    .as_deref()
+                    .map(|e| format!("; ссылки действуют до {e}"))
+                    .unwrap_or_default();
+                ln!(
+                    o,
+                    "Выгрузка {}: {n} {} по ссылке{until}",
+                    self.bundle,
+                    acts_word(n)
+                );
+                if let Some(z) = &self.zip_url {
+                    ln!(o, "Архив (все файлы): {z}");
+                }
+                if let Some(i) = &self.index_url {
+                    ln!(o, "Оглавление: {i}");
+                }
+                let base = self.files.iter().find_map(|f| {
+                    f.download_url
+                        .as_deref()
+                        .and_then(|u| u.strip_suffix(f.file.as_str()))
+                });
+                if let Some(b) = base {
+                    ln!(o, "Файл по отдельности: {b}<путь файла из перечня>");
+                }
+            }
+        }
+        if !self.files.is_empty() {
+            ln!(o);
+            ln!(o, "Файлы:");
+            for (i, f) in self.files.iter().enumerate() {
+                push_export_file(&mut o, i + 1, f);
+            }
+        }
+        push_export_failures(&mut o, &self.failed);
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        self.truncated = true;
+        let (files_total, failed_total) = (self.files.len(), self.failed.len());
+        let note = self.notes.len();
+        self.notes.push(String::new());
+        let update = move |o: &mut ExportOutput| {
+            let failed = if o.failed.len() < failed_total {
+                format!(" и {} из {failed_total} невыгруженных", o.failed.len())
+            } else {
+                String::new()
+            };
+            o.notes[note] = format!(
+                "ответ усечён: в перечне {} из {files_total} файлов{failed}; полный перечень — index.md, невыгруженные — README.md набора.",
+                o.files.len()
+            );
+        };
+        update(self);
+        shrink(self, max, |o| {
+            if o.files.len() > 1 {
+                o.files.pop();
+            } else if o.failed.len() > 1 {
+                o.failed.pop();
+            } else {
+                return false;
+            }
+            update(o);
+            true
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

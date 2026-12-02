@@ -105,6 +105,12 @@ pub async fn call_tool(
             )
             .await
         }
+        ToolKind::Export => {
+            run(env, kind, args, ctx, |b, i, c| async move {
+                b.export(i, c).await
+            })
+            .await
+        }
         ToolKind::FindCandidates => {
             run(env, kind, args, ctx, |b, i, c| async move {
                 b.find_candidates(i, c).await

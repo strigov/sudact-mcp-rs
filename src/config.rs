@@ -120,6 +120,8 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Задания сбора выборки (по базе службы: нужен `--data-dir`).
     Jobs(JobsArgs),
+    /// Выгрузить акты в папку на диске, как `sudact_export` (доставка файлами).
+    Export(ExportArgs),
     /// Напечатать SHA-256 токена для SUDACT_TOKEN_HASHES (токен — аргументом или из stdin).
     HashToken(HashTokenArgs),
 }
@@ -173,6 +175,25 @@ pub struct ServeArgs {
     /// Разрешить `/mcp` без токена. Только для локальной отладки на 127.0.0.1.
     #[arg(long)]
     pub insecure_no_auth: bool,
+
+    /// Каталог выгрузок `sudact_export` при stdio: папка набора создаётся в нём.
+    /// По умолчанию — ./sudact-export относительно рабочего каталога процесса.
+    #[arg(long, env = "SUDACT_EXPORT_DIR")]
+    pub export_dir: Option<PathBuf>,
+
+    /// Внешний адрес сервера для ссылок на выгрузки (HTTP), например
+    /// https://mcp.example.ru. По умолчанию — https://<первый --public-host>.
+    #[arg(long, env = "SUDACT_PUBLIC_URL")]
+    pub public_url: Option<String>,
+
+    /// Срок жизни выгрузки по ссылке, часов (1–168).
+    #[arg(
+        long,
+        env = "SUDACT_EXPORT_TTL_HOURS",
+        default_value_t = 24,
+        value_parser = clap::value_parser!(u64).range(1..=168)
+    )]
+    pub export_ttl_hours: u64,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -216,6 +237,33 @@ pub struct GetArgs {
     pub view: String,
     #[arg(long)]
     pub find: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ExportArgs {
+    /// Ссылки на акты sudact или doc_id (до 30).
+    pub items: Vec<String>,
+    /// Раздел для голых doc_id: regular, magistrate, arbitral, vsrf, law.
+    #[arg(long)]
+    pub section: Option<String>,
+    /// Номер задания выборки вместо списка актов (нужен --data-dir службы).
+    #[arg(long)]
+    pub job: Option<String>,
+    /// full (по умолчанию) или operative.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// md (по умолчанию) или txt.
+    #[arg(long)]
+    pub format: Option<String>,
+    /// Имя набора: [a-z0-9._-], до 60 символов.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Каталог, в котором создаётся папка набора.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Вывести JSON вместо текста.
     #[arg(long)]
     pub json: bool,
 }
@@ -296,6 +344,65 @@ mod tests {
                 assert_eq!(s.profile, ProfileArg::Casuslegal);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_export_and_export_settings() {
+        let c = Cli::try_parse_from([
+            "sudact-mcp-rs",
+            "export",
+            "--section",
+            "regular",
+            "--text",
+            "operative",
+            "--format",
+            "txt",
+            "--name",
+            "set",
+            "--out",
+            "/tmp/out",
+            "T13cdsfA411P",
+            "https://sudact.ru/arbitral/doc/AbCdEf12/",
+        ])
+        .unwrap();
+        match c.command {
+            Command::Export(e) => {
+                assert_eq!(e.items.len(), 2);
+                assert_eq!(e.section.as_deref(), Some("regular"));
+                assert_eq!(e.text.as_deref(), Some("operative"));
+                assert_eq!(e.format.as_deref(), Some("txt"));
+                assert_eq!(e.out, PathBuf::from("/tmp/out"));
+                assert!(e.job.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        // --out обязателен.
+        assert!(Cli::try_parse_from(["sudact-mcp-rs", "export", "x"]).is_err());
+        let serve = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Serve(s) => s,
+            other => panic!("{other:?}"),
+        };
+        if std::env::var_os("SUDACT_EXPORT_TTL_HOURS").is_none() {
+            assert_eq!(serve(&["sudact-mcp-rs", "serve"]).export_ttl_hours, 24);
+        }
+        let s = serve(&[
+            "sudact-mcp-rs",
+            "serve",
+            "--export-dir",
+            "out",
+            "--public-url",
+            "https://mcp.example.ru",
+            "--export-ttl-hours",
+            "48",
+        ]);
+        assert_eq!(s.export_dir, Some(PathBuf::from("out")));
+        assert_eq!(s.public_url.as_deref(), Some("https://mcp.example.ru"));
+        assert_eq!(s.export_ttl_hours, 48);
+        for bad in ["0", "169"] {
+            assert!(
+                Cli::try_parse_from(["sudact-mcp-rs", "serve", "--export-ttl-hours", bad]).is_err()
+            );
         }
     }
 

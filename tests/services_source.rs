@@ -368,6 +368,7 @@ async fn services_report_from_cache_and_status() {
         store,
         dicts: Arc::new(Dicts::embedded().clone()),
         jobs_summary: None,
+        job_rows: None,
     });
     let input = DecisionInput {
         url_or_id: DOC.into(),
