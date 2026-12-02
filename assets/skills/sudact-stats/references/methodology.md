@@ -78,7 +78,7 @@
 | `weight_formula` | Формула веса | Да |
 | `caveats` | Обязательные оговорки | Все, дословно |
 
-Строка выборки (`sudact_sample_rows`): `index`, `part`, `weight`, поля карточки (`doc_id`, `url`, `sudact_title`, `court`, `category`, `case_number`, `snippet`), `header` (реквизиты из шапки с цитатами), `text_excerpt` (шапка и резолютивная часть), `text_error` (почему текста нет).
+Строка выборки (`sudact_sample_rows`): `index`, `part`, `weight`, поля карточки (`doc_id`, `url`, `sudact_title`, `court`, `category`, `case_number`, `snippet`), `text_error` (почему текста нет); с `with_text: true` (по 5 строк) ещё `header` (реквизиты из шапки с цитатами) и `text_excerpt` (шапка и резолютивная часть). По умолчанию строки идут по 50 без текста. Тексты всей выборки для кодирования — `sudact_export` с `job_id`: файл на строку с реквизитами и частями «Шапка», «Описательная часть», «Резолютивная часть», `index.csv` и `README.md` с параметрами задания, формулой веса и оговорками.
 
 ## 6. Воспроизводимость
 

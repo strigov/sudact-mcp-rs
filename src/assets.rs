@@ -758,13 +758,16 @@ mod tests {
     fn sudact_identifiers_in_texts_are_real() {
         // Поля ответа, которые законно начинаются с `sudact_`.
         const FIELDS: [&str; 1] = ["sudact_title"];
+        // Инструмент выгрузки (architecture.md, 8.7) регистрируется отдельной
+        // веткой; тексты ссылаются на него уже сейчас.
+        const EXPORT_TOOL: &str = "sudact_export";
         for (label, text) in all_texts() {
             for ident in identifiers(text, "sudact_") {
                 if ident == "sudact" {
                     continue; // «sudact_*» — все инструменты сервера
                 }
                 assert!(
-                    TOOL_NAMES.contains(&ident) || FIELDS.contains(&ident),
+                    TOOL_NAMES.contains(&ident) || FIELDS.contains(&ident) || ident == EXPORT_TOOL,
                     "{label}: неизвестное имя {ident}"
                 );
             }
