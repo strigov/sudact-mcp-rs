@@ -137,6 +137,14 @@ impl Dicts {
         lookup_in(&self.section(s).area, value)
     }
 
+    /// Регион (округ) раздела строго по коду. Коды справочников разделов
+    /// пересекаются и значат разное: 1027 у общей юрисдикции — Еврейская
+    /// автономная область, у арбитража — Московский судебный округ.
+    pub fn area_by_code(&self, s: Section, code: &str) -> Option<DictEntry> {
+        let code = code.trim();
+        self.section(s).area.into_iter().find(|e| e.code == code)
+    }
+
     /// Инстанция по названию или коду.
     pub fn lookup_instance(&self, s: Section, value: &str) -> Lookup {
         lookup_in(&self.section(s).instance, value)
@@ -188,5 +196,22 @@ mod tests {
             Lookup::Found(e) => assert_eq!(e.code, "1031"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn area_codes_differ_between_sections() {
+        let d = Dicts::embedded();
+        let name = |s| d.area_by_code(s, " 1027 ").map(|e| e.name);
+        assert_eq!(
+            name(Section::Regular).as_deref(),
+            Some("Еврейская автономная область")
+        );
+        assert_eq!(
+            name(Section::Arbitral).as_deref(),
+            Some("Московский судебный округ")
+        );
+        assert_eq!(name(Section::Magistrate), None);
+        // по названию код не ищется
+        assert_eq!(d.area_by_code(Section::Regular, "Москва"), None);
     }
 }
