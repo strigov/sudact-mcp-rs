@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{
-    Clock, CollectSpec, Collected, Listing, Pos, brief, clean, collect_pages, contains_words,
-    norm_name, shown, with_cancel,
+    Clock, CollectSpec, Collected, Listing, Pos, brief, check_area_code, clean, collect_pages,
+    contains_words, norm_name, shown, with_cancel,
 };
 use crate::api::{
     CourtCandidate, CourtSource, FilterInfo, FindCourtInput, FindCourtOutput, ListFiltersInput,
@@ -76,6 +76,18 @@ async fn find(
         ))
         .with_action("Задайте section: regular, magistrate или arbitral."));
     }
+    // Без раздела выдача опрашивается в каждом разделе с одним и тем же
+    // регионом: код, который в справочниках разделов значит разное, отвергается
+    // сразу, а не только когда дело дойдёт до сайта.
+    check_area_code(
+        &sections(input.section),
+        &RawFilters {
+            area: input.area.clone(),
+            ..Default::default()
+        },
+        &inner.dicts,
+    )
+    .map_err(|e| e.with_action("Укажите регион названием или задайте section одним разделом."))?;
     let mut notes: Vec<String> = Vec::new();
     let mut courts: Vec<CourtCandidate> = Vec::new();
     let mut directory_read = true;
@@ -128,6 +140,14 @@ async fn find(
     })
 }
 
+/// Разделы подбора: заданный или все разделы с фильтром суда.
+fn sections(section: Option<Section>) -> Vec<Section> {
+    match section {
+        Some(s) => vec![s],
+        None => COURT_SECTIONS.to_vec(),
+    }
+}
+
 /// Подбор по выдаче sudact: одна страница на раздел, запрос — название суда.
 async fn site(
     inner: &Arc<Inner>,
@@ -137,14 +157,10 @@ async fn site(
     courts: &mut Vec<CourtCandidate>,
     notes: &mut Vec<String>,
 ) -> Result<(), ToolError> {
-    let sections: Vec<Section> = match input.section {
-        Some(s) => vec![s],
-        None => COURT_SECTIONS.to_vec(),
-    };
     let area = clean(&input.area);
     let mut specs = Vec::new();
     let mut area_errors: Vec<(Section, ToolError)> = Vec::new();
-    for s in sections {
+    for s in sections(input.section) {
         let raw = RawFilters {
             query: Some(name.to_string()),
             area: area.clone(),

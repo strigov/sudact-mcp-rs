@@ -131,7 +131,11 @@ pub(crate) fn strict_sections(
 /// региону. Если код есть в справочниках нескольких разделов плана под
 /// разными названиями — `invalid_argument` с перечнем значений. Название
 /// региона по-прежнему ищется в справочнике каждого раздела.
-fn check_area_code(sections: &[Section], raw: &RawFilters, dicts: &Dicts) -> Result<(), ToolError> {
+pub(super) fn check_area_code(
+    sections: &[Section],
+    raw: &RawFilters,
+    dicts: &Dicts,
+) -> Result<(), ToolError> {
     if sections.len() < 2 {
         return Ok(());
     }
