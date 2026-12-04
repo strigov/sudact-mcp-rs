@@ -312,6 +312,32 @@ fn decision_operative_reports_real_ranges() {
         "{}",
         t.lines().find(|l| l.starts_with("Текст (")).unwrap_or("")
     );
+    // Продолжение названо конкретным смещением в акте, а не «offset и max_chars».
+    assert_eq!(v["next_offset"].as_u64(), Some(end as u64));
+    assert!(
+        t.contains(&format!("продолжение — view=full, offset={end}.")),
+        "{t}"
+    );
+    assert!(t.contains(&format!("Продолжение текста: view = full, offset = {end}")));
+
+    // Усечено внутри шапки: продолжение — с места обрыва, до пропуска.
+    let mut big = out.clone();
+    big.text = Some(format!("{}\n[…]\n{op}", "Ш\n".repeat(30_000)));
+    big.char_count = 120_000;
+    big.gap = Some(TextGap {
+        start: 60_000,
+        end: 115_000,
+    });
+    let (t, v) = respond(big, MAX_RESPONSE_CHARS).unwrap();
+    assert_eq!(v["truncated"], true);
+    let kept = char_len(v["text"].as_str().unwrap());
+    assert!(kept < 60_000);
+    assert_eq!(v["next_offset"].as_u64(), Some(kept as u64));
+    assert!(
+        t.contains(&format!("продолжение — view=full, offset={kept}.")),
+        "{t}"
+    );
+    assert!(!t.contains("с offset и max_chars"), "{t}");
 }
 
 /// Ссылка на акт целиком — только когда в ответе не весь текст акта.

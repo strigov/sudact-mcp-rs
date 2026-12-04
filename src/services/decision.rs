@@ -22,7 +22,7 @@ use crate::domain::ids::{DocLocator, parse_doc_locator};
 use crate::domain::{
     Decision, DocId, DocRef, ErrorCode, Priority, Section, ToolError, UpstreamError,
 };
-use crate::parse::parts::{GAP, find_fragments, head, operative, slice_chars};
+use crate::parse::parts::{GAP, HEAD_FALLBACK_CHARS, find_fragments, head, operative, slice_chars};
 
 /// Окно текста по умолчанию и его предел.
 pub(crate) const MAX_CHARS: usize = 30_000;
@@ -237,8 +237,28 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
                 let h = head(&d.text, &d.parts);
                 text = Some(
                     match (operative(&d.text, &d.parts), d.parts.operative_start) {
-                        // Описательной части нет: шапка переходит прямо в резолютив.
-                        (Some(_), Some(start)) if start <= d.parts.head_end => d.text.clone(),
+                        // Описательной части нет, и резолютив близко к началу: шапка
+                        // переходит прямо в резолютив.
+                        (Some(_), Some(start))
+                            if start <= d.parts.head_end && start <= HEAD_FALLBACK_CHARS =>
+                        {
+                            d.text.clone()
+                        }
+                        // Начало описательной части не размечено (нет «УСТАНОВИЛ:»), а
+                        // резолютив далеко: шапкой считаются первые HEAD_FALLBACK_CHARS
+                        // символов, текст до резолютива — пропуск. Иначе «шапкой» стал бы
+                        // весь текст до резолютива, и потолок ответа срезал бы резолютив.
+                        (Some(op), Some(start)) if start <= d.parts.head_end => {
+                            let (h, _) = slice_chars(&d.text, 0, HEAD_FALLBACK_CHARS);
+                            gap = Some(TextGap {
+                                start: HEAD_FALLBACK_CHARS,
+                                end: start,
+                            });
+                            notes.push(format!(
+                                "начало описательной части не размечено: шапкой считаются первые {HEAD_FALLBACK_CHARS} символов."
+                            ));
+                            format!("{h}{GAP}{op}")
+                        }
                         (Some(op), start) => {
                             gap = start.map(|end| TextGap {
                                 start: d.parts.head_end,

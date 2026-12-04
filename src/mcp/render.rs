@@ -734,8 +734,13 @@ impl Render for DecisionOutput {
                         group_digits(self.char_count as u64)
                     );
                 } else {
+                    // Где в акте кончается показанное: с пропуском — за ним.
+                    let end = shown_ranges(self.offset, kept_len, self.gap)
+                        .last()
+                        .map_or(end, |r| r.1);
+                    self.next_offset = (end < self.char_count).then_some(end);
                     self.notes[note] = format!(
-                        "ответ усечён: показано {} из {} символов этой части текста; остальное — view=full с offset и max_chars.",
+                        "ответ усечён: показано {} из {} символов этой части текста; продолжение — view=full, offset={end}.",
                         group_digits(kept_len as u64),
                         group_digits(total_len as u64)
                     );
