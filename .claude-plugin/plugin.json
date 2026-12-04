@@ -1,0 +1,67 @@
+{
+  "name": "sudact",
+  "displayName": "СудАкт",
+  "version": "0.1.0",
+  "description": "Поиск судебной практики нижестоящих судов РФ на sudact.ru: поиск и чтение актов с открытыми ссылками, акты по номеру дела, выгрузка, честные выборки для подсчётов и поиск редких решений; скилл sudact-stats. Сервер работает на вашем компьютере.",
+  "author": {
+    "name": "Ian Strigov",
+    "url": "https://github.com/strigov"
+  },
+  "homepage": "https://github.com/strigov/sudact-mcp-rs",
+  "repository": "https://github.com/strigov/sudact-mcp-rs",
+  "license": "MIT",
+  "keywords": [
+    "legal",
+    "russian-law",
+    "court-practice",
+    "sudact",
+    "mcp"
+  ],
+  "network": {
+    "hosts": [
+      "sudact.ru",
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com"
+    ]
+  },
+  "mcpServers": {
+    "sudact": {
+      "command": "sh",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/launch"
+      ],
+      "env": {
+        "SUDACT_PROFILE": "${user_config.profile}",
+        "SUDACT_LOCAL_HTTP": "${user_config.local_http}",
+        "SUDACT_PUBLIC_URL": "${user_config.public_url}"
+      }
+    }
+  },
+  "userConfig": {
+    "profile": {
+      "type": "string",
+      "title": "Профиль совместной работы",
+      "description": "none — сервер один; casuslegal — рядом подключён CasusLegal; consultant — рядом КонсультантПлюс.",
+      "options": [
+        "none",
+        "casuslegal",
+        "consultant"
+      ],
+      "default": "none"
+    },
+    "local_http": {
+      "type": "boolean",
+      "title": "Доступ из веб-версии, телефона и ChatGPT",
+      "description": "Вместе с Claude Code поднять HTTP на 127.0.0.1:8787 для вашего туннеля. По умолчанию выключено; ссылку для коннектора покажет sudact_status. Подробности — docs/tunnel.md.",
+      "default": false
+    },
+    "public_url": {
+      "type": "string",
+      "title": "Публичный адрес туннеля",
+      "description": "Необязательно. https-адрес вашего туннеля; из него сервер соберёт ссылку для коннектора.",
+      "default": ""
+    }
+  },
+  "skills": "./assets/skills/"
+}

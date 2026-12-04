@@ -1,0 +1,202 @@
+#!/bin/sh
+# Запуск sudact-mcp-rs из плагина Claude Code (architecture.md, 12.4).
+#
+# Берёт version из .claude-plugin/plugin.json, при первом запуске скачивает
+# бинарник своей платформы из выпуска v<version>, сверяет SHA256SUMS, кладёт
+# в кэш и передаёт ему управление: exec sudact-mcp-rs serve "$@".
+#
+# По stdout идёт протокол MCP: скрипт пишет только в stderr.
+#
+# Переменные:
+#   SUDACT_BINARY            готовый бинарник; загрузка не нужна
+#   SUDACT_RELEASE_BASE_URL  другой адрес выпусков (для отладки и зеркал)
+#   CLAUDE_PLUGIN_DATA       каталог данных плагина; его даёт Claude Code
+#   XDG_CACHE_HOME           кэш, если каталога данных плагина нет
+#   SUDACT_DATA_DIR          каталог данных сервера; по умолчанию —
+#                            $CLAUDE_PLUGIN_DATA/data или каталог по правилам ОС
+
+set -eu
+
+say() { printf 'sudact: %s\n' "$*" >&2; }
+die() {
+    say "ошибка: $*"
+    exit 1
+}
+
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || die "не найден каталог скрипта"
+root=$(dirname -- "$here")
+
+# Пустые значения и неподставленные шаблоны клиента (${user_config.…})
+# приводит в порядок сам сервер (src/config.rs, sanitize_env).
+
+# Каталог данных (architecture.md, 7 и 12.4): без него хранилище в памяти, и
+# задание сбора выборки не переживёт закрытия клиента.
+if [ -z "${SUDACT_DATA_DIR:-}" ]; then
+    if [ -n "${CLAUDE_PLUGIN_DATA:-}" ]; then
+        SUDACT_DATA_DIR="$CLAUDE_PLUGIN_DATA/data"
+    else
+        case "$(uname -s)" in
+            Darwin) SUDACT_DATA_DIR="$HOME/Library/Application Support/sudact-mcp-rs" ;;
+            MINGW* | MSYS* | CYGWIN*) SUDACT_DATA_DIR="${LOCALAPPDATA:-$HOME/AppData/Local}/sudact-mcp-rs/data" ;;
+            *) SUDACT_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sudact-mcp-rs" ;;
+        esac
+    fi
+    export SUDACT_DATA_DIR
+fi
+
+if [ -n "${SUDACT_BINARY:-}" ]; then
+    [ -x "$SUDACT_BINARY" ] || die "SUDACT_BINARY=$SUDACT_BINARY: файл не найден или не исполняемый"
+    exec "$SUDACT_BINARY" serve "$@"
+fi
+
+manifest="$root/.claude-plugin/plugin.json"
+[ -r "$manifest" ] || die "не найден $manifest"
+version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$manifest" | head -n 1)
+case "$version" in
+    '' | *[!0-9A-Za-z.+-]*) die "в $manifest нет понятного поля version" ;;
+esac
+
+# Цель сборки.
+os=$(uname -s)
+arch=$(uname -m)
+case "$os" in
+    Linux)
+        case "$arch" in
+            x86_64 | amd64) target=x86_64-unknown-linux-musl ;;
+            aarch64 | arm64) target=aarch64-unknown-linux-musl ;;
+            *) die "Linux $arch не поддерживается; соберите бинарник сами и укажите его в SUDACT_BINARY" ;;
+        esac
+        ;;
+    Darwin)
+        # Под Rosetta uname -m показывает x86_64; родная сборка быстрее.
+        if [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+            arch=arm64
+        fi
+        case "$arch" in
+            arm64 | aarch64) target=aarch64-apple-darwin ;;
+            x86_64) target=x86_64-apple-darwin ;;
+            *) die "macOS $arch не поддерживается" ;;
+        esac
+        ;;
+    MINGW* | MSYS* | CYGWIN*)
+        # sh из Git for Windows: загрузку делает launch.ps1. Путь к бинарнику
+        # считаем здесь по тем же правилам, а не читаем из stdout PowerShell:
+        # Windows PowerShell 5.1 печатает в кодовой странице консоли (866/1251),
+        # и кириллица в имени пользователя превращается в негодные для sh байты.
+        if [ -n "${CLAUDE_PLUGIN_DATA:-}" ]; then
+            win_root="$CLAUDE_PLUGIN_DATA/bin"
+        elif [ -n "${LOCALAPPDATA:-}" ]; then
+            win_root="$LOCALAPPDATA/sudact-mcp-rs/cache/bin"
+        else
+            die "не заданы ни CLAUDE_PLUGIN_DATA, ни LOCALAPPDATA"
+        fi
+        if command -v cygpath >/dev/null 2>&1; then win_root=$(cygpath -u "$win_root"); fi
+        exe="$win_root/$version/x86_64-pc-windows-msvc/sudact-mcp-rs.exe"
+        if [ ! -f "$exe" ]; then
+            command -v powershell.exe >/dev/null 2>&1 || die "нет powershell.exe"
+            ps1="$here/launch.ps1"
+            if command -v cygpath >/dev/null 2>&1; then ps1=$(cygpath -w "$ps1"); fi
+            # stdout launch.ps1 (путь в кодовой странице консоли) не нужен.
+            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$ps1" </dev/null >/dev/null ||
+                die "launch.ps1 не подготовил бинарник"
+            [ -f "$exe" ] || die "launch.ps1 завершился, а бинарника нет: $exe"
+        fi
+        exec "$exe" serve "$@"
+        ;;
+    *) die "ОС $os не поддерживается; укажите готовый бинарник в SUDACT_BINARY" ;;
+esac
+
+# Кэш: каталог данных плагина переживает обновления плагина и удаляется вместе с ним.
+if [ -n "${CLAUDE_PLUGIN_DATA:-}" ]; then
+    cache_root="$CLAUDE_PLUGIN_DATA/bin"
+else
+    [ -n "${HOME:-}" ] || [ -n "${XDG_CACHE_HOME:-}" ] || die "не заданы ни HOME, ни XDG_CACHE_HOME"
+    cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/sudact-mcp-rs/bin"
+fi
+bin_dir="$cache_root/$version/$target"
+bin="$bin_dir/sudact-mcp-rs"
+
+# Прежние версии не удаляем сразу: каталог данных плагина общий для всех версий,
+# а открытые сессии работают на старой версии плагина до перезапуска и при
+# переподключении снова запускают её бинарник. Каждый запуск обновляет время
+# изменения каталога своей версии; удаляются каталоги других версий, которыми
+# не пользовались дольше keep_days дней. Временные каталоги (.tmp.*) glob не берёт.
+keep_days=7
+cleanup_old_versions() {
+    for old in "$cache_root"/*; do
+        [ -d "$old" ] || continue
+        [ "$old" = "$cache_root/$version" ] && continue
+        if [ -n "$(find "$old" -prune -mtime +"$keep_days" 2>/dev/null)" ]; then
+            rm -rf "$old" 2>/dev/null || true
+        fi
+    done
+}
+
+if [ -x "$bin" ]; then
+    touch "$cache_root/$version" 2>/dev/null || true
+    cleanup_old_versions
+    exec "$bin" serve "$@"
+fi
+
+# Загрузка.
+name="sudact-mcp-rs-$version-$target"
+archive="$name.tar.gz"
+base="${SUDACT_RELEASE_BASE_URL:-https://github.com/strigov/sudact-mcp-rs/releases/download/v$version}"
+
+if command -v curl >/dev/null 2>&1; then
+    fetch() { curl -fsSL --retry 3 --connect-timeout 20 -o "$2" "$1"; }
+elif command -v wget >/dev/null 2>&1; then
+    fetch() { wget -q -T 20 -t 3 -O "$2" "$1"; }
+else
+    die "для загрузки нужен curl или wget; либо скачайте $archive вручную и укажите бинарник в SUDACT_BINARY"
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | awk '{print $1}'; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
+elif command -v openssl >/dev/null 2>&1; then
+    sha256() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
+else
+    die "нечем посчитать SHA-256: нужен sha256sum, shasum или openssl"
+fi
+
+mkdir -p "$cache_root" || die "не удалось создать $cache_root"
+tmp=$(mktemp -d "$cache_root/.tmp.XXXXXX" 2>/dev/null) || {
+    tmp="$cache_root/.tmp.$$"
+    mkdir "$tmp" || die "не удалось создать временный каталог в $cache_root"
+}
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+say "первый запуск версии $version: загружаю $archive"
+fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" ||
+    die "не удалось скачать $base/SHA256SUMS: нет сети или выпуска v$version ещё нет"
+fetch "$base/$archive" "$tmp/$archive" ||
+    die "не удалось скачать $base/$archive: нет сети или в выпуске v$version нет сборки для $target"
+
+expected=$(awk -v f="$archive" '$2 == f || $2 == "*" f {print $1; exit}' "$tmp/SHA256SUMS")
+[ -n "$expected" ] || die "в SHA256SUMS выпуска v$version нет строки для $archive"
+actual=$(sha256 "$tmp/$archive")
+if [ "$actual" != "$expected" ]; then
+    die "контрольная сумма $archive не сошлась (ожидалась $expected, получена $actual); файл не установлен"
+fi
+
+mkdir "$tmp/x"
+tar -xzf "$tmp/$archive" -C "$tmp/x" || die "не удалось распаковать $archive"
+staged="$tmp/x/$name/sudact-mcp-rs"
+[ -f "$staged" ] || die "в $archive нет $name/sudact-mcp-rs"
+chmod 755 "$staged"
+
+# Переименование внутри одной файловой системы атомарно: соседний запуск
+# увидит либо старое состояние, либо готовый файл.
+mkdir -p "$bin_dir" || die "не удалось создать $bin_dir"
+mv -f "$staged" "$bin" || die "не удалось положить бинарник в $bin_dir"
+rm -rf "$tmp"
+trap - EXIT HUP INT TERM
+say "установлен $bin"
+
+touch "$cache_root/$version" 2>/dev/null || true
+cleanup_old_versions
+
+exec "$bin" serve "$@"

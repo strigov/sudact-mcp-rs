@@ -1,12 +1,22 @@
-# Выпуск по тегу v*: статический бинарник x86_64-unknown-linux-musl (SQLite
-# встроен, TLS — rustls) и файл контрольной суммы. Рецепт статической сборки
-# проверен 1 декабря 2026 (docs/operations.md, «Сборка и выпуск»).
+# Выпуск по тегу v* (architecture.md, 15): бинарники под пять целей, пакет
+# .mcpb для Claude Desktop, архив скилла, контрольные суммы.
 #
 #   git tag v0.2.0 && git push origin v0.2.0
 #
-# Файлы выпуска (имена постоянные, deploy/deploy.sh с RELEASE=… берёт их же):
-#   sudact-mcp-rs-x86_64-unknown-linux-musl
-#   sudact-mcp-rs-x86_64-unknown-linux-musl.sha256
+# Файлы выпуска — договор с потребителями, имена не менять:
+#   sudact-mcp-rs-x86_64-unknown-linux-musl(.sha256)  голый бинарник для VPS:
+#       deploy/deploy.sh с RELEASE=… берёт эти имена
+#   sudact-mcp-rs-<версия>-<цель>.tar.gz (.zip у Windows)  внутри каталог
+#       с тем же именем: бинарник, LICENSE, README.md; их качают
+#       scripts/launch и scripts/launch.ps1 (плагин Claude Code) и
+#       packaging/mcpb/build.sh
+#   sudact-mcp-rs-<версия>.mcpb                 пакет для Claude Desktop
+#   sudact-stats-skill-<версия>.zip             скилл для загрузки в Claude
+#   SHA256SUMS                                  «<хэш>  <имя>» для всех архивов
+#
+# Порядок выпуска: тег → этот workflow публикует выпуск → поднять version в
+# .claude-plugin/plugin.json до версии выпуска → запись в маркетплейсе
+# strigov-cc-plugins подхватит её (architecture.md, 12.4).
 name: release
 
 on:
@@ -23,75 +33,208 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.97.0"
-  TARGET: x86_64-unknown-linux-musl
-  ASSET: sudact-mcp-rs-x86_64-unknown-linux-musl
 
 jobs:
-  release:
-    name: musl-сборка и выпуск
+  version:
+    name: Тег и версия
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: write # создание выпуска и загрузка файлов
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v5.0.0
         with:
           persist-credentials: false
-
-      - name: Rust ${{ env.RUST_TOOLCHAIN }} и цель ${{ env.TARGET }}
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
-          rustup default "$RUST_TOOLCHAIN"
-
-      - name: Тег совпадает с версией в Cargo.toml
+      - id: v
         run: |
           version="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "sudact-mcp-rs") | .version')"
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
             echo "::error::тег ${GITHUB_REF_NAME} не совпадает с версией ${version} в Cargo.toml"
             exit 1
           fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Сборка ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl: SQLite встроен, TLS — rustls; бинарник запускается на любом Linux.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            musl: true
+            test: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            musl: true
+          - target: aarch64-apple-darwin
+            os: macos-15
+          # Собирается на arm64; запуск под Rosetta на раннере не гарантирован.
+          - target: x86_64-apple-darwin
+            os: macos-15
+            no_smoke: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+            exe: .exe
+            # Статический CRT: на чистой Windows может не быть VC++ Redistributable.
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      NAME: sudact-mcp-rs-${{ needs.version.outputs.version }}-${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }} и цель ${{ matrix.target }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
 
       # musl-gcc нужен сборочным сценариям крейтов с кодом на C: libsqlite3-sys
       # (bundled) и aws-lc-sys (rustls). cc выбирает его для цели musl сам.
       - name: musl-tools
+        if: matrix.musl
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
       - uses: Swatinem/rust-cache@v2.7.8
         with:
-          key: ${{ env.TARGET }}
+          key: ${{ matrix.target }}
 
       - name: cargo test
+        if: matrix.test
         run: cargo test --locked
 
-      - name: cargo build --target ${{ env.TARGET }}
+      - name: cargo build --target ${{ matrix.target }}
         run: cargo build --release --locked --target "$TARGET"
 
-      - name: Статическая компоновка, strip, контрольная сумма
+      - name: Статическая компоновка (musl)
+        if: matrix.musl
         run: |
           bin="target/${TARGET}/release/sudact-mcp-rs"
           file "$bin"
-          # Ни загрузчика, ни разделяемых библиотек: бинарник запускается на любом Linux x86-64.
+          # Ни загрузчика, ни разделяемых библиотек.
           file -b "$bin" | grep -Eq 'static(-pie)? linked'
           if readelf -l "$bin" | grep -q INTERP; then
             echo "::error::в бинарнике есть PT_INTERP — сборка не статическая"
             exit 1
           fi
           strip "$bin"
-          "$bin" --version
-          mkdir -p dist
-          cp "$bin" "dist/${ASSET}"
+
+      - name: Подпись ad-hoc (macOS)
+        # Без подписи бинарник arm64 не запускается. Подпись Developer ID и
+        # нотаризация — отдельный вопрос (research.md, вопрос 14).
+        if: runner.os == 'macOS'
+        run: codesign --force --sign - "target/$TARGET/release/sudact-mcp-rs"
+
+      - name: Проверка запуска
+        if: ${{ !matrix.no_smoke }}
+        run: '"target/$TARGET/release/sudact-mcp-rs$EXE" --version'
+
+      - name: Архив
+        env:
+          COPYFILE_DISABLE: 1
+        run: |
+          mkdir -p "dist/$NAME"
+          cp "target/$TARGET/release/sudact-mcp-rs$EXE" LICENSE README.md "dist/$NAME/"
           cd dist
-          sha256sum "${ASSET}" > "${ASSET}.sha256"
-          cat "${ASSET}.sha256"
+          if [ -n "$EXE" ]; then
+            7z a -tzip -bso0 "$NAME.zip" "$NAME"
+          else
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+          rm -rf "$NAME"
+
+      - name: Голый бинарник для VPS (deploy/deploy.sh)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          asset="sudact-mcp-rs-${TARGET}"
+          cp "target/${TARGET}/release/sudact-mcp-rs" "dist/${asset}"
+          (cd dist && sha256sum "${asset}" > "${asset}.sha256" && cat "${asset}.sha256")
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  package:
+    name: .mcpb, скилл, SHA256SUMS, выпуск
+    needs: [version, build]
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write # создание выпуска и загрузка файлов
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5.0.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+
+      - name: Пакет .mcpb
+        run: sh packaging/mcpb/build.sh dist "dist/sudact-mcp-rs-$VERSION.mcpb"
+
+      - name: Архив скилла
+        run: |
+          test -f assets/skills/sudact-stats/SKILL.md
+          (cd assets/skills && zip -q -X -r "../../dist/sudact-stats-skill-$VERSION.zip" sudact-stats)
+
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          shasum -a 256 -- *.tar.gz *.zip *.mcpb > SHA256SUMS
+          cat SHA256SUMS
           ls -l
+
+      - name: Скрипт плагина на собранных архивах
+        # Проверяет договор об именах: scripts/launch скачивает, сверяет и
+        # запускает бинарник. plugin.json к этому моменту ещё прежний (его
+        # поднимают после публикации), поэтому скрипт запускается из копии
+        # плагина с версией выпуска.
+        run: |
+          plugin="$RUNNER_TEMP/plugin"
+          mkdir -p "$plugin/.claude-plugin"
+          cp -R scripts "$plugin/"
+          sed "s/^  \"version\": \"[^\"]*\"/  \"version\": \"$VERSION\"/" .claude-plugin/plugin.json > "$plugin/.claude-plugin/plugin.json"
+          python3 -m http.server 18765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
+          server=$!
+          sleep 2
+          SUDACT_RELEASE_BASE_URL=http://127.0.0.1:18765 CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/plugin-data" \
+            sh "$plugin/scripts/launch" --help </dev/null >/dev/null
+          kill "$server"
 
       - name: Выпуск на GitHub
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=("dist/${ASSET}" "dist/${ASSET}.sha256")
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          - Claude Code: плагин \`sudact@strigov-cc-plugins\`, бинарник скачивается сам (docs/install.md).
+          - Claude Desktop (macOS, Windows): \`sudact-mcp-rs-$VERSION.mcpb\`.
+          - VPS: \`sudact-mcp-rs-x86_64-unknown-linux-musl\` и \`deploy/deploy.sh\` (docs/operations.md).
+          - Вручную: архив своей платформы; контрольные суммы — \`SHA256SUMS\`.
+          - Скилл для загрузки в настройках Claude: \`sudact-stats-skill-$VERSION.zip\`.
+
+          После публикации: поднять \`version\` в \`.claude-plugin/plugin.json\` до \`$VERSION\`.
+          EOF
+          files=(dist/*.tar.gz dist/*.zip dist/*.mcpb dist/SHA256SUMS
+                 dist/sudact-mcp-rs-x86_64-unknown-linux-musl dist/sudact-mcp-rs-x86_64-unknown-linux-musl.sha256)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Повторный запуск: заменить файлы у существующего выпуска.
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
@@ -101,6 +244,7 @@ jobs:
             gh release create "$GITHUB_REF_NAME" "${files[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "$GITHUB_REF_NAME" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
               --generate-notes \
               --verify-tag \
               "${flags[@]}"
