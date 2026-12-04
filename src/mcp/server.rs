@@ -75,6 +75,10 @@ pub struct McpConfig {
     /// (`--structured-output`). По умолчанию выключено: клиент, получив
     /// `structuredContent`, отдаёт модели JSON вместо компактного текста.
     pub structured_output: bool,
+    /// Ссылка для коннектора в локальном HTTP-режиме (`--local-http`):
+    /// `sudact_status` показывает её, чтобы пользователь вставил её в claude.ai
+    /// или ChatGPT (architecture.md, 12.5).
+    pub connector_url: Option<String>,
 }
 
 impl Default for McpConfig {
@@ -84,6 +88,7 @@ impl Default for McpConfig {
             tools: vec![ToolGroup::Core, ToolGroup::Stats, ToolGroup::Service],
             instructions_override: None,
             structured_output: false,
+            connector_url: None,
         }
     }
 }
@@ -143,6 +148,7 @@ impl SudactMcp {
                     progress_interval: PROGRESS_INTERVAL,
                     max_chars: MAX_RESPONSE_CHARS,
                     structured: cfg.structured_output,
+                    connector_url: cfg.connector_url.clone(),
                 },
                 tools,
                 info,

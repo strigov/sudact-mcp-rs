@@ -124,6 +124,100 @@ pub enum Command {
     Export(ExportArgs),
     /// Напечатать SHA-256 токена для SUDACT_TOKEN_HASHES (токен — аргументом или из stdin).
     HashToken(HashTokenArgs),
+    /// Напечатать ссылку для коннектора в локальном HTTP-режиме (`--local-http`):
+    /// её вставляют в настройки claude.ai или ChatGPT. Секрет — из каталога данных.
+    ShareUrl(ShareUrlArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ShareUrlArgs {
+    /// Адрес туннеля (https://…). Без него — адрес на этом компьютере.
+    #[arg(long, env = "SUDACT_PUBLIC_URL")]
+    pub public_url: Option<String>,
+    /// Адрес HTTP-режима.
+    #[arg(long, env = "SUDACT_LISTEN", default_value = "127.0.0.1:8787")]
+    pub listen: SocketAddr,
+    /// Секрет пути, если он задан явно, а не создан сервером.
+    #[arg(long, env = "SUDACT_SECRET_PATH", hide_env_values = true)]
+    pub secret_path: Option<String>,
+}
+
+/// Переменные окружения сервера, которые могут прийти из форм настроек
+/// клиентов (`.mcpb`, плагин Claude Code) и которые [`sanitize_env`] приводит
+/// в порядок до разбора.
+pub const FORM_ENV_VARS: &[&str] = &[
+    "SUDACT_DATA_DIR",
+    "SUDACT_EXPORT_DIR",
+    "SUDACT_PROFILE",
+    "SUDACT_LOCAL_HTTP",
+    "SUDACT_PUBLIC_URL",
+    "SUDACT_LISTEN",
+    "SUDACT_UPSTREAM_PROXY",
+    "SUDACT_TOOLS",
+    "SUDACT_LOG_FORMAT",
+];
+
+/// Значение считается отсутствующим: пустое, из пробелов или неподставленный
+/// шаблон клиента (`${user_config.…}`).
+pub fn is_blank_env(v: &str) -> bool {
+    let v = v.trim();
+    v.is_empty() || (v.starts_with("${") && v.ends_with('}'))
+}
+
+/// Что сделать с переменной окружения перед разбором.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvFix {
+    /// Оставить как есть.
+    Keep,
+    /// Убрать: действует значение по умолчанию. С предупреждением, если есть.
+    Remove(Option<String>),
+    /// Заменить приведённым значением.
+    Set(String),
+}
+
+/// Решение по одной переменной: пустое значение и неподставленный шаблон
+/// убираются, пробелы по краям срезаются. Неизвестный профиль из свободного
+/// поля формы — предупреждение и профиль `none`, а не отказ запуска: иначе
+/// клиент покажет лишь «сервер не запустился».
+pub fn fix_env_value(name: &str, v: &str) -> EnvFix {
+    if is_blank_env(v) {
+        return EnvFix::Remove(None);
+    }
+    let t = v.trim();
+    if name == "SUDACT_PROFILE" && ProfileArg::from_str(t, true).is_err() {
+        return EnvFix::Remove(Some(format!(
+            "SUDACT_PROFILE: неизвестный профиль «{t}», беру none (допустимо: none, casuslegal, consultant)"
+        )));
+    }
+    if t == v {
+        EnvFix::Keep
+    } else {
+        EnvFix::Set(t.to_string())
+    }
+}
+
+/// Приводит в порядок переменные из [`FORM_ENV_VARS`] ([`fix_env_value`]).
+/// Возвращает предупреждения для журнала: он к этому моменту ещё не настроен.
+///
+/// Вызывать только в начале `main`, до запуска других потоков.
+pub fn sanitize_env() -> Vec<String> {
+    let mut warnings = Vec::new();
+    for name in FORM_ENV_VARS {
+        let Some(v) = std::env::var_os(name) else {
+            continue;
+        };
+        match fix_env_value(name, &v.to_string_lossy()) {
+            EnvFix::Keep => {}
+            // SAFETY (оба вызова): функция вызывается из `main` до создания
+            // других потоков, окружение никто не читает одновременно.
+            EnvFix::Remove(w) => {
+                unsafe { std::env::remove_var(name) };
+                warnings.extend(w);
+            }
+            EnvFix::Set(s) => unsafe { std::env::set_var(name, s) },
+        }
+    }
+    warnings
 }
 
 #[derive(Debug, Clone, Args)]
@@ -143,7 +237,15 @@ pub struct ServeArgs {
     )]
     pub public_hosts: Vec<String>,
 
-    #[arg(long, env = "SUDACT_PROFILE", value_enum, default_value_t = ProfileArg::None)]
+    /// Профиль совместной работы. Регистр не важен: значение приходит и из
+    /// форм настроек клиентов (`.mcpb`, плагин Claude Code).
+    #[arg(
+        long,
+        env = "SUDACT_PROFILE",
+        value_enum,
+        ignore_case = true,
+        default_value_t = ProfileArg::None
+    )]
     pub profile: ProfileArg,
 
     /// Группы инструментов.
@@ -172,6 +274,12 @@ pub struct ServeArgs {
     #[arg(long, env = "SUDACT_SECRET_PATH", hide_env_values = true)]
     pub secret_path: Option<String>,
 
+    /// Локальный HTTP-режим для туннеля (architecture.md, 12.5): HTTP только на
+    /// петлевом адресе, секрет пути создаётся сам и хранится в каталоге данных.
+    /// При `--transport stdio` HTTP поднимается в том же процессе, рядом со stdio.
+    #[arg(long, env = "SUDACT_LOCAL_HTTP")]
+    pub local_http: bool,
+
     /// Разрешить `/mcp` без токена. Только для локальной отладки на 127.0.0.1.
     #[arg(long)]
     pub insecure_no_auth: bool,
@@ -183,8 +291,9 @@ pub struct ServeArgs {
     #[arg(long, env = "SUDACT_EXPORT_DIR")]
     pub export_dir: Option<PathBuf>,
 
-    /// Внешний адрес сервера для ссылок на выгрузки (HTTP), например
-    /// https://mcp.example.ru. По умолчанию — https://<первый --public-host>.
+    /// Внешний адрес сервера, например https://mcp.example.ru или адрес туннеля:
+    /// для ссылок на выгрузки (HTTP) и ссылки коннектора (`--local-http`). Его имя
+    /// разрешено в `Host` и `Origin`. По умолчанию — https://<первый --public-host>.
     #[arg(long, env = "SUDACT_PUBLIC_URL")]
     pub public_url: Option<String>,
 
@@ -435,5 +544,64 @@ mod tests {
             })
             .expect("переменная окружения флага");
         assert_eq!(arg, "SUDACT_STRUCTURED_OUTPUT");
+    }
+
+    /// Значения из форм настроек клиентов: пустые и неподставленные убираются,
+    /// пробелы срезаются, неизвестный профиль — предупреждение, а не отказ.
+    #[test]
+    fn form_env_values() {
+        assert!(is_blank_env(""));
+        assert!(is_blank_env("  "));
+        assert!(is_blank_env("${user_config.public_url}"));
+        assert!(!is_blank_env("https://x.example"));
+        assert_eq!(fix_env_value("SUDACT_PROFILE", ""), EnvFix::Remove(None));
+        assert_eq!(fix_env_value("SUDACT_PROFILE", "none"), EnvFix::Keep);
+        assert_eq!(fix_env_value("SUDACT_PROFILE", "CasusLegal"), EnvFix::Keep);
+        assert_eq!(
+            fix_env_value("SUDACT_PROFILE", " consultant "),
+            EnvFix::Set("consultant".into())
+        );
+        match fix_env_value("SUDACT_PROFILE", "Касус") {
+            EnvFix::Remove(Some(w)) => assert!(w.contains("беру none"), "{w}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fix_env_value("SUDACT_DATA_DIR", "/Data"), EnvFix::Keep);
+        assert_eq!(
+            fix_env_value("SUDACT_DATA_DIR", " /Data "),
+            EnvFix::Set("/Data".into())
+        );
+    }
+
+    /// Профиль — без учёта регистра; `--local-http` и `share-url` разбираются.
+    #[test]
+    fn local_install_args() {
+        match Cli::try_parse_from(["sudact-mcp-rs", "serve", "--profile", "CasusLegal"])
+            .unwrap()
+            .command
+        {
+            Command::Serve(s) => assert_eq!(s.profile, ProfileArg::Casuslegal),
+            other => panic!("{other:?}"),
+        }
+        match Cli::try_parse_from(["sudact-mcp-rs", "serve", "--local-http"])
+            .unwrap()
+            .command
+        {
+            Command::Serve(s) => assert!(s.local_http),
+            other => panic!("{other:?}"),
+        }
+        match Cli::try_parse_from([
+            "sudact-mcp-rs",
+            "share-url",
+            "--public-url",
+            "https://t.example",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::ShareUrl(a) => {
+                assert_eq!(a.public_url.as_deref(), Some("https://t.example"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! Команды командной строки: `serve`, `search`, `get`, `export`,
-//! `build-dicts`, `capture-fixtures`, `doctor`, `jobs`, `hash-token`.
+//! `build-dicts`, `capture-fixtures`, `doctor`, `jobs`, `hash-token`, `share-url`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -42,6 +42,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Jobs(a) => jobs(&cli.global, a).await,
         Command::Export(a) => export(&cli.global, a).await,
         Command::HashToken(a) => hash_token(a),
+        Command::ShareUrl(a) => share_url(&cli.global, a),
     }
 }
 
@@ -122,8 +123,80 @@ fn export_config(g: &crate::config::GlobalArgs, a: &ServeArgs) -> anyhow::Result
     })
 }
 
+/// Секрет пути локального HTTP-режима: явный `--secret-path` или созданный
+/// в каталоге данных (architecture.md, 12.5).
+fn local_secret(g: &crate::config::GlobalArgs, explicit: Option<&str>) -> anyhow::Result<String> {
+    if let Some(s) = explicit {
+        http::validate_secret(s).map_err(anyhow::Error::msg)?;
+        return Ok(s.trim().to_string());
+    }
+    match &g.data_dir {
+        Some(d) => http::local::load_or_create_secret(d)
+            .with_context(|| format!("секрет локального HTTP-режима в {}", d.display())),
+        None => {
+            tracing::warn!(
+                "не задан --data-dir: секрет пути новый при каждом запуске, ссылку коннектора придётся менять"
+            );
+            Ok(crate::export::random_hex(32)?)
+        }
+    }
+}
+
+/// Имена, разрешённые в `Host` и `Origin`: `--public-host` и имя из `--public-url`.
+fn allowed_public_hosts(a: &ServeArgs) -> Vec<String> {
+    let mut hosts = a.public_hosts.clone();
+    if let Some(h) = a
+        .public_url
+        .as_deref()
+        .and_then(http::local::public_url_host)
+        && !hosts.iter().any(|x| x.trim().eq_ignore_ascii_case(&h))
+    {
+        hosts.push(h);
+    }
+    hosts
+}
+
+/// Проверка готовности для `/readyz`: хранилище и источник.
+fn ready_fn(app: &App) -> http::ReadyFn {
+    let store = app.store.clone();
+    let client = app.client.clone();
+    Arc::new(move || {
+        let store = store.clone();
+        let client = client.clone();
+        Box::pin(async move {
+            let st = store.stats().await;
+            let up = serde_json::to_value(client.status()).unwrap_or_default();
+            match st {
+                Ok(s) => ReadyReport {
+                    ready: true,
+                    details: serde_json::json!({ "store": s, "upstream": up }),
+                },
+                Err(e) => ReadyReport {
+                    ready: false,
+                    details: serde_json::json!({ "store_error": e.to_string(), "upstream": up }),
+                },
+            }
+        })
+    })
+}
+
 async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()> {
     let profile: Profile = profile_from_arg(a.profile);
+    // Локальный HTTP-режим: только петлевой адрес, секрет — из каталога данных.
+    let local_secret = if a.local_http {
+        if !a.listen.ip().is_loopback() {
+            bail!(
+                "--local-http слушает только петлевой адрес (127.0.0.1 или ::1), а задан {}; наружу сервер выводит туннель",
+                a.listen
+            );
+        }
+        Some(local_secret(g, a.secret_path.as_deref())?)
+    } else {
+        None
+    };
+    let connector_url = local_secret
+        .as_deref()
+        .map(|s| http::local::connector_url(a.public_url.as_deref(), a.listen, s));
     let export = export_config(g, &a)?;
     if let ExportConfig::Link(l) = &export
         && a.export_dir.is_none()
@@ -155,6 +228,7 @@ async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()
             tools: a.tools.clone(),
             instructions_override,
             structured_output: a.structured_output,
+            connector_url,
         },
     );
 
@@ -164,11 +238,34 @@ async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()
     match a.transport {
         Transport::Stdio => {
             tracing::info!("MCP по stdio");
+            // Локальный HTTP-режим рядом со stdio: тот же процесс, общие очередь
+            // и выключатель. Порт занят — stdio работает дальше без HTTP.
+            let http_task = local_secret.map(|secret| {
+                let cfg = HttpConfig {
+                    listen: a.listen,
+                    public_hosts: allowed_public_hosts(&a),
+                    bearer: BearerCheck::default(),
+                    secret_path: Some(secret),
+                    insecure_no_auth: false,
+                    exports: None,
+                };
+                let factory_mcp = mcp.clone();
+                let router =
+                    http::router(move || Ok(factory_mcp.clone()), &cfg, ready_fn(&app), ct.clone());
+                let ct = ct.clone();
+                tokio::spawn(async move {
+                    tracing::info!(listen = %cfg.listen, "локальный HTTP-режим для туннеля");
+                    if let Err(e) = http::serve(router, cfg.listen, ct).await {
+                        tracing::error!(error = %format!("{e:#}"), "локальный HTTP-режим не запустился; stdio работает");
+                    }
+                })
+            });
             // Сигнал остановки действует и во время рукопожатия. Чтение stdin
             // отменить нельзя; процесс не ждёт его при выходе (main.rs).
             let running = tokio::select! {
                 r = mcp.serve(rmcp::transport::stdio()) => r.context("сервер MCP не запустился")?,
                 _ = ct.cancelled() => {
+                    if let Some(t) = http_task { let _ = t.await; }
                     app.shutdown().await;
                     return Ok(());
                 }
@@ -177,59 +274,76 @@ async fn serve(g: &crate::config::GlobalArgs, a: ServeArgs) -> anyhow::Result<()
                 r = running.waiting() => { r?; }
                 _ = ct.cancelled() => {}
             }
+            // Клиент закрыл stdio — HTTP-режим уходит вместе с ним.
+            ct.cancel();
+            if let Some(t) = http_task {
+                let _ = t.await;
+            }
         }
         Transport::Http => {
             let hashes = http::parse_token_hashes(&a.token_hashes).map_err(anyhow::Error::msg)?;
-            if let Some(s) = &a.secret_path {
-                http::validate_secret(s).map_err(anyhow::Error::msg)?;
-            }
-            if hashes.is_empty() && a.secret_path.is_none() && !a.insecure_no_auth {
+            let secret_path = match local_secret {
+                Some(s) => Some(s),
+                None => {
+                    if let Some(s) = &a.secret_path {
+                        http::validate_secret(s).map_err(anyhow::Error::msg)?;
+                    }
+                    a.secret_path.clone()
+                }
+            };
+            if hashes.is_empty() && secret_path.is_none() && !a.insecure_no_auth {
                 bail!(
                     "не задан ни один вход: укажите SUDACT_TOKEN_HASHES и/или SUDACT_SECRET_PATH"
                 );
             }
-            if a.public_hosts.is_empty() {
+            let public_hosts = allowed_public_hosts(&a);
+            if public_hosts.is_empty() && !a.local_http {
                 tracing::warn!(
                     "не задан --public-host: за обратным прокси запросы с публичным Host получат 403"
                 );
             }
             let cfg = HttpConfig {
                 listen: a.listen,
-                public_hosts: a.public_hosts.clone(),
+                public_hosts,
                 bearer: BearerCheck::new(hashes),
-                secret_path: a.secret_path.clone(),
+                secret_path,
                 insecure_no_auth: a.insecure_no_auth,
                 exports: match &app.export {
                     ExportConfig::Link(l) => Some(l.clone()),
                     ExportConfig::Files { .. } => None,
                 },
             };
-            let store = app.store.clone();
-            let client = app.client.clone();
-            let ready: http::ReadyFn = Arc::new(move || {
-                let store = store.clone();
-                let client = client.clone();
-                Box::pin(async move {
-                    let st = store.stats().await;
-                    let up = serde_json::to_value(client.status()).unwrap_or_default();
-                    match st {
-                        Ok(s) => ReadyReport {
-                            ready: true,
-                            details: serde_json::json!({ "store": s, "upstream": up }),
-                        },
-                        Err(e) => ReadyReport {
-                            ready: false,
-                            details: serde_json::json!({ "store_error": e.to_string(), "upstream": up }),
-                        },
-                    }
-                })
-            });
             let factory_mcp = mcp.clone();
-            let router = http::router(move || Ok(factory_mcp.clone()), &cfg, ready, ct.clone());
+            let router = http::router(
+                move || Ok(factory_mcp.clone()),
+                &cfg,
+                ready_fn(&app),
+                ct.clone(),
+            );
             http::serve(router, cfg.listen, ct.clone()).await?;
         }
     }
     app.shutdown().await;
+    Ok(())
+}
+
+/// `share-url`: ссылка для коннектора в локальном HTTP-режиме.
+fn share_url(g: &crate::config::GlobalArgs, a: crate::config::ShareUrlArgs) -> anyhow::Result<()> {
+    if a.secret_path.is_none() && g.data_dir.is_none() {
+        bail!(
+            "нужен каталог данных (--data-dir или SUDACT_DATA_DIR) — тот же, что у сервера: секрет лежит в нём"
+        );
+    }
+    let secret = local_secret(g, a.secret_path.as_deref())?;
+    println!(
+        "{}",
+        http::local::connector_url(a.public_url.as_deref(), a.listen, &secret)
+    );
+    if a.public_url.is_none() {
+        eprintln!(
+            "это адрес на этом компьютере; для claude.ai и ChatGPT укажите адрес туннеля: --public-url https://…"
+        );
+    }
     Ok(())
 }
 

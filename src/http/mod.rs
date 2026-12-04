@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod download;
+pub mod local;
 pub mod stream;
 
 use std::io;
