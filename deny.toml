@@ -1,0 +1,79 @@
+# Проверка зависимостей: cargo-deny (https://embarkstudios.github.io/cargo-deny/).
+# Запуск: cargo deny check            — всё;
+#         cargo deny check licenses bans sources — без сети (кроме crates.io);
+#         cargo deny check advisories — нужна база RustSec с GitHub.
+# В CI — .github/workflows/ci.yml; описание — docs/operations.md, «Сборка и выпуск».
+
+[graph]
+# Только платформы, под которые сервер реально собирается: VPS (gnu и статический
+# musl), а также локальный режим stdio на машинах пользователей Claude Code.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Исключения — только с номером RUSTSEC и причиной. Пересматриваются при каждом
+# обновлении зависимостей.
+ignore = [
+    # chrono объявлен несопровождаемым (уязвимости нет). Его тянут rmcp и schemars,
+    # так что замена в собственном коде (domain::dates) дерево не очистит.
+    # Вернуться, когда rmcp и schemars перейдут на jiff или time.
+    { id = "RUSTSEC-2026-0543", reason = "chrono не сопровождается, но уязвимости нет; приходит через rmcp и schemars" },
+]
+
+[licenses]
+# Набор выведен из дерева зависимостей (cargo metadata, 1 декабря 2026) и
+# ограничен разрешительными лицензиями. Новая лицензия в дереве роняет CI —
+# так и задумано: её нужно прочитать и добавить сюда осознанно.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # ring, aws-lc-sys, rustls-webpki, untrusted, scraper, ego-tree.
+    "ISC",
+    # subtle, brotli, alloc-no-stdlib, matchit, aws-lc-sys.
+    "BSD-3-Clause",
+    # ICU4X (idna → url): icu_*, zerovec, yoke, tinystr, litemap и др.
+    "Unicode-3.0",
+    # selectors, cssparser, dtoa-short (через scraper); слабый копилефт на
+    # уровне файла — допустим для бинарника, исходники этих крейтов не меняются.
+    "MPL-2.0",
+    # zlib-rs (flate2), foldhash.
+    "Zlib",
+]
+confidence-threshold = 0.9
+exceptions = []
+
+[licenses.private]
+# Собственный крейт (publish = false) тоже проверяется: он под MIT.
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = [
+    # Статическая сборка под musl держится на rustls; OpenSSL её ломает.
+    { crate = "openssl-sys", reason = "TLS только через rustls: статическая сборка под musl" },
+    { crate = "openssl", reason = "TLS только через rustls: статическая сборка под musl" },
+    { crate = "native-tls", reason = "TLS только через rustls: статическая сборка под musl" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

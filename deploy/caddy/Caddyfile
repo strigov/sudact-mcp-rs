@@ -1,0 +1,118 @@
+# Caddy перед sudact-mcp-rs: HTTPS, маршруты, ограничение секретного пути по
+# адресам облака Anthropic, открытые по токену ссылки выгрузок /x/.
+# Подробности — docs/operations.md, раздел «Caddy».
+#
+# Переменные окружения Caddy (systemctl edit caddy → [Service] Environment=…):
+#   SUDACT_DOMAIN         публичное имя сервера, например mcp.example.ru;
+#                         то же имя — в SUDACT_PUBLIC_HOSTS у sudact-mcp-rs;
+#   SUDACT_CLAUDE_RANGES  (необязательно) откуда пускать на /c/*; по умолчанию —
+#                         диапазоны Anthropic (только IPv4). При ретрансляторе
+#                         (operations.md, «Ретранслятор») — адрес ретранслятора.
+# Проверка: caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+#
+# Чего здесь намеренно нет:
+#   - перенаправлений между хостами (www → без www и т. п.): при них клиент
+#     теряет заголовок Authorization. HTTP → HTTPS на том же имени Caddy делает сам;
+#   - журнала доступа (`log`): в нём оказались бы адрес /c/<секрет>/mcp и токены
+#     ссылок выгрузок /x/<токен>/…, а сервер принципиально не ведёт журнала
+#     запросов. Журнал ошибок Caddy (journalctl
+#     -u caddy) при сбое приложения всё же пишет адрес запроса — его доступ
+#     ограничен root и группой adm, но после утечки журнала секрет меняют;
+#   - сжатия (`encode`): поток SSE должен уходить клиенту без задержки.
+{
+	servers {
+		timeouts {
+			# Тело и заголовки запроса приходят быстро; долгим бывает только ответ.
+			read_body 30s
+			read_header 10s
+			# write не задаётся: ответ потоком может идти минутами.
+			idle 5m
+		}
+	}
+
+	# Ограничение частоты требует сборки Caddy с модулем caddy-ratelimit
+	# (xcaddy build --with github.com/mholt/caddy-ratelimit). Со стандартной
+	# сборкой эти строки должны оставаться закомментированными.
+	# order rate_limit before basic_auth
+}
+
+# Общая часть: проксирование в приложение без буферизации.
+(sudact_upstream) {
+	reverse_proxy 127.0.0.1:8787 {
+		# Ответ потоком (SSE) отдаётся клиенту сразу, без накопления.
+		flush_interval -1
+		transport http {
+			dial_timeout 5s
+			# Ожидание ответа: диалоговый инструмент отвечает за 60 с, служебные
+			# сообщения потока идут каждые 15 с; запас — до пяти с половиной минут.
+			response_header_timeout 330s
+			read_timeout 330s
+			write_timeout 330s
+		}
+		# Заголовки запроса (Authorization, MCP-Protocol-Version, Mcp-Method,
+		# Mcp-Name) и Host передаются как есть: Caddy их не срезает и не меняет.
+		# Приложение сверяет Host с SUDACT_PUBLIC_HOSTS.
+	}
+}
+
+{$SUDACT_DOMAIN} {
+	# Запросы MCP — небольшие JSON; SDK сам режет тело на 4 МиБ.
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	# Ограничение частоты по адресу клиента (нужен модуль caddy-ratelimit, см. выше).
+	# Токены длинные, перебор и без него безнадёжен; это вторая линия защиты.
+	# rate_limit {
+	# 	zone per_client {
+	# 		key {remote_host}
+	# 		events 120
+	# 		window 1m
+	# 	}
+	# }
+
+	# Claude Code и другие клиенты с Bearer-токеном. Токен проверяет приложение.
+	handle /mcp {
+		import sudact_upstream
+	}
+
+	# claude.ai, Desktop и телефон: секретный путь, только из облака Anthropic.
+	# remote_ip — адрес самого соединения: Caddy стоит первым, X-Forwarded-For
+	# не учитывается.
+	@from_claude_cloud {
+		path /c/*
+		remote_ip {$SUDACT_CLAUDE_RANGES:160.79.104.0/21 153.61.208.0/20}
+	}
+	handle @from_claude_cloud {
+		import sudact_upstream
+	}
+	handle /c/* {
+		respond 403
+	}
+
+	# Выгрузки актов (sudact_export): ссылки https://ДОМЕН/x/<токен>/<файл>
+	# открывает человек в браузере, с любого адреса, поэтому ограничения по
+	# диапазонам Anthropic здесь нет. Секрет — токен в пути (32 случайных байта),
+	# его и срок жизни (SUDACT_EXPORT_TTL_HOURS) проверяет приложение. Журнала
+	# доступа нет и здесь: в нём оказался бы токен.
+	handle /x/* {
+		header {
+			X-Robots-Tag "noindex, nofollow"
+			Cache-Control "private, no-store"
+		}
+		import sudact_upstream
+	}
+
+	# /healthz и /readyz наружу не отдаются: проверяются с самого VPS по
+	# http://127.0.0.1:8787 (deploy/deploy.sh, docs/operations.md).
+	handle {
+		respond 404
+	}
+}

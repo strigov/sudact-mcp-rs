@@ -1,0 +1,396 @@
+//! `SudactSource` против подставного HTTP-сервера на 127.0.0.1: кэш страниц
+//! выдачи в памяти, кэш актов в SQLite с разбором текущей версией, капча,
+//! справочник судов, автодополнение. Разбор — настоящий (`parse`), ответы —
+//! эталонные страницы `tests/fixtures/sudact/2026-12-01/`.
+
+mod services_common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use services_common::{fixture, memory_store, token};
+use sudact_mcp::api::DecisionInput;
+use sudact_mcp::assets::Profile;
+use sudact_mcp::domain::{
+    Dicts, DocId, DocRef, PARSER_VERSION, Priority, SearchRequest, Section, SiteQuery,
+    UpstreamError,
+};
+use sudact_mcp::parse;
+use sudact_mcp::services::{Services, ServicesConfig, ServicesDeps, SudactSource};
+use sudact_mcp::store::Store;
+use sudact_mcp::upstream::{Interpreters, SudactClient, Upstream, UpstreamConfig};
+
+const DOC: &str = "T13cdsfA411P";
+
+#[derive(Clone)]
+struct Reply {
+    status: u16,
+    body: String,
+    content_type: &'static str,
+}
+
+impl Reply {
+    fn json(body: String) -> Reply {
+        Reply {
+            status: 200,
+            body,
+            content_type: "application/json",
+        }
+    }
+    fn html(body: String) -> Reply {
+        Reply {
+            status: 200,
+            body,
+            content_type: "text/html; charset=utf-8",
+        }
+    }
+    fn not_found() -> Reply {
+        Reply {
+            status: 404,
+            body: "<html><body>нет</body></html>".into(),
+            content_type: "text/html; charset=utf-8",
+        }
+    }
+}
+
+type Script = dyn Fn(&str) -> Reply + Send + Sync;
+
+#[derive(Clone)]
+struct Mock {
+    port: u16,
+    hits: Arc<Mutex<Vec<String>>>,
+}
+
+impl Mock {
+    async fn start(script: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Mock {
+        let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let script: Arc<Script> = Arc::new(script);
+        let h = hits.clone();
+        let app = Router::new().fallback(move |uri: Uri| {
+            let h = h.clone();
+            let script = script.clone();
+            async move {
+                let path = uri.path().to_string();
+                h.lock().unwrap().push(path.clone());
+                let r = script(&path);
+                let mut resp: Response =
+                    (StatusCode::from_u16(r.status).unwrap(), r.body).into_response();
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(r.content_type),
+                );
+                resp
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Mock { port, hits }
+    }
+
+    fn count(&self, path: &str) -> usize {
+        self.hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.as_str() == path)
+            .count()
+    }
+
+    fn total(&self) -> usize {
+        self.hits.lock().unwrap().len()
+    }
+}
+
+/// Сайт: выдача, страница акта, автодополнение; остальное — 404.
+fn site(path: &str) -> Reply {
+    match path {
+        "/regular/doc_ajax/" => Reply::json(fixture("doc_ajax_regular_results_page1.json")),
+        "/regular/doc/T13cdsfA411P/" => Reply::html(fixture("regular_doc_T13cdsfA411P.html")),
+        "/autocomplete/regular/lawchunkinfo/" => {
+            Reply::json(fixture("autocomplete_regular_lawchunkinfo_333_gk.json"))
+        }
+        _ => Reply::not_found(),
+    }
+}
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn client(mock: &Mock) -> SudactClient {
+    let cfg = UpstreamConfig {
+        base_url: format!("http://127.0.0.1:{}", mock.port),
+        rate_per_sec: 1000.0,
+        burst: 100,
+        page_pause: Duration::ZERO,
+        retries: 0,
+        retry_delays: vec![ms(5)],
+        request_timeout: ms(3000),
+        connect_timeout: ms(1000),
+        poll_initial: ms(10),
+        poll_max_wait: ms(1000),
+        daily_cap: 1000,
+        ..UpstreamConfig::default()
+    };
+    SudactClient::new(
+        cfg,
+        Interpreters {
+            ajax: parse::interpret_ajax,
+            sync: parse::interpret_sync,
+        },
+    )
+    .unwrap()
+}
+
+fn source(mock: &Mock, store: &Store) -> SudactSource {
+    SudactSource::new(client(mock), store.clone(), Duration::from_secs(30 * 60))
+}
+
+fn doc() -> DocRef {
+    DocRef::new(Section::Regular, DocId::parse(DOC).unwrap())
+}
+
+fn req() -> SearchRequest {
+    SearchRequest::new(
+        Section::Regular,
+        SiteQuery {
+            text: Some("снижение неустойки".into()),
+            ..Default::default()
+        },
+        1,
+    )
+}
+
+#[tokio::test]
+async fn page_cache_avoids_second_request_and_records_courts() {
+    let mock = Mock::start(site).await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    let a = src.search(&req(), Priority::Interactive).await.unwrap();
+    assert_eq!(a.cards.len(), 10);
+    assert_eq!(mock.count("/regular/doc_ajax/"), 1);
+    let b = src.search(&req(), Priority::Interactive).await.unwrap();
+    assert_eq!(a, b);
+    assert_eq!(
+        mock.count("/regular/doc_ajax/"),
+        1,
+        "вторая страница — из памяти"
+    );
+
+    // Другая страница того же поиска — новый запрос.
+    let mut r2 = req();
+    r2.page = 2;
+    src.search(&r2, Priority::Interactive).await.unwrap();
+    assert_eq!(mock.count("/regular/doc_ajax/"), 2);
+
+    // Суды из карточек попали в справочник (без идентификатора страницы суда).
+    let courts = store
+        .find_courts(Some(Section::Regular), "суд", 50)
+        .await
+        .unwrap();
+    assert!(!courts.is_empty());
+    assert!(courts.iter().all(|c| c.court_id.is_none()));
+}
+
+#[tokio::test]
+async fn errors_are_not_cached() {
+    let fail = Arc::new(Mutex::new(true));
+    let f = fail.clone();
+    let mock = Mock::start(move |path| {
+        if path == "/regular/doc_ajax/" && *f.lock().unwrap() {
+            Reply {
+                status: 503,
+                body: "ошибка".into(),
+                content_type: "text/html",
+            }
+        } else {
+            site(path)
+        }
+    })
+    .await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    let e = src.search(&req(), Priority::Interactive).await.unwrap_err();
+    assert!(matches!(e, UpstreamError::Unavailable { .. }), "{e:?}");
+    *fail.lock().unwrap() = false;
+    let p = src.search(&req(), Priority::Interactive).await.unwrap();
+    assert_eq!(p.cards.len(), 10);
+    assert_eq!(mock.count("/regular/doc_ajax/"), 2);
+}
+
+#[tokio::test]
+async fn decisions_are_cached_in_store() {
+    let mock = Mock::start(site).await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    assert!(src.decision_cached(&doc()).await.is_none());
+    let d1 = src.decision(&doc(), Priority::Interactive).await.unwrap();
+    assert_eq!(mock.count("/regular/doc/T13cdsfA411P/"), 1);
+    let d2 = src.decision(&doc(), Priority::Interactive).await.unwrap();
+    assert_eq!(d1, d2);
+    assert_eq!(
+        mock.count("/regular/doc/T13cdsfA411P/"),
+        1,
+        "второе чтение — из кэша"
+    );
+    assert_eq!(src.decision_cached(&doc()).await, Some(d1));
+    let cached = store.get_document(&doc()).await.unwrap().unwrap();
+    assert_eq!(cached.parser_version, PARSER_VERSION);
+
+    // Суд акта записан вместе с идентификатором его страницы.
+    let courts = store
+        .find_courts(Some(Section::Regular), "Московский районный", 10)
+        .await
+        .unwrap();
+    assert_eq!(courts.len(), 1);
+    assert_eq!(
+        courts[0].court_id.as_ref().map(|i| i.as_str()),
+        Some("I2RANpIcphUR")
+    );
+
+    // Нет страницы — NotFound, не пустой акт.
+    let other = DocRef::new(Section::Regular, DocId::parse("Missing0001").unwrap());
+    assert_eq!(
+        src.decision(&other, Priority::Interactive)
+            .await
+            .unwrap_err(),
+        UpstreamError::NotFound
+    );
+}
+
+#[tokio::test]
+async fn cached_html_is_reparsed_with_current_parser() {
+    let mock = Mock::start(site).await;
+    let store = memory_store();
+    // Сохранено старой версией разбора — разбирается текущей, без сайта.
+    store
+        .put_document(&doc(), &fixture("regular_doc_T13cdsfA411P.html"), 0)
+        .await
+        .unwrap();
+    let src = source(&mock, &store);
+    let d = src.decision(&doc(), Priority::Interactive).await.unwrap();
+    assert_eq!(d.parser_version, PARSER_VERSION);
+    assert_eq!(d.doc_id.as_str(), DOC);
+    assert_eq!(mock.total(), 0);
+
+    // Сохранённая страница больше не разбирается — акт перечитывается с сайта.
+    let store = memory_store();
+    store
+        .put_document(&doc(), "<html><body>не акт</body></html>", PARSER_VERSION)
+        .await
+        .unwrap();
+    let src = source(&mock, &store);
+    assert!(src.decision_cached(&doc()).await.is_none());
+    let d = src.decision(&doc(), Priority::Interactive).await.unwrap();
+    assert_eq!(d.doc_id.as_str(), DOC);
+    assert_eq!(mock.count("/regular/doc/T13cdsfA411P/"), 1);
+    assert!(src.decision_cached(&doc()).await.is_some());
+}
+
+const CAPTCHA: &str = "<html><head><title>Проверка</title></head><body>\
+    <form action=\"/defence/check_captcha/\" method=\"post\">\
+    <img src=\"/captcha/image.png\"><p>Введите код с картинки</p>\
+    <input name=\"captcha\"></form></body></html>";
+
+#[tokio::test]
+async fn captcha_on_document_page_blocks() {
+    let mock = Mock::start(|path| {
+        if path.starts_with("/regular/doc/") {
+            Reply::html(CAPTCHA.to_string())
+        } else {
+            site(path)
+        }
+    })
+    .await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    let e = src
+        .decision(&doc(), Priority::Interactive)
+        .await
+        .unwrap_err();
+    match e {
+        UpstreamError::Blocked { retry_after } => {
+            assert!(retry_after >= Duration::from_secs(60), "{retry_after:?}")
+        }
+        other => panic!("ожидалась блокировка: {other:?}"),
+    }
+    // Капча не сохранена в кэш, выключатель разомкнут: следующий вызов — без сайта.
+    assert!(store.get_document(&doc()).await.unwrap().is_none());
+    let before = mock.total();
+    let e = src
+        .decision(&doc(), Priority::Interactive)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, UpstreamError::Blocked { .. }), "{e:?}");
+    assert_eq!(mock.total(), before);
+}
+
+#[tokio::test]
+async fn article_variants_are_cached() {
+    let mock = Mock::start(site).await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    let v = src
+        .article_variants(Section::Regular, "333 ГК")
+        .await
+        .unwrap();
+    assert_eq!(
+        v,
+        vec!["Статья 333. Уменьшение неустойки(ГК РФ)".to_string()]
+    );
+    let again = src
+        .article_variants(Section::Regular, "  333   гк ")
+        .await
+        .unwrap();
+    assert_eq!(again, v);
+    assert_eq!(mock.count("/autocomplete/regular/lawchunkinfo/"), 1);
+}
+
+#[tokio::test]
+async fn services_report_from_cache_and_status() {
+    let mock = Mock::start(site).await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    let upstream: Arc<dyn Upstream> = Arc::new(src.clone());
+    let svc = Services::new(ServicesDeps {
+        cfg: ServicesConfig {
+            profile: Profile::None,
+            ..ServicesConfig::default()
+        },
+        upstream,
+        source: Some(src),
+        store,
+        dicts: Arc::new(Dicts::embedded().clone()),
+        jobs_summary: None,
+        job_rows: None,
+    });
+    let input = DecisionInput {
+        url_or_id: DOC.into(),
+        ..Default::default()
+    };
+    let first = svc.get_decision(input.clone(), token()).await.unwrap();
+    assert!(!first.from_cache);
+    assert_eq!(first.section, Section::Regular);
+    let second = svc.get_decision(input, token()).await.unwrap();
+    assert!(second.from_cache);
+    assert_eq!(mock.count("/regular/doc/T13cdsfA411P/"), 1);
+    // Ресурс акта — тем же путём: из кэша, без обращения к сайту.
+    let md = svc
+        .act_resource(Section::Regular, DocId::parse(DOC).unwrap(), token())
+        .await
+        .unwrap();
+    assert!(md.starts_with("---\ndoc_id: \"T13cdsfA411P\"\n"), "{md}");
+    assert_eq!(mock.count("/regular/doc/T13cdsfA411P/"), 1);
+
+    let st = svc.status().await.unwrap();
+    assert_eq!(st.search_path, "ajax");
+    assert!(st.upstream.is_object());
+    assert_eq!(st.upstream["requests"]["today"], 1);
+    assert_eq!(st.store["documents"], 1);
+}

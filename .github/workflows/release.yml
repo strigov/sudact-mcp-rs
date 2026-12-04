@@ -1,0 +1,107 @@
+# Выпуск по тегу v*: статический бинарник x86_64-unknown-linux-musl (SQLite
+# встроен, TLS — rustls) и файл контрольной суммы. Рецепт статической сборки
+# проверен 1 декабря 2026 (docs/operations.md, «Сборка и выпуск»).
+#
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# Файлы выпуска (имена постоянные, deploy/deploy.sh с RELEASE=… берёт их же):
+#   sudact-mcp-rs-x86_64-unknown-linux-musl
+#   sudact-mcp-rs-x86_64-unknown-linux-musl.sha256
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.97.0"
+  TARGET: x86_64-unknown-linux-musl
+  ASSET: sudact-mcp-rs-x86_64-unknown-linux-musl
+
+jobs:
+  release:
+    name: musl-сборка и выпуск
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write # создание выпуска и загрузка файлов
+    steps:
+      - uses: actions/checkout@v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }} и цель ${{ env.TARGET }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Тег совпадает с версией в Cargo.toml
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "sudact-mcp-rs") | .version')"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::тег ${GITHUB_REF_NAME} не совпадает с версией ${version} в Cargo.toml"
+            exit 1
+          fi
+
+      # musl-gcc нужен сборочным сценариям крейтов с кодом на C: libsqlite3-sys
+      # (bundled) и aws-lc-sys (rustls). cc выбирает его для цели musl сам.
+      - name: musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: Swatinem/rust-cache@v2.7.8
+        with:
+          key: ${{ env.TARGET }}
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: cargo build --target ${{ env.TARGET }}
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Статическая компоновка, strip, контрольная сумма
+        run: |
+          bin="target/${TARGET}/release/sudact-mcp-rs"
+          file "$bin"
+          # Ни загрузчика, ни разделяемых библиотек: бинарник запускается на любом Linux x86-64.
+          file -b "$bin" | grep -Eq 'static(-pie)? linked'
+          if readelf -l "$bin" | grep -q INTERP; then
+            echo "::error::в бинарнике есть PT_INTERP — сборка не статическая"
+            exit 1
+          fi
+          strip "$bin"
+          "$bin" --version
+          mkdir -p dist
+          cp "$bin" "dist/${ASSET}"
+          cd dist
+          sha256sum "${ASSET}" > "${ASSET}.sha256"
+          cat "${ASSET}.sha256"
+          ls -l
+
+      - name: Выпуск на GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=("dist/${ASSET}" "dist/${ASSET}.sha256")
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Повторный запуск: заменить файлы у существующего выпуска.
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            flags=()
+            case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag \
+              "${flags[@]}"
+          fi

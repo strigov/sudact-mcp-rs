@@ -1,0 +1,1621 @@
+//! Текстовое представление ответов инструментов (architecture.md, 8.2;
+//! casuslegal-synergy.md, 3.3).
+//!
+//! Текстовый блок — полное компактное представление ответа, не JSON: модель
+//! должна получить всё из текста. По умолчанию это единственное
+//! представление; с `--structured-output` те же данные идут ещё и объектом в
+//! `structuredContent` (клиент, получив его, может отдать модели только JSON).
+//! Ответ, в котором не весь текст акта, несёт после текста блок
+//! `resource_link` на акт целиком ([`Render::resource_links`]). Правила:
+//!
+//! - подписи по-русски, одна карточка — один блок;
+//! - примечания и подсказки — в конце и только об этом вызове; постоянные
+//!   правила источника живут в `instructions` и здесь не повторяются;
+//! - текст актов и фрагменты — недоверенные данные: выводятся только в своих
+//!   полях, в кавычках или отдельным блоком;
+//! - потолок — [`MAX_RESPONSE_CHARS`](super::MAX_RESPONSE_CHARS) символов. При
+//!   превышении ответ режется по границе карточки, строки или части, в самой
+//!   структуре ставится `truncated` (где поле есть) и добавляется примечание
+//!   «ответ усечён: …» с указанием, как продолжить. Текст и `structuredContent`
+//!   строятся из одной и той же усечённой структуры.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use rmcp::model::Resource;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::acts;
+use crate::api::*;
+use crate::domain::{Card, Header, PageLinks, Quoted, Section, ToolError};
+use crate::parse::parts::GAP;
+
+/// Записать строку в буфер (ошибка записи в `String` невозможна).
+macro_rules! ln {
+    ($o:expr) => {{
+        $o.push('\n');
+    }};
+    ($o:expr, $($a:tt)*) => {{
+        let _ = writeln!($o, $($a)*);
+    }};
+}
+
+/// Ответ инструмента, который умеет представить себя текстом и ужаться под потолок.
+pub trait Render: Serialize {
+    /// Полное текстовое представление.
+    fn render(&self) -> String;
+
+    /// Ужимает ответ так, чтобы текст был не длиннее `max` символов: убирает
+    /// хвостовые карточки, строки или части, отмечает усечение в самой
+    /// структуре и возвращает текст усечённой структуры.
+    fn fit(&mut self, max: usize) -> String {
+        hard_cut(self.render(), max)
+    }
+
+    /// Блоки `resource_link` после текста (вызывается после [`fit`](Self::fit)).
+    /// По умолчанию их нет.
+    fn resource_links(&self) -> Vec<Resource> {
+        Vec::new()
+    }
+}
+
+/// Текст и `structuredContent` ответа, ужатого под потолок `max`.
+pub fn respond<T: Render>(mut out: T, max: usize) -> Result<(String, Value), serde_json::Error> {
+    let text = out.fit(max);
+    let value = serde_json::to_value(&out)?;
+    Ok((text, value))
+}
+
+/// Длина в символах (не в байтах).
+pub fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+const HARD_CUT_NOTE: &str =
+    "ответ усечён: превышен потолок размера ответа; запросите меньший объём.";
+
+/// Последнее средство: режет готовый текст по границе строки и дописывает примечание.
+/// Структура при этом не меняется.
+pub fn hard_cut(text: String, max: usize) -> String {
+    if char_len(&text) <= max {
+        return text;
+    }
+    let budget = max.saturating_sub(char_len(HARD_CUT_NOTE) + 2);
+    let head = prefix_chars(&text, budget);
+    let head = match head.rfind('\n') {
+        Some(i) if i > 0 => &head[..i],
+        _ => head,
+    };
+    format!("{head}\n\n{HARD_CUT_NOTE}")
+}
+
+/// Первые `n` символов строки (по границе символа UTF-8).
+fn prefix_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Первые не больше `budget` символов текста; по возможности режет по концу
+/// абзаца, если тот не дальше пятой части бюджета от конца.
+fn cut_text(s: &str, budget: usize) -> &str {
+    let head = prefix_chars(s, budget);
+    if head.len() == s.len() {
+        return head;
+    }
+    if let Some(nl) = head.rfind('\n') {
+        let kept = &head[..=nl];
+        if char_len(kept) * 5 >= budget * 4 {
+            return kept;
+        }
+    }
+    head
+}
+
+/// Повторяет `step` (убрать один элемент и обновить примечание), пока текст
+/// не уложится в `max`; если убирать нечего — режет готовый текст.
+fn shrink<T: Render>(out: &mut T, max: usize, mut step: impl FnMut(&mut T) -> bool) -> String {
+    let mut text = out.render();
+    while char_len(&text) > max {
+        if !step(out) {
+            return hard_cut(text, max);
+        }
+        text = out.render();
+    }
+    text
+}
+
+// ---------------------------------------------------------------- форматирование
+
+/// Число с разделением разрядов пробелом: 3320 → «3 320».
+pub fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Число найденного: «3 320», «более 100 000», «число не сообщено».
+pub fn fmt_total(total: Option<u64>, lower_bound: bool) -> String {
+    match total {
+        Some(n) if lower_bound => format!("более {}", group_digits(n)),
+        Some(n) => group_digits(n),
+        None => "число не сообщено".into(),
+    }
+}
+
+/// Дробное число с запятой и не больше `decimals` знаков после неё.
+fn fmt_float(x: f64, decimals: usize) -> String {
+    if !x.is_finite() {
+        return x.to_string();
+    }
+    let s = format!("{x:.decimals$}");
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    };
+    s.replace('.', ",")
+}
+
+fn fmt_percent(x: f64) -> String {
+    format!("{} %", fmt_float(x * 100.0, 1))
+}
+
+/// Строка без переводов строк и повторных пробелов.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Значение перечисления так, как оно уходит в JSON (`regular`, `random_pages`, …).
+fn wire<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(Value::String(s)) => s,
+        Ok(other) => other.to_string(),
+        Err(_) => "?".into(),
+    }
+}
+
+fn section_label(s: Section) -> String {
+    format!("{} ({})", s.title_ru(), s.as_str())
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "да" } else { "нет" }
+}
+
+fn push_list(o: &mut String, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    ln!(o);
+    ln!(o, "{title}:");
+    for i in items {
+        ln!(o, "- {}", one_line(i));
+    }
+}
+
+fn push_companion(o: &mut String, h: &Option<CompanionHint>) {
+    if let Some(h) = h {
+        ln!(o);
+        ln!(
+            o,
+            "Соседний источник: {} {} — {}",
+            h.tool,
+            h.arguments,
+            one_line(&h.why)
+        );
+    }
+}
+
+fn push_skipped(o: &mut String, skipped: &[SkippedSection]) {
+    if skipped.is_empty() {
+        return;
+    }
+    ln!(o);
+    ln!(o, "Пропущенные разделы:");
+    for s in skipped {
+        let filters = if s.unsupported_filters.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", s.unsupported_filters.join(", "))
+        };
+        ln!(
+            o,
+            "- {}: {}{}",
+            section_label(s.section),
+            one_line(&s.reason),
+            filters
+        );
+    }
+}
+
+/// Карточка выдачи: номер, заголовок сайта, суд, категория или суть спора,
+/// номер дела, ссылка, фрагмент.
+fn push_card(o: &mut String, num: &str, c: &Card, show_section: bool) {
+    let title = if c.sudact_title.trim().is_empty() {
+        "(без заголовка)".to_string()
+    } else {
+        one_line(&c.sudact_title)
+    };
+    ln!(o, "{num}. {title}");
+    let mut facts: Vec<String> = Vec::new();
+    if show_section {
+        facts.push(format!("раздел: {}", c.section.as_str()));
+    }
+    match (&c.court_canonical, &c.court) {
+        (Some(court), _) | (None, Some(court)) => facts.push(format!("суд: {}", one_line(court))),
+        _ => {}
+    }
+    if let Some(cat) = &c.category {
+        facts.push(format!("категория: {}", one_line(cat)));
+    }
+    if let Some(n) = &c.case_number {
+        facts.push(format!("дело: {n}"));
+    }
+    if !facts.is_empty() {
+        ln!(o, "   {}", facts.join("; "));
+    }
+    if let Some(d) = &c.dispute {
+        ln!(o, "   Суть спора: {}", one_line(d));
+    }
+    ln!(o, "   {} (doc_id: {})", c.url, c.doc_id);
+    if !c.snippet.trim().is_empty() {
+        ln!(o, "   Фрагмент: «{}»", one_line(&c.snippet));
+    }
+}
+
+fn push_quoted<T: std::fmt::Display>(
+    o: &mut String,
+    indent: &str,
+    label: &str,
+    q: &Option<Quoted<T>>,
+    missing: &mut Vec<&'static str>,
+    missing_label: &'static str,
+) {
+    match q {
+        Some(q) => ln!(
+            o,
+            "{indent}- {label}: {} — «{}»",
+            q.value,
+            one_line(&q.quote)
+        ),
+        None => missing.push(missing_label),
+    }
+}
+
+/// Реквизиты из шапки, каждое значение — с дословной цитатой.
+fn push_header(o: &mut String, h: &Header, indent: &str) {
+    ln!(o, "{indent}Реквизиты из шапки текста:");
+    let mut missing = Vec::new();
+    push_quoted(o, indent, "суд", &h.court, &mut missing, "суд");
+    push_quoted(
+        o,
+        indent,
+        "номер дела",
+        &h.case_number,
+        &mut missing,
+        "номер дела",
+    );
+    push_quoted(o, indent, "вид акта", &h.act_kind, &mut missing, "вид акта");
+    push_quoted(
+        o,
+        indent,
+        "дата объявления резолютивной части",
+        &h.date_resolutive,
+        &mut missing,
+        "дата объявления резолютивной части",
+    );
+    push_quoted(
+        o,
+        indent,
+        "дата изготовления в полном объёме",
+        &h.date_full,
+        &mut missing,
+        "дата изготовления в полном объёме",
+    );
+    if !missing.is_empty() {
+        ln!(o, "{indent}- не извлечены: {}", missing.join(", "));
+    }
+}
+
+fn push_links(o: &mut String, links: &PageLinks) {
+    if links.court.is_none() && links.judges.is_empty() && links.participants.is_empty() {
+        return;
+    }
+    ln!(o);
+    ln!(o, "Страницы на sudact:");
+    if let Some(c) = &links.court {
+        ln!(o, "- суд: {} — {}", one_line(&c.name), c.url);
+    }
+    for j in &links.judges {
+        ln!(o, "- судья: {} — {}", one_line(&j.name), j.url);
+    }
+    for (role, p) in &links.participants {
+        ln!(o, "- {}: {} — {}", one_line(role), one_line(&p.name), p.url);
+    }
+}
+
+/// Ошибка инструмента одним компактным блоком: код, что случилось, что делать,
+/// близкие значения, срок повтора.
+pub fn render_error(tool: &str, e: &ToolError) -> String {
+    let mut o = String::new();
+    ln!(o, "{tool}: ошибка {}", e.code.as_str());
+    ln!(o, "{}", e.message.trim());
+    push_error_tail(&mut o, "", e);
+    o.trim_end().to_string()
+}
+
+/// Подробности ошибки после кода и сообщения: что делать, близкие значения,
+/// срок повтора. Всё, что есть в объекте ошибки, должно попасть в текст.
+fn push_error_tail(o: &mut String, indent: &str, e: &ToolError) {
+    if let Some(a) = &e.action {
+        ln!(o, "{indent}Что делать: {}", one_line(a));
+    }
+    if !e.suggestions.is_empty() {
+        let s: Vec<String> = e.suggestions.iter().map(|s| one_line(s)).collect();
+        ln!(o, "{indent}Близкие значения: {}", s.join("; "));
+    }
+    if let Some(s) = e.retry_after_secs {
+        ln!(
+            o,
+            "{indent}Повторить не раньше чем через {} с (≈ {} мин).",
+            group_digits(s),
+            s.div_ceil(60)
+        );
+    }
+}
+
+// ---------------------------------------------------------------- sudact_search
+
+fn push_section(o: &mut String, s: &SectionResult) {
+    let status = match s.status {
+        SectionStatus::Ok => format!(
+            "найдено {}; показано {}",
+            fmt_total(s.total_found, s.total_is_lower_bound),
+            s.results.len()
+        ),
+        SectionStatus::Empty => "в sudact не найдено".to_string(),
+        SectionStatus::Error => match &s.error {
+            Some(e) => format!("ошибка {}: {}", e.code.as_str(), one_line(&e.message)),
+            None => "ошибка (подробности не переданы)".to_string(),
+        },
+    };
+    let path = match s.path {
+        crate::domain::SearchPath::Ajax => "",
+        crate::domain::SearchPath::Sync => "; путь: запасной синхронный",
+        crate::domain::SearchPath::JudgePage => "; путь: страница судьи",
+        crate::domain::SearchPath::CourtPage => "; путь: страница суда",
+    };
+    ln!(o);
+    ln!(o, "## {}: {status}{path}", section_label(s.section));
+    if let Some(e) = &s.error {
+        push_error_tail(o, "", e);
+    }
+    if s.relaxed_fallback {
+        ln!(
+            o,
+            "По точному запросу не найдено; сайт показал выдачу по ослабленному запросу — она не включена."
+        );
+    }
+    if s.date_filter_suspect {
+        ln!(
+            o,
+            "Внимание: даты в заголовках карточек выходят за запрошенное окно — сайт мог проигнорировать фильтр дат."
+        );
+    }
+    for (i, c) in s.results.iter().enumerate() {
+        push_card(o, &(i + 1).to_string(), c, false);
+    }
+}
+
+impl Render for SearchOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        if let Some(a) = &self.article {
+            ln!(o, "Статья: {}", one_line(a));
+        }
+        if !self.article_variants.is_empty() {
+            ln!(
+                o,
+                "Статья распознана неоднозначно — поиск не выполнялся. Передайте в article один из вариантов:"
+            );
+            for (i, v) in self.article_variants.iter().enumerate() {
+                ln!(o, "{}. {}", i + 1, one_line(v));
+            }
+        }
+        for s in &self.sections {
+            push_section(&mut o, s);
+        }
+        push_skipped(&mut o, &self.sections_skipped);
+        push_list(&mut o, "Примечания", &self.notes);
+        push_list(&mut o, "Подсказки", &self.hints);
+        push_companion(&mut o, &self.companion_hint);
+        if let Some(c) = &self.next_cursor {
+            ln!(o);
+            ln!(o, "Следующие страницы: cursor = \"{c}\"");
+        }
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        self.truncated = true;
+        let note = self.notes.len();
+        self.notes.push(String::new());
+        let mut dropped: BTreeMap<Section, usize> = BTreeMap::new();
+        shrink(self, max, |o| {
+            // Карточку убираем из раздела, где их больше всего: разделы
+            // остаются сопоставимыми, а не теряются целиком с конца.
+            let Some(sec) = o
+                .sections
+                .iter_mut()
+                .filter(|s| !s.results.is_empty())
+                .max_by_key(|s| s.results.len())
+            else {
+                return false;
+            };
+            sec.results.pop();
+            *dropped.entry(sec.section).or_default() += 1;
+            let total: usize = dropped.values().sum();
+            let per: Vec<String> = dropped
+                .iter()
+                .map(|(s, n)| format!("{}: {n}", s.as_str()))
+                .collect();
+            let cursor = if o.next_cursor.is_some() {
+                " next_cursor ведёт к следующим страницам, а не к этим карточкам."
+            } else {
+                ""
+            };
+            o.notes[note] = format!(
+                "ответ усечён: не показано карточек — {total} ({}); чтобы их увидеть, повторите запрос с меньшим limit или по одному разделу (scope).{cursor}",
+                per.join(", ")
+            );
+            true
+        })
+    }
+}
+
+// ---------------------------------------------------------------- sudact_find_candidates
+
+impl Render for FindCandidatesOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        ln!(
+            o,
+            "Кандидатов: {}; запросов к sudact: {}",
+            self.candidates.len(),
+            self.requests_used
+        );
+        if !self.per_query.is_empty() {
+            let mut shown_errors: Vec<String> = Vec::new();
+            ln!(o);
+            ln!(o, "Формулировки:");
+            for q in &self.per_query {
+                let per: Vec<String> = q
+                    .sections
+                    .iter()
+                    .map(|s| {
+                        let st = match s.status {
+                            SectionStatus::Ok => {
+                                format!(
+                                    "найдено {}",
+                                    fmt_total(s.total_found, s.total_is_lower_bound)
+                                )
+                            }
+                            SectionStatus::Empty => "в sudact не найдено".into(),
+                            SectionStatus::Error => match &s.error {
+                                Some(e) => format!("ошибка {}", e.code.as_str()),
+                                None => "ошибка".into(),
+                            },
+                        };
+                        format!("{} — {st}", s.section.as_str())
+                    })
+                    .collect();
+                ln!(
+                    o,
+                    "[{}] «{}»: {}",
+                    q.index,
+                    one_line(&q.query),
+                    per.join("; ")
+                );
+                // Подробности ошибок — под формулировкой; одинаковые (например,
+                // пауза после блокировки на всех формулировках) — один раз.
+                for s in &q.sections {
+                    let Some(e) = &s.error else {
+                        continue;
+                    };
+                    let mut detail =
+                        format!("   {}: {}\n", s.section.as_str(), one_line(&e.message));
+                    push_error_tail(&mut detail, "   ", e);
+                    let body = detail.split_once(": ").map_or("", |(_, b)| b).to_string();
+                    if shown_errors.contains(&body) {
+                        ln!(o, "   {}: подробности — как выше", s.section.as_str());
+                    } else {
+                        o.push_str(&detail);
+                        shown_errors.push(body);
+                    }
+                }
+            }
+        }
+        if !self.candidates.is_empty() {
+            ln!(o);
+            for (i, c) in self.candidates.iter().enumerate() {
+                push_card(&mut o, &(i + 1).to_string(), &c.card, true);
+                let m: Vec<String> = c.matched_queries.iter().map(|q| q.to_string()).collect();
+                ln!(
+                    o,
+                    "   Совпадений: {} (формулировки {})",
+                    c.hit_count,
+                    m.join(", ")
+                );
+            }
+        }
+        push_skipped(&mut o, &self.sections_skipped);
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        self.truncated = true;
+        let total = self.candidates.len();
+        let note = self.notes.len();
+        self.notes.push(String::new());
+        shrink(self, max, |o| {
+            if o.candidates.pop().is_none() {
+                return false;
+            }
+            o.notes[note] = format!(
+                "ответ усечён: показаны первые {} кандидатов из {total} (по убыванию hit_count); чтобы увидеть остальные, уменьшите per_query_limit, число формулировок или разделов.",
+                o.candidates.len()
+            );
+            true
+        })
+    }
+}
+
+// ---------------------------------------------------------------- sudact_get_decision
+
+fn view_label(v: View) -> &'static str {
+    match v {
+        View::Full => "полный текст",
+        View::Head => "шапка",
+        View::Operative => "шапка и резолютивная часть",
+    }
+}
+
+/// Какие символы акта показаны текстом ответа длиной `len` с `offset`: без
+/// пропуска — один отрезок; с пропуском `gap` (на его месте — «[…]») — до
+/// пропуска и после него, сколько поместилось (текст мог быть усечён).
+fn shown_ranges(offset: usize, len: usize, gap: Option<TextGap>) -> Vec<(usize, usize)> {
+    let Some(g) = gap else {
+        return vec![(offset, offset + len)];
+    };
+    let before = g.start.saturating_sub(offset);
+    if len <= before {
+        return vec![(offset, offset + len)];
+    }
+    let marker = char_len(GAP);
+    let after = len - before;
+    if after <= marker {
+        return vec![(offset, g.start)];
+    }
+    vec![(offset, g.start), (g.end, g.end + (after - marker))]
+}
+
+impl Render for DecisionOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        ln!(o, "{}", one_line(&self.sudact_title));
+        let cache = if self.from_cache {
+            "; из кэша"
+        } else {
+            ""
+        };
+        ln!(
+            o,
+            "{} — {} (doc_id: {}){cache}",
+            section_label(self.section),
+            self.url,
+            self.doc_id
+        );
+        let mut facts = Vec::new();
+        match (&self.court_canonical, &self.court) {
+            (Some(c), _) | (None, Some(c)) => {
+                facts.push(format!("суд по данным сайта: {}", one_line(c)))
+            }
+            _ => {}
+        }
+        if let Some(c) = &self.category {
+            facts.push(format!("категория: {}", one_line(c)));
+        }
+        if !facts.is_empty() {
+            ln!(o, "{}", facts.join("; "));
+        }
+        ln!(o);
+        push_header(&mut o, &self.header, "");
+
+        if let Some(t) = &self.text {
+            let ranges = shown_ranges(self.offset, char_len(t), self.gap);
+            let shown: Vec<String> = ranges
+                .iter()
+                .map(|(a, b)| format!("{}–{}", group_digits(*a as u64), group_digits(*b as u64)))
+                .collect();
+            ln!(o);
+            ln!(
+                o,
+                "Текст ({}; символы {} из {}):",
+                view_label(self.view),
+                shown.join(" и "),
+                group_digits(self.char_count as u64)
+            );
+            ln!(o, "{}", t.trim_end());
+            if let Some(g) = self.gap
+                && char_len(t) > g.start.saturating_sub(self.offset)
+            {
+                ln!(o);
+                ln!(
+                    o,
+                    "Пропуск «[…]» — описательная часть, символы {}–{}: view = full, offset = {}",
+                    group_digits(g.start as u64),
+                    group_digits(g.end as u64),
+                    g.start
+                );
+            }
+        }
+        if let Some(n) = self.next_offset {
+            ln!(o);
+            ln!(o, "Продолжение текста: view = full, offset = {n}");
+        }
+        if !self.fragments.is_empty() {
+            ln!(o);
+            ln!(o, "Фрагменты с совпадениями ({}):", self.fragments.len());
+            for f in &self.fragments {
+                ln!(o, "[offset {}] «{}»", f.offset, one_line(&f.text));
+            }
+        }
+        if !self.related.is_empty() {
+            ln!(o);
+            ln!(o, "Другие акты этого дела ({}):", self.related.len());
+            for r in &self.related {
+                ln!(
+                    o,
+                    "- {} — {} (doc_id: {})",
+                    one_line(&r.title),
+                    r.url,
+                    r.doc_id
+                );
+            }
+        }
+        push_links(&mut o, &self.links);
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        self.truncated = true;
+        let note = self.notes.len();
+        self.notes.push(String::new());
+
+        if let Some(full) = self.text.take() {
+            // Оценка места под текст: всё остальное плюс запас на примечание и строку продолжения.
+            self.text = Some(String::new());
+            self.notes[note] = "ответ усечён: ".repeat(12);
+            let overhead = char_len(&self.render()) + 64;
+            let budget = max.saturating_sub(overhead);
+            let kept = cut_text(&full, budget).to_string();
+            let kept_len = char_len(&kept);
+            let total_len = char_len(&full);
+            if kept_len > 0 {
+                let end = self.offset + kept_len;
+                if self.view == View::Full {
+                    self.next_offset = Some(end);
+                    self.notes[note] = format!(
+                        "ответ усечён: текст показан до символа {} из {}; продолжение — view=full, offset={end}.",
+                        group_digits(end as u64),
+                        group_digits(self.char_count as u64)
+                    );
+                } else {
+                    self.notes[note] = format!(
+                        "ответ усечён: показано {} из {} символов этой части текста; остальное — view=full с offset и max_chars.",
+                        group_digits(kept_len as u64),
+                        group_digits(total_len as u64)
+                    );
+                }
+                self.text = Some(kept);
+            } else {
+                self.text = None;
+                self.notes[note] = format!(
+                    "ответ усечён: текст не поместился; запросите его через view=full с offset={} и меньшим max_chars.",
+                    self.offset
+                );
+            }
+        }
+        if self.notes[note].is_empty() {
+            self.notes[note] =
+                "ответ усечён: не показаны хвостовые фрагменты, акты дела или ссылки.".into();
+        }
+        shrink(self, max, |o| {
+            o.fragments.pop().is_some()
+                || o.related.pop().is_some()
+                || o.links.participants.pop().is_some()
+                || o.links.judges.pop().is_some()
+        })
+    }
+
+    /// Ссылка на акт целиком, если в ответе не весь его текст: шапка,
+    /// резолютив, фрагменты, окно полного текста или усечённый текст.
+    fn resource_links(&self) -> Vec<Resource> {
+        if decision_is_complete(self) {
+            Vec::new()
+        } else {
+            vec![acts::link(self.section, &self.doc_id)]
+        }
+    }
+}
+
+/// В ответе весь текст акта: с начала, до конца и без продолжения.
+pub fn decision_is_complete(d: &DecisionOutput) -> bool {
+    d.next_offset.is_none()
+        && d.offset == 0
+        && d.gap.is_none()
+        && d.text
+            .as_deref()
+            .is_some_and(|t| char_len(t) == d.char_count)
+}
+
+// ---------------------------------------------------------------- sudact_find_case
+
+fn matched_by_label(m: MatchedBy) -> &'static str {
+    match m {
+        MatchedBy::Title => "номер в заголовке сайта",
+        MatchedBy::Snippet => "номер во фрагменте выдачи",
+        MatchedBy::Header => "номер в шапке текста",
+        MatchedBy::Related => "из документов дела другого акта",
+    }
+}
+
+impl Render for FindCaseOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        if self.status == "not_found" || self.acts.is_empty() {
+            ln!(o, "Дело {}: в sudact не найдено", self.case_number);
+        } else {
+            ln!(
+                o,
+                "Дело {}: найдено актов — {}",
+                self.case_number,
+                self.acts.len()
+            );
+        }
+        for (i, a) in self.acts.iter().enumerate() {
+            ln!(o);
+            push_card(&mut o, &(i + 1).to_string(), &a.card, true);
+            let mut facts = vec![format!("привязка: {}", matched_by_label(a.matched_by))];
+            if let Some(from) = &a.related_from {
+                facts.push(format!("из акта {from}"));
+            }
+            if let Some(m) = a.requisite_match {
+                facts.push(format!("совпадение по суду и дате: {}", yes_no(m)));
+            }
+            ln!(o, "   {}", facts.join("; "));
+            if let Some(h) = &a.header {
+                push_header(&mut o, h, "   ");
+            }
+        }
+        if !self.similar_numbers.is_empty() {
+            ln!(o);
+            ln!(
+                o,
+                "Похожие номера — акты других дел из нестрогого поиска сайта ({}):",
+                self.similar_numbers.len()
+            );
+            for c in &self.similar_numbers {
+                let num = c.case_number.as_deref().unwrap_or("номер не извлечён");
+                ln!(
+                    o,
+                    "- {} [{num}] — {} (doc_id: {})",
+                    one_line(&c.sudact_title),
+                    c.url,
+                    c.doc_id
+                );
+            }
+        }
+        push_skipped(&mut o, &self.sections_skipped);
+        push_list(&mut o, "Примечания", &self.notes);
+        push_companion(&mut o, &self.companion_hint);
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        self.truncated = true;
+        let note = self.notes.len();
+        self.notes.push(String::new());
+        let (mut acts, mut similar) = (0usize, 0usize);
+        shrink(self, max, |o| {
+            if o.similar_numbers.pop().is_some() {
+                similar += 1;
+            } else if o.acts.pop().is_some() {
+                acts += 1;
+            } else {
+                return false;
+            }
+            o.notes[note] = format!(
+                "ответ усечён: не показано актов дела — {acts}, похожих номеров — {similar}; сузьте поиск параметрами court, date или scope."
+            );
+            true
+        })
+    }
+}
+
+// ---------------------------------------------------------------- sudact_find_court
+
+impl Render for FindCourtOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        if self.courts.is_empty() {
+            ln!(o, "Суды по запросу не найдены.");
+        } else {
+            ln!(o, "Суды ({}):", self.courts.len());
+            for (i, c) in self.courts.iter().enumerate() {
+                let from = match c.from {
+                    CourtSource::Directory => "справочник сервера",
+                    CourtSource::Site => "выдача sudact",
+                };
+                ln!(
+                    o,
+                    "{}. {} — раздел {}; встречался: {}; источник: {from}",
+                    i + 1,
+                    one_line(&c.name),
+                    c.section.as_str(),
+                    group_digits(c.seen)
+                );
+                if let Some(u) = &c.url {
+                    ln!(o, "   {u}");
+                }
+            }
+        }
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        let total = self.courts.len();
+        let note = self.notes.len();
+        self.notes.push(String::new());
+        shrink(self, max, |o| {
+            if o.courts.pop().is_none() {
+                return false;
+            }
+            o.truncated = true;
+            o.notes[note] = format!(
+                "ответ усечён: показаны {} судов из {total}; чтобы увидеть остальные, уточните name или сузьте section либо area.",
+                o.courts.len()
+            );
+            true
+        })
+    }
+}
+
+// ---------------------------------------------------------------- sudact_list_filters
+
+impl Render for ListFiltersOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        ln!(
+            o,
+            "Фильтры раздела {}; справочники от {}",
+            section_label(self.section),
+            self.dicts_built_at
+        );
+        let params: Vec<String> = self
+            .filters
+            .iter()
+            .map(|f| {
+                if f.has_values {
+                    format!("{} (по справочнику)", f.param)
+                } else {
+                    f.param.clone()
+                }
+            })
+            .collect();
+        ln!(o, "Параметры: {}", params.join(", "));
+        let dict = |o: &mut String, name: &str, entries: &[crate::domain::DictEntry]| {
+            if entries.is_empty() {
+                return;
+            }
+            let items: Vec<String> = entries
+                .iter()
+                .map(|e| format!("{} [{}]", e.name, e.code))
+                .collect();
+            ln!(o);
+            ln!(o, "{name} ({}): {}", entries.len(), items.join("; "));
+        };
+        let area = if self.section == Section::Arbitral {
+            "area — судебные округа"
+        } else {
+            "area — регионы"
+        };
+        dict(&mut o, area, &self.area);
+        dict(&mut o, "instance — инстанции", &self.instance);
+        o.trim().to_string()
+    }
+}
+
+// ---------------------------------------------------------------- sudact_guide
+
+impl Render for GuideOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        if let Some(content) = &self.content {
+            if let Some(t) = &self.title {
+                ln!(o, "# {t}");
+                ln!(o);
+            }
+            ln!(o, "{}", content.trim_end());
+            let others: Vec<String> = self
+                .topics
+                .iter()
+                .filter(|t| Some(&t.id) != self.topic.as_ref())
+                .map(|t| format!("{} — {}", t.id, t.title))
+                .collect();
+            if !others.is_empty() {
+                ln!(o);
+                ln!(o, "Другие темы (параметр topic): {}", others.join("; "));
+            }
+        } else {
+            ln!(o, "Темы методики (параметр topic):");
+            for t in &self.topics {
+                ln!(o, "- {} — {}", t.id, t.title);
+            }
+        }
+        o.trim().to_string()
+    }
+}
+
+// ---------------------------------------------------------------- sudact_status
+
+fn push_value(o: &mut String, title: &str, v: &Value) {
+    match v {
+        Value::Null => {}
+        Value::Object(m) if m.is_empty() => {}
+        Value::Object(m) => {
+            ln!(o, "{title}:");
+            for (k, v) in m {
+                match v {
+                    Value::String(s) => ln!(o, "- {k}: {s}"),
+                    Value::Null => ln!(o, "- {k}: нет"),
+                    other => ln!(o, "- {k}: {other}"),
+                }
+            }
+        }
+        other => ln!(o, "{title}: {other}"),
+    }
+}
+
+impl Render for StatusOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        ln!(
+            o,
+            "sudact-mcp-rs {}; версия разбора {}; справочники от {}; профиль {}",
+            self.version,
+            self.parser_version,
+            self.dicts_built_at,
+            self.profile
+        );
+        ln!(o, "Инструменты: {}", self.tools.join(", "));
+        ln!(o, "Схема поиска: {}", self.search_path);
+        push_value(&mut o, "Источник (sudact)", &self.upstream);
+        push_value(&mut o, "Хранилище", &self.store);
+        if let Some(c) = &self.canary {
+            ln!(
+                o,
+                "Канарейка {}: {}; поиск — {}; акт — {}; версия разбора {}",
+                c.at,
+                if c.ok { "успешно" } else { "сбой" },
+                one_line(&c.search),
+                one_line(&c.decision),
+                c.parser_version
+            );
+        } else {
+            ln!(o, "Канарейка: не запускалась");
+        }
+        if let Some(j) = &self.jobs {
+            push_value(&mut o, "Задания", j);
+        }
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+}
+
+// ---------------------------------------------------------------- sudact_sample_*
+
+fn state_label(s: JobState) -> String {
+    let ru = match s {
+        JobState::Queued => "в очереди",
+        JobState::Running => "выполняется",
+        JobState::Done => "завершено",
+        JobState::Failed => "сбой",
+        JobState::Cancelled => "отменено",
+    };
+    format!("{ru} ({})", s.as_str())
+}
+
+fn push_plan(o: &mut String, p: &SamplePlan) {
+    ln!(
+        o,
+        "Раздел: {}; режим: {}; n = {}; seed = {}",
+        section_label(p.section),
+        wire(&p.mode),
+        p.n,
+        p.seed
+    );
+    ln!(
+        o,
+        "Найдено: {}; частей ожидается: {}",
+        fmt_total(p.total_found, p.total_is_lower_bound),
+        p.parts_expected
+    );
+    ln!(
+        o,
+        "Запросов ≈ {} при бюджете {}; в суточном потолке осталось {}; времени ≈ {} мин",
+        group_digits(p.requests_estimate as u64),
+        group_digits(p.budget as u64),
+        group_digits(p.daily_remaining as u64),
+        p.minutes_estimate
+    );
+    ln!(
+        o,
+        "Укладывается в бюджет: {}; на разведку для плана потрачено запросов: {}",
+        yes_no(p.fits_budget),
+        p.requests_used_for_plan
+    );
+}
+
+impl Render for SampleStartOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        match (&self.job_id, self.state) {
+            (Some(id), state) => {
+                let state = state
+                    .map(state_label)
+                    .unwrap_or_else(|| "состояние не сообщено".into());
+                let existing = if self.existing {
+                    "; возвращено существующее задание с теми же параметрами"
+                } else {
+                    ""
+                };
+                ln!(o, "Задание {id}: {state}{existing}");
+                ln!(o);
+                ln!(o, "План:");
+            }
+            (None, _) => ln!(o, "План сбора (dry_run, задание не создано):"),
+        }
+        push_plan(&mut o, &self.plan);
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+}
+
+fn push_progress(o: &mut String, p: &JobProgress) {
+    let eta = p
+        .eta_minutes
+        .map(|m| format!("; осталось ≈ {m} мин"))
+        .unwrap_or_default();
+    ln!(
+        o,
+        "Ход: частей {}/{}; страниц {}; текстов {}; запросов {} из {}; отобрано строк {}{eta}",
+        p.parts_done,
+        p.parts_total,
+        p.pages_fetched,
+        p.texts_fetched,
+        group_digits(p.requests_used as u64),
+        group_digits(p.budget as u64),
+        p.rows_selected
+    );
+}
+
+fn push_query_echo(o: &mut String, q: &SampleQueryEcho) {
+    let mut parts = Vec::new();
+    let mut add = |k: &str, v: &Option<String>| {
+        if let Some(v) = v {
+            parts.push(format!("{k} «{}»", one_line(v)));
+        }
+    };
+    add("query", &q.query);
+    add("article", &q.article);
+    add("date_from", &q.date_from);
+    add("date_to", &q.date_to);
+    add("area", &q.area);
+    add("court", &q.court);
+    add("judge", &q.judge);
+    add("instance", &q.instance);
+    if parts.is_empty() {
+        ln!(o, "Параметры запроса: без фильтров");
+    } else {
+        ln!(o, "Параметры запроса: {}", parts.join("; "));
+    }
+}
+
+fn push_report(o: &mut String, r: &SampleReport) {
+    ln!(o);
+    ln!(o, "Отчёт о методике");
+    ln!(
+        o,
+        "Раздел: {}; режим: {}; seed = {}; n = {}; дата сбора: {}",
+        section_label(r.section),
+        wire(&r.mode),
+        r.seed,
+        r.n,
+        r.collected_at
+    );
+    push_query_echo(o, &r.query);
+    ln!(
+        o,
+        "Части (найдено | страниц достижимо/получено | получено карточек | квота | отобрано | вес):"
+    );
+    for p in &r.parts {
+        let found = match p.found {
+            Some(n) if p.found_is_lower_bound => format!("более {}", group_digits(n)),
+            Some(n) => group_digits(n),
+            None => "?".into(),
+        };
+        let weight = p
+            .weight
+            .map(|w| fmt_float(w, 3))
+            .unwrap_or_else(|| "—".into());
+        let mut flags = Vec::new();
+        if p.truncated {
+            flags.push("усечена".to_string());
+        }
+        if p.incomplete {
+            flags.push("не завершена".to_string());
+        }
+        if p.date_filter_suspect {
+            flags.push("подозрение на сбой фильтра дат".to_string());
+        }
+        flags.extend(p.notes.iter().map(|n| one_line(n)));
+        let flags = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", flags.join("; "))
+        };
+        ln!(
+            o,
+            "- {}: {found} | {}/{} | {} | {} | {} | {weight}{flags}",
+            one_line(&p.label),
+            p.pages_reachable,
+            p.pages_fetched,
+            p.retrieved,
+            p.quota,
+            p.selected
+        );
+    }
+    ln!(
+        o,
+        "Итого: найдено по частям с точным числом {}; частей с нижней границей: {}; получено {}; отобрано {}",
+        group_digits(r.found_exact_sum),
+        r.parts_lower_bound,
+        group_digits(r.retrieved_sum),
+        r.selected_sum
+    );
+    match r.coverage {
+        Some(c) => ln!(o, "Охват: {}", fmt_percent(c)),
+        None => ln!(o, "Охват: не вычислен"),
+    }
+    if !r.unallocated.is_empty() {
+        ln!(o, "Не распределено при дроблении:");
+        for u in &r.unallocated {
+            ln!(
+                o,
+                "- {}: родитель {}, сумма частей {}, разница {}",
+                one_line(&u.parent),
+                group_digits(u.parent_found),
+                group_digits(u.children_found),
+                u.difference
+            );
+        }
+    }
+    if !r.date_filter_suspect.is_empty() {
+        ln!(
+            o,
+            "Окна с подозрением на сбой фильтра дат: {}",
+            r.date_filter_suspect.join("; ")
+        );
+    }
+    let exhausted = if r.budget_exhausted {
+        "; бюджет исчерпан"
+    } else {
+        ""
+    };
+    ln!(
+        o,
+        "Запросов: {} из {}{exhausted}",
+        group_digits(r.requests_used as u64),
+        group_digits(r.budget as u64)
+    );
+    ln!(o, "Формула веса: {}", one_line(&r.weight_formula));
+    if !r.caveats.is_empty() {
+        ln!(o, "Оговорки:");
+        for c in &r.caveats {
+            ln!(o, "- {}", one_line(c));
+        }
+    }
+}
+
+impl Render for SampleStatusOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        ln!(o, "Задание {}: {}", self.job_id, state_label(self.state));
+        let mut times = vec![format!("создано {}", self.created_at)];
+        if let Some(f) = &self.finished_at {
+            times.push(format!("завершено {f}"));
+        }
+        if let Some(e) = &self.expires_at {
+            times.push(format!("будет удалено {e}"));
+        }
+        ln!(o, "{}", times.join("; "));
+        push_progress(&mut o, &self.progress);
+        if let Some(e) = &self.error {
+            ln!(o);
+            ln!(o, "{}", render_error("задание", e));
+        }
+        if let Some(r) = &self.report {
+            push_report(&mut o, r);
+        }
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        let total = self.report.as_ref().map_or(0, |r| r.parts.len());
+        let note = self.notes.len();
+        self.notes.push(String::new());
+        shrink(self, max, |o| {
+            let Some(r) = o.report.as_mut() else {
+                return false;
+            };
+            if r.parts.pop().is_none() {
+                return false;
+            }
+            let shown = r.parts.len();
+            o.truncated = true;
+            o.notes[note] = format!(
+                "ответ усечён: в таблице частей показаны первые {shown} из {total}; итоги, охват и веса посчитаны по всем частям. \
+                 Остальные части в ответ не помещаются: часть и вес каждой отобранной строки есть в sudact_sample_rows (поля part и weight), \
+                 а в справке отметьте, что таблица частей приведена не полностью."
+            );
+            true
+        })
+    }
+}
+
+fn push_row(o: &mut String, r: &SampleRow) {
+    ln!(o);
+    push_card(o, &r.index.to_string(), &r.card, false);
+    ln!(
+        o,
+        "   Часть «{}»; вес {}",
+        one_line(&r.part),
+        fmt_float(r.weight, 3)
+    );
+    if let Some(h) = &r.header {
+        push_header(o, h, "   ");
+    }
+    if let Some(t) = &r.text_excerpt {
+        ln!(o, "   Текст (шапка и резолютивная часть):");
+        ln!(o, "{}", t.trim_end());
+    }
+    if let Some(e) = &r.text_error {
+        // Причина одной строкой; «текст не получен:» в ней не повторяется.
+        let e = one_line(e);
+        let e = e.strip_prefix("текст не получен: ").unwrap_or(&e);
+        ln!(o, "   Текст не получен: {e}");
+    }
+}
+
+impl Render for SampleRowsOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        match (self.rows.first(), self.rows.last()) {
+            (Some(a), Some(b)) => ln!(
+                o,
+                "Задание {}: строки {}–{} из {}",
+                self.job_id,
+                a.index,
+                b.index,
+                self.total_rows
+            ),
+            _ => ln!(
+                o,
+                "Задание {}: строк с offset {} нет (всего {})",
+                self.job_id,
+                self.offset,
+                self.total_rows
+            ),
+        }
+        for r in &self.rows {
+            push_row(&mut o, r);
+        }
+        if let Some(n) = self.next_offset {
+            ln!(o);
+            ln!(o, "Следующие строки: offset = {n}");
+        }
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        self.truncated = true;
+        let note = self.notes.len();
+        self.notes.push(String::new());
+        let update = |o: &mut SampleRowsOutput| {
+            let next = o.rows.last().map_or(o.offset, |r| r.index + 1);
+            o.next_offset = Some(next);
+            o.notes[note] = match (o.rows.first(), o.rows.last()) {
+                (Some(a), Some(b)) => format!(
+                    "ответ усечён: показаны строки {}–{}; продолжение — offset={next}.",
+                    a.index, b.index
+                ),
+                _ => format!("ответ усечён; продолжение — offset={next}."),
+            };
+        };
+        update(self);
+        shrink(self, max, |o| {
+            if o.rows.len() > 1 {
+                o.rows.pop();
+                update(o);
+                return true;
+            }
+            // Одна строка не помещается: укорачиваем её текст, а не убираем,
+            // иначе продолжение указывало бы на ту же строку.
+            let Some(row) = o.rows.last_mut() else {
+                return false;
+            };
+            let len = row.text_excerpt.as_deref().map_or(0, char_len);
+            if len <= 256 {
+                return false;
+            }
+            let Some(t) = row.text_excerpt.take() else {
+                return false;
+            };
+            let mut kept = cut_text(&t, len - len / 4 - 64).to_string();
+            kept.push_str("\n[текст строки усечён]");
+            row.text_excerpt = Some(kept);
+            update(o);
+            true
+        })
+    }
+}
+
+// ---------------------------------------------------------------- sudact_export
+
+/// «1 акт», «2 акта», «5 актов».
+fn acts_word(n: usize) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, r) if r != 11 => "акт",
+        (2..=4, r) if !(12..=14).contains(&r) => "акта",
+        _ => "актов",
+    }
+}
+
+/// Строка файла: путь, суд, дело, вид акта, даты, длина; для выборки —
+/// часть и вес. Текст акта не выводится.
+fn push_export_file(o: &mut String, num: usize, f: &ExportFile) {
+    let mut facts: Vec<String> = Vec::new();
+    if let Some(c) = &f.court {
+        facts.push(one_line(c));
+    }
+    if let Some(n) = &f.case_number {
+        facts.push(format!("дело {}", one_line(n)));
+    }
+    if let Some(k) = &f.act_kind {
+        facts.push(one_line(k));
+    }
+    facts.push(match (&f.date_resolutive, &f.date_full) {
+        (Some(r), Some(full)) => format!("{r}, в полном объёме {full}"),
+        (Some(r), None) => r.clone(),
+        (None, Some(full)) => format!("в полном объёме {full}"),
+        (None, None) => "даты не извлечены".into(),
+    });
+    facts.push(format!("{} симв.", group_digits(f.chars as u64)));
+    if let Some(p) = &f.part {
+        facts.push(format!("часть {}", one_line(p)));
+    }
+    if let Some(w) = f.weight {
+        facts.push(format!("вес {}", fmt_float(w, 3)));
+    }
+    ln!(o, "{num}. {} — {}", f.file, facts.join("; "));
+}
+
+/// Невыгруженные акты, сгруппированные по одинаковой ошибке.
+fn push_export_failures(o: &mut String, failed: &[ExportFailure]) {
+    if failed.is_empty() {
+        return;
+    }
+    let mut groups: Vec<(&ToolError, Vec<&str>)> = Vec::new();
+    for f in failed {
+        match groups.iter_mut().find(|(e, _)| {
+            e.code == f.error.code && e.message == f.error.message && e.action == f.error.action
+        }) {
+            Some((_, items)) => items.push(&f.item),
+            None => groups.push((&f.error, vec![f.item.as_str()])),
+        }
+    }
+    ln!(o);
+    ln!(o, "Не выгружены ({}):", failed.len());
+    for (e, items) in groups {
+        ln!(
+            o,
+            "- {}: {} ({})",
+            e.code.as_str(),
+            one_line(&e.message),
+            items.len()
+        );
+        push_error_tail(o, "  ", e);
+        let shown: Vec<String> = items
+            .iter()
+            .map(|i| crate::parse::text::ellipsize(&one_line(i), 120))
+            .collect();
+        ln!(o, "  Акты: {}", shown.join("; "));
+    }
+}
+
+impl Render for ExportOutput {
+    fn render(&self) -> String {
+        let mut o = String::new();
+        let n = self.files.len();
+        match self.delivery {
+            ExportDelivery::Files => {
+                ln!(
+                    o,
+                    "Выгрузка {}: {n} {} в папке {}",
+                    self.bundle,
+                    acts_word(n),
+                    self.dir.as_deref().unwrap_or("—")
+                );
+                ln!(
+                    o,
+                    "В папке: README.md (оговорки об источнике), index.csv и index.md (оглавление), acts/ (по файлу на акт)."
+                );
+            }
+            ExportDelivery::Link => {
+                let until = self
+                    .expires_at
+                    .as_deref()
+                    .map(|e| format!("; ссылки действуют до {e}"))
+                    .unwrap_or_default();
+                ln!(
+                    o,
+                    "Выгрузка {}: {n} {} по ссылке{until}",
+                    self.bundle,
+                    acts_word(n)
+                );
+                if let Some(z) = &self.zip_url {
+                    ln!(o, "Архив (все файлы): {z}");
+                }
+                if let Some(i) = &self.index_url {
+                    ln!(o, "Оглавление: {i}");
+                }
+                let base = self.files.iter().find_map(|f| {
+                    f.download_url
+                        .as_deref()
+                        .and_then(|u| u.strip_suffix(f.file.as_str()))
+                });
+                if let Some(b) = base {
+                    ln!(o, "Файл по отдельности: {b}<путь файла из перечня>");
+                }
+            }
+        }
+        if !self.files.is_empty() {
+            ln!(o);
+            ln!(o, "Файлы:");
+            for (i, f) in self.files.iter().enumerate() {
+                push_export_file(&mut o, i + 1, f);
+            }
+        }
+        push_export_failures(&mut o, &self.failed);
+        push_list(&mut o, "Примечания", &self.notes);
+        o.trim().to_string()
+    }
+
+    fn fit(&mut self, max: usize) -> String {
+        let text = self.render();
+        if char_len(&text) <= max {
+            return text;
+        }
+        self.truncated = true;
+        let (files_total, failed_total) = (self.files.len(), self.failed.len());
+        let note = self.notes.len();
+        self.notes.push(String::new());
+        let update = move |o: &mut ExportOutput| {
+            let failed = if o.failed.len() < failed_total {
+                format!(" и {} из {failed_total} невыгруженных", o.failed.len())
+            } else {
+                String::new()
+            };
+            o.notes[note] = format!(
+                "ответ усечён: в перечне {} из {files_total} файлов{failed}; полный перечень — index.md, невыгруженные — README.md набора.",
+                o.files.len()
+            );
+        };
+        update(self);
+        shrink(self, max, |o| {
+            if o.files.len() > 1 {
+                o.files.pop();
+            } else if o.failed.len() > 1 {
+                o.failed.pop();
+            } else {
+                return false;
+            }
+            update(o);
+            true
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digits_and_floats() {
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(group_digits(3320), "3 320");
+        assert_eq!(group_digits(100000), "100 000");
+        assert_eq!(group_digits(1234567), "1 234 567");
+        assert_eq!(fmt_total(Some(100000), true), "более 100 000");
+        assert_eq!(fmt_float(12.5, 3), "12,5");
+        assert_eq!(fmt_float(3.0, 3), "3");
+        assert_eq!(fmt_percent(0.1234), "12,3 %");
+    }
+
+    #[test]
+    fn cuts_on_char_boundary() {
+        let s = "абв\nгде";
+        assert_eq!(prefix_chars(s, 2), "аб");
+        assert_eq!(cut_text(s, 5), "абв\n");
+        assert_eq!(cut_text(s, 100), s);
+        let long = "я".repeat(100);
+        let cut = hard_cut(long.clone(), 90);
+        assert!(char_len(&cut) <= 90);
+        assert!(cut.ends_with(HARD_CUT_NOTE));
+        assert_eq!(hard_cut("ok".into(), 90), "ok");
+    }
+}
