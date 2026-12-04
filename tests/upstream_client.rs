@@ -171,7 +171,11 @@ async fn handle(st: &MockState, uri: Uri, headers: HeaderMap) -> Response {
     );
     if let Some(loc) = reply.location {
         resp.headers_mut()
-            .insert(header::LOCATION, HeaderValue::from_str(&loc).unwrap());
+            // `from_bytes`: сценарий может отдать адрес в UTF-8 без экранирования.
+            .insert(
+                header::LOCATION,
+                HeaderValue::from_bytes(loc.as_bytes()).unwrap(),
+            );
     }
     resp
 }
@@ -1060,6 +1064,34 @@ async fn redirect_to_foreign_host_is_rejected() {
         s.breaker.consecutive_failures, 3,
         "недопустимое перенаправление, петля и длинная цепочка — сбои"
     );
+}
+
+#[tokio::test]
+async fn redirect_with_raw_utf8_location_is_followed() {
+    let mock = Mock::start(|hit, _| match hit.path.as_str() {
+        "/regular/doc/UTF8AA/" => Reply::redirect("/regular/doc/дело/"),
+        _ => Reply::html("<html>followed</html>"),
+    })
+    .await;
+    let c = client(config(&mock));
+    let html = c
+        .fetch_html(&doc("UTF8AA"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!(html, "<html>followed</html>");
+    // Адрес перехода закодирован при разборе относительно адреса запроса.
+    assert_eq!(
+        mock.count_path("/regular/doc/%D0%B4%D0%B5%D0%BB%D0%BE/"),
+        1,
+        "{:?}",
+        mock.hits()
+            .iter()
+            .map(|h| h.path.clone())
+            .collect::<Vec<_>>()
+    );
+    let s = c.status();
+    assert_eq!(s.requests.today, 2);
+    assert_eq!(s.breaker.consecutive_failures, 0, "переход — не сбой");
 }
 
 #[tokio::test]

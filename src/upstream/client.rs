@@ -98,6 +98,8 @@ enum Outcome {
     Pending,
     /// Код HTTP (страницы, которые разбирает вызывающий, и ошибки).
     Http(u16),
+    /// Допустимое перенаправление (3xx): переход выполняется, это не сбой.
+    Redirect(u16),
     Network,
     Timeout,
     TooLarge,
@@ -110,7 +112,7 @@ impl Outcome {
         match self {
             Outcome::Class(c) => c.as_str().to_string(),
             Outcome::Pending => "pending".to_string(),
-            Outcome::Http(code) => format!("http_{code}"),
+            Outcome::Http(code) | Outcome::Redirect(code) => format!("http_{code}"),
             Outcome::Network => "network".to_string(),
             Outcome::Timeout => "timeout".to_string(),
             Outcome::TooLarge => "too_large".to_string(),
@@ -121,7 +123,7 @@ impl Outcome {
     fn is_problem(&self) -> bool {
         match self {
             Outcome::Class(c) => !matches!(c, ResponseClass::Ok | ResponseClass::Empty),
-            Outcome::Pending | Outcome::Cancelled => false,
+            Outcome::Pending | Outcome::Cancelled | Outcome::Redirect(_) => false,
             Outcome::Http(code) => !(200..300).contains(code),
             Outcome::Network | Outcome::Timeout | Outcome::TooLarge => true,
         }
@@ -760,7 +762,9 @@ impl Inner {
                     to: resp
                         .headers()
                         .get(LOCATION)
-                        .and_then(|v| v.to_str().ok())
+                        // Как у reqwest: UTF-8 без экранирования допустим,
+                        // `join` закодирует его в адресе.
+                        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
                         .and_then(|loc| resp.url().join(loc).ok()),
                 },
                 Ok(resp) => Reply::Status(resp.status().as_u16()),
@@ -880,10 +884,17 @@ impl Inner {
                     return Ok(value);
                 }
                 Reply::Redirect { status, to } => {
-                    record(Outcome::Http(status), Some(status));
-                    let next = self
-                        .redirect_target(to, hops, &visited)
-                        .map_err(|e| self.fail(e))?;
+                    let next = self.redirect_target(to, hops, &visited);
+                    // Допустимый переход — обычная запись, недопустимый — предупреждение.
+                    record(
+                        if next.is_ok() {
+                            Outcome::Redirect(status)
+                        } else {
+                            Outcome::Http(status)
+                        },
+                        Some(status),
+                    );
+                    let next = next.map_err(|e| self.fail(e))?;
                     // Переход — новый запрос: место в очереди отдаётся.
                     drop(slot);
                     hops += 1;
@@ -1154,6 +1165,9 @@ mod tests {
         assert!(!Outcome::Cancelled.is_problem());
         assert!(!Outcome::Http(200).is_problem());
         assert!(Outcome::Http(503).is_problem());
+        assert_eq!(Outcome::Redirect(302).label(), "http_302");
+        assert!(!Outcome::Redirect(302).is_problem());
+        assert!(Outcome::Http(302).is_problem());
         assert!(Outcome::Class(ResponseClass::Blocked).is_problem());
         assert!(!Outcome::Class(ResponseClass::Ok).is_problem());
         assert!(!Outcome::Pending.is_problem());
