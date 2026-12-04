@@ -815,6 +815,59 @@ async fn not_found_is_not_a_failure() {
 }
 
 #[tokio::test]
+async fn gone_is_not_found_and_not_a_failure() {
+    // 410 («страница удалена») — как 404: акта нет, сайт здоров.
+    let mock = Mock::start(|_, _| Reply::status(410)).await;
+    let c = client(UpstreamConfig {
+        breaker_failures: 1,
+        ..config(&mock)
+    });
+    for _ in 0..3 {
+        let err = c
+            .fetch_html(&doc("Removed410"), Priority::Interactive, &never())
+            .await
+            .unwrap_err();
+        assert_eq!(err, UpstreamError::NotFound);
+    }
+    assert_eq!(mock.count(), 3, "410 не повторяется");
+    let s = c.status();
+    assert_eq!(s.breaker.state, BreakerState::Closed);
+    assert_eq!(s.breaker.consecutive_failures, 0);
+    assert_eq!(s.last_class["doc"], "http_410");
+
+    // На адресе поиска 410 — смена схемы сайта, как и 404.
+    let err = c
+        .search_page(&search("x", 1), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, UpstreamError::Unavailable { reason, .. } if reason.contains("410")),
+        "{err:?}"
+    );
+    assert_eq!(c.status().breaker.state, BreakerState::Open);
+}
+
+#[tokio::test]
+async fn request_timeout_status_is_retried() {
+    let mock = Mock::start(|_, n| {
+        if n == 0 {
+            Reply::status(408)
+        } else {
+            Reply::html("<html>ok</html>")
+        }
+    })
+    .await;
+    let c = client(config(&mock));
+    let html = c
+        .fetch_html(&doc("T13cdsfA411P"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!(html, "<html>ok</html>");
+    assert_eq!(mock.count(), 2, "408 повторяется, как 5xx");
+    assert_eq!(c.status().breaker.consecutive_failures, 0);
+}
+
+#[tokio::test]
 async fn other_client_errors_are_unavailable() {
     let mock = Mock::start(|_, _| Reply::status(400)).await;
     let c = client(config(&mock));
@@ -930,13 +983,20 @@ async fn redirect_to_foreign_host_is_rejected() {
             Reply::redirect(format!("http://127.0.0.1:{port}/regular/doc/BBBBBB/"))
         }
         "/regular/doc/CCCCCC/" => Reply::redirect("/regular/doc/DDDDDD/"),
-        "/regular/doc/LOOP00/" => Reply::redirect("/regular/doc/LOOP00/"),
+        "/regular/doc/LOOP00/" => Reply::redirect("/regular/doc/LOOP01/"),
+        "/regular/doc/LOOP01/" => Reply::redirect("/regular/doc/LOOP00/"),
+        "/regular/doc/CHAIN1/" => Reply::redirect("/regular/doc/CHAIN2/"),
+        "/regular/doc/CHAIN2/" => Reply::redirect("/regular/doc/CHAIN3/"),
+        "/regular/doc/CHAIN3/" => Reply::redirect("/regular/doc/CHAIN4/"),
+        "/regular/doc/CHAIN4/" => Reply::redirect("/regular/doc/CHAIN5/"),
         _ => Reply::html("<html>followed</html>"),
     })
     .await;
     // Базовый адрес — по имени `localhost`, перенаправление — на 127.0.0.1.
+    // Одно место в очереди: переход не ждёт места, которое держит сам.
     let c = client(UpstreamConfig {
         base_url: format!("http://localhost:{}", mock.port),
+        max_connections: 1,
         ..config(&mock)
     });
     let err = c
@@ -954,25 +1014,73 @@ async fn redirect_to_foreign_host_is_rejected() {
     );
     assert_eq!(c.status().last_class["doc"], "http_302");
 
-    // Перенаправление на тот же хост выполняется.
+    assert_eq!(c.status().requests.today, 1);
+
+    // Перенаправление на тот же хост выполняется; переход — отдельный запрос
+    // в суточном счёте.
     let html = c
         .fetch_html(&doc("CCCCCC"), Priority::Interactive, &never())
         .await
         .unwrap();
     assert_eq!(html, "<html>followed</html>");
     assert_eq!(mock.count_path("/regular/doc/DDDDDD/"), 1);
+    let s = c.status();
+    assert_eq!(s.requests.today, 3, "исходный запрос и переход");
+    assert_eq!(s.queue.in_flight, 0);
 
-    // Бесконечная цепочка обрывается.
+    // Петля обрывается на первом возврате к уже запрошенному адресу.
     let err = c
         .fetch_html(&doc("LOOP00"), Priority::Interactive, &never())
         .await
         .unwrap_err();
-    assert!(matches!(err, UpstreamError::Unavailable { .. }));
-    assert_eq!(
-        mock.count_path("/regular/doc/LOOP00/"),
-        6,
-        "исходный запрос и 5 переходов"
+    assert!(
+        matches!(&err, UpstreamError::Unavailable { reason, .. } if reason.contains("по кругу")),
+        "{err:?}"
     );
+    assert_eq!(mock.count_path("/regular/doc/LOOP00/"), 1);
+    assert_eq!(mock.count_path("/regular/doc/LOOP01/"), 1);
+    assert_eq!(c.status().requests.today, 5);
+
+    // Длинная цепочка обрывается после трёх переходов.
+    let err = c
+        .fetch_html(&doc("CHAIN1"), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, UpstreamError::Unavailable { reason, .. } if reason.contains("цепочка")),
+        "{err:?}"
+    );
+    for (path, n) in [("CHAIN1", 1), ("CHAIN2", 1), ("CHAIN3", 1), ("CHAIN4", 1)] {
+        assert_eq!(mock.count_path(&doc_path(path)), n, "{path}");
+    }
+    assert_eq!(mock.count_path(&doc_path("CHAIN5")), 0);
+    let s = c.status();
+    assert_eq!(s.requests.today, 9, "каждый переход учтён в потолке");
+    assert_eq!(
+        s.breaker.consecutive_failures, 3,
+        "недопустимое перенаправление, петля и длинная цепочка — сбои"
+    );
+}
+
+#[tokio::test]
+async fn redirect_hops_respect_daily_cap() {
+    let mock = Mock::start(|hit, _| match hit.path.as_str() {
+        "/regular/doc/HOP001/" => Reply::redirect("/regular/doc/HOP002/"),
+        "/regular/doc/HOP002/" => Reply::redirect("/regular/doc/HOP003/"),
+        _ => Reply::html("<html>followed</html>"),
+    })
+    .await;
+    let c = client(UpstreamConfig {
+        daily_cap: 2,
+        ..config(&mock)
+    });
+    let err = c
+        .fetch_html(&doc("HOP001"), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, UpstreamError::BudgetExceeded(_)), "{err:?}");
+    assert_eq!(mock.count(), 2, "третий запрос цепочки не отправлен");
+    assert_eq!(mock.count_path("/regular/doc/HOP003/"), 0);
 }
 
 // ---------------------------------------------------------------------------
