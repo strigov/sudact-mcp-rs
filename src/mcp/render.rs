@@ -720,38 +720,19 @@ impl Render for DecisionOutput {
             self.text = Some(String::new());
             self.notes[note] = "ответ усечён: ".repeat(12);
             let overhead = char_len(&self.render()) + 64;
-            let budget = max.saturating_sub(overhead);
-            let kept = cut_text(&full, budget).to_string();
-            let kept_len = char_len(&kept);
-            let total_len = char_len(&full);
-            if kept_len > 0 {
-                let end = self.offset + kept_len;
-                if self.view == View::Full {
-                    self.next_offset = Some(end);
-                    self.notes[note] = format!(
-                        "ответ усечён: текст показан до символа {} из {}; продолжение — view=full, offset={end}.",
-                        group_digits(end as u64),
-                        group_digits(self.char_count as u64)
-                    );
-                } else {
-                    // Где в акте кончается показанное: с пропуском — за ним.
-                    let end = shown_ranges(self.offset, kept_len, self.gap)
-                        .last()
-                        .map_or(end, |r| r.1);
-                    self.next_offset = (end < self.char_count).then_some(end);
-                    self.notes[note] = format!(
-                        "ответ усечён: показано {} из {} символов этой части текста; продолжение — view=full, offset={end}.",
-                        group_digits(kept_len as u64),
-                        group_digits(total_len as u64)
-                    );
+            let mut budget = max.saturating_sub(overhead);
+            let next_offset = self.next_offset;
+            // Оценка не видит строку пропуска, строку продолжения и длину диапазонов в
+            // заголовке текста: если с ними ответ вышел за потолок, бюджет текста
+            // уменьшается на превышение, и текст режется заново.
+            loop {
+                self.next_offset = next_offset;
+                let kept_len = self.cut_into(&full, budget, note);
+                let over = char_len(&self.render()).saturating_sub(max);
+                if over == 0 || kept_len == 0 {
+                    break;
                 }
-                self.text = Some(kept);
-            } else {
-                self.text = None;
-                self.notes[note] = format!(
-                    "ответ усечён: текст не поместился; запросите его через view=full с offset={} и меньшим max_chars.",
-                    self.offset
-                );
+                budget = kept_len.saturating_sub(over);
             }
         }
         if self.notes[note].is_empty() {
@@ -774,6 +755,46 @@ impl Render for DecisionOutput {
         } else {
             vec![acts::link(self.section, &self.doc_id)]
         }
+    }
+}
+
+impl DecisionOutput {
+    /// Оставляет от текста `full` не больше `budget` символов и пишет примечание
+    /// `notes[note]` и `next_offset`; возвращает длину оставленного текста.
+    fn cut_into(&mut self, full: &str, budget: usize, note: usize) -> usize {
+        let kept = cut_text(full, budget).to_string();
+        let kept_len = char_len(&kept);
+        let total_len = char_len(full);
+        if kept_len > 0 {
+            let end = self.offset + kept_len;
+            if self.view == View::Full {
+                self.next_offset = Some(end);
+                self.notes[note] = format!(
+                    "ответ усечён: текст показан до символа {} из {}; продолжение — view=full, offset={end}.",
+                    group_digits(end as u64),
+                    group_digits(self.char_count as u64)
+                );
+            } else {
+                // Где в акте кончается показанное: с пропуском — за ним.
+                let end = shown_ranges(self.offset, kept_len, self.gap)
+                    .last()
+                    .map_or(end, |r| r.1);
+                self.next_offset = (end < self.char_count).then_some(end);
+                self.notes[note] = format!(
+                    "ответ усечён: показано {} из {} символов этой части текста; продолжение — view=full, offset={end}.",
+                    group_digits(kept_len as u64),
+                    group_digits(total_len as u64)
+                );
+            }
+            self.text = Some(kept);
+        } else {
+            self.text = None;
+            self.notes[note] = format!(
+                "ответ усечён: текст не поместился; запросите его через view=full с offset={} и меньшим max_chars.",
+                self.offset
+            );
+        }
+        kept_len
     }
 }
 

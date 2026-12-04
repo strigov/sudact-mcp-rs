@@ -171,6 +171,13 @@ fn view_name(v: View) -> &'static str {
     }
 }
 
+/// Примечание к head и operative, когда шапка — первые `HEAD_FALLBACK_CHARS` символов.
+fn unmarked_head_note() -> String {
+    format!(
+        "начало описательной части не размечено: шапкой считаются первые {HEAD_FALLBACK_CHARS} символов."
+    )
+}
+
 async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, ToolError> {
     let mut notes: Vec<String> = Vec::new();
     let max_chars = match input.max_chars {
@@ -232,7 +239,16 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
                 text = Some(t);
                 next_offset = n;
             }
-            View::Head => text = Some(head(&d.text, &d.parts).to_string()),
+            // Начало описательной части не размечено, а резолютив далеко: шапка — первые
+            // HEAD_FALLBACK_CHARS символов, как в operative; иначе «шапкой» стал бы весь
+            // текст до резолютива.
+            View::Head => match d.parts.operative_start {
+                Some(start) if start <= d.parts.head_end && start > HEAD_FALLBACK_CHARS => {
+                    notes.push(unmarked_head_note());
+                    text = Some(slice_chars(&d.text, 0, HEAD_FALLBACK_CHARS).0);
+                }
+                _ => text = Some(head(&d.text, &d.parts).to_string()),
+            },
             View::Operative => {
                 let h = head(&d.text, &d.parts);
                 text = Some(
@@ -254,9 +270,7 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
                                 start: HEAD_FALLBACK_CHARS,
                                 end: start,
                             });
-                            notes.push(format!(
-                                "начало описательной части не размечено: шапкой считаются первые {HEAD_FALLBACK_CHARS} символов."
-                            ));
+                            notes.push(unmarked_head_note());
                             format!("{h}{GAP}{op}")
                         }
                         (Some(op), start) => {

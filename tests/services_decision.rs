@@ -367,6 +367,34 @@ async fn operative_without_reasoning_marker_keeps_operative_part() {
         "{rendered}"
     );
 
+    // view=head по тому же правилу: первые HEAD_FALLBACK_CHARS символов, а не весь
+    // текст до резолютива, с тем же примечанием.
+    let mut out = services(&fake, Profile::None)
+        .get_decision(
+            DecisionInput {
+                section: Some(Section::Arbitral),
+                view: Some(View::Head),
+                ..input("NoReasoning01")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let text = out.text.clone().unwrap();
+    assert!(text.starts_with("АРБИТРАЖНЫЙ СУД ГОРОДА МОСКВЫ"));
+    assert_eq!(text.chars().count(), parse::parts::HEAD_FALLBACK_CHARS);
+    assert!(out.gap.is_none());
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("описательной части не размечено")),
+        "{:?}",
+        out.notes
+    );
+    let rendered = out.fit(sudact_mcp::mcp::MAX_RESPONSE_CHARS);
+    assert!(!out.truncated);
+    assert!(rendered.contains(&format!("символы 0–1 500 из {}", digits(d.char_count()))));
+
     // Резолютив близко к началу: шапка переходит прямо в него, весь текст.
     let mut d = decision(
         Section::Arbitral,
@@ -392,6 +420,20 @@ async fn operative_without_reasoning_marker_keeps_operative_part() {
         .unwrap();
     assert_eq!(out.text.as_deref(), Some(d.text.as_str()));
     assert!(out.gap.is_none());
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    // view=head: шапка — как прежде, до резолютива, без примечания.
+    let out = services(&fake, Profile::None)
+        .get_decision(
+            DecisionInput {
+                section: Some(Section::Arbitral),
+                view: Some(View::Head),
+                ..input("NoReasoning02")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.text.as_deref(), Some(parse::head(&d.text, &d.parts)));
     assert!(out.notes.is_empty(), "{:?}", out.notes);
 }
 
