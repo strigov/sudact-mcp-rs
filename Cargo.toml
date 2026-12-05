@@ -17,6 +17,12 @@ path = "src/lib.rs"
 name = "sudact-mcp-rs"
 path = "src/main.rs"
 
+# Windows: запуск сервера из автозапуска без окна консоли (src/service/windows.rs).
+# На других ОС — заглушка; в архивы выпуска попадает только у Windows.
+[[bin]]
+name = "sudact-mcp-rs-bg"
+path = "src/bin/sudact-mcp-rs-bg.rs"
+
 [dependencies]
 rmcp = { version = "3.12", features = [
     "server",
@@ -64,6 +70,19 @@ subtle = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # Токены ссылок на выгрузку и случайная часть имени набора.
 getrandom = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+# geteuid/getuid для автозапуска (src/service).
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Объект задания и мьютекс в sudact-mcp-rs-bg.exe.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"

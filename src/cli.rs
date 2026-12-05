@@ -1,5 +1,6 @@
 //! Команды командной строки: `serve`, `search`, `get`, `export`,
-//! `build-dicts`, `capture-fixtures`, `doctor`, `jobs`, `hash-token`, `share-url`.
+//! `build-dicts`, `capture-fixtures`, `doctor`, `jobs`, `hash-token`, `share-url`,
+//! `service`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -17,7 +18,7 @@ use crate::app::{App, tool_names};
 use crate::assets::Profile;
 use crate::config::{
     BuildDictsArgs, CaptureArgs, Cli, Command, DoctorArgs, ExportArgs, GetArgs, HashTokenArgs,
-    JobsAction, JobsArgs, SearchArgs, ServeArgs, ToolGroup, Transport,
+    JobsAction, JobsArgs, SearchArgs, ServeArgs, ServiceAction, ToolGroup, Transport,
 };
 use crate::domain::{
     Dicts, DocId, DocRef, EntityId, EntityKind, EntityRef, PARSER_VERSION, Priority, SearchRequest,
@@ -43,6 +44,15 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Export(a) => export(&cli.global, a).await,
         Command::HashToken(a) => hash_token(a),
         Command::ShareUrl(a) => share_url(&cli.global, a),
+        Command::Service(s) => match s.action {
+            ServiceAction::Install(a) => crate::service::install(&cli.global, a).await,
+            ServiceAction::Uninstall(a) => crate::service::uninstall(&cli.global, a),
+            ServiceAction::Status => crate::service::status(&cli.global).await,
+            ServiceAction::Run => {
+                let (g, a) = crate::service::run_args(&cli.global)?;
+                serve(&g, a).await
+            }
+        },
     }
 }
 
