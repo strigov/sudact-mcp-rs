@@ -159,10 +159,10 @@ $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
 if (-not $k) {{ exit 0 }}
 try {{
   $cur = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-  $parts = @($cur -split ';' | Where-Object {{ $_ -ne '' -and $_.TrimEnd('\') -ne $d }})
-  $new = $parts -join ';'
-  if ($new -ne $cur) {{
-    $k.SetValue('Path', $new, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+  $all = @($cur -split ';')
+  $keep = @($all | Where-Object {{ $_.TrimEnd('\') -ne $d }})
+  if ($keep.Count -ne $all.Count) {{
+    $k.SetValue('Path', ($keep -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
     [Environment]::SetEnvironmentVariable('SUDACT_INSTALL_REFRESH', $null, 'User')
     exit 10
   }}
@@ -308,20 +308,23 @@ mod imp {
     }
 
     /// Запущенную программу Windows удалить не даёт, но переименовать —
-    /// да. Файл переносится во временный каталог, а удаляет его отдельный
-    /// процесс PowerShell, когда эта программа завершится.
+    /// да. Файл переносится во временный каталог (если он на другом диске —
+    /// в `.sudact-mcp-rs-….old` рядом), а удаляет его отдельный процесс
+    /// PowerShell, когда эта программа завершится; он же удаляет каталог
+    /// программы, если тот остался пустым.
     pub fn remove_running_exe(f: &std::path::Path) -> anyhow::Result<()> {
-        let name = format!(
-            "sudact-mcp-rs-{}.old",
-            crate::export::random_hex(6).context("случайное имя")?
-        );
-        let tmp = std::env::temp_dir().join(name);
-        fs::rename(f, &tmp)
-            .with_context(|| format!("не перемещён {} в {}", f.display(), tmp.display()))?;
+        let hex = crate::export::random_hex(6).context("случайное имя")?;
+        let dir = f.parent().context("каталог программы")?;
+        let mut tmp = std::env::temp_dir().join(format!("sudact-mcp-rs-{hex}.old"));
+        if fs::rename(f, &tmp).is_err() {
+            tmp = dir.join(format!(".sudact-mcp-rs-{hex}.old"));
+            fs::rename(f, &tmp).with_context(|| format!("не переименован {}", f.display()))?;
+        }
         let script = format!(
-            "$p = {pid}; try {{ Wait-Process -Id $p -Timeout 60 -ErrorAction SilentlyContinue }} catch {{}}\nStart-Sleep -Milliseconds 500\nRemove-Item -LiteralPath {f} -Force -ErrorAction SilentlyContinue\n",
+            "$p = {pid}; try {{ Wait-Process -Id $p -Timeout 60 -ErrorAction SilentlyContinue }} catch {{}}\nStart-Sleep -Milliseconds 500\nRemove-Item -LiteralPath {f} -Force -ErrorAction SilentlyContinue\nif (-not (Get-ChildItem -LiteralPath {d} -Force -ErrorAction SilentlyContinue)) {{ Remove-Item -LiteralPath {d} -Force -ErrorAction SilentlyContinue }}\n",
             pid = std::process::id(),
-            f = super::ps_quote(path_str(&tmp)?)
+            f = super::ps_quote(path_str(&tmp)?),
+            d = super::ps_quote(path_str(dir)?)
         );
         // Не ждём: файл удалится после выхода; не удалится — останется во
         // временном каталоге, который чистит Windows.

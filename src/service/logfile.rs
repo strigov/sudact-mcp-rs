@@ -35,11 +35,13 @@ impl RotatingFile {
             limit: limit.max(1),
         };
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if size < me.limit || me.rotate().is_err() {
-            // Не вышло переименовать (файл держит антивирус или читатель) —
-            // пишем дальше в тот же файл; ротация повторится позже.
+        if size < me.limit {
             me.file = Some(append(path)?);
-            me.size = size.min(me.limit / 2);
+            me.size = size;
+        } else if me.rotate().is_err() && me.file.is_none() {
+            // Не вышло ни переименовать, ни открыть заново.
+            me.file = Some(append(path)?);
+            me.size = me.limit / 2;
         }
         Ok(me)
     }

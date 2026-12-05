@@ -850,9 +850,17 @@ pub fn uninstall(g: &GlobalArgs, a: ServiceUninstallArgs) -> anyhow::Result<()> 
     #[cfg(windows)]
     if let Some(dir) = exe.parent() {
         cleanup_bin_dir(dir);
-        // Каталог программы — только наш: пустой удаляется вместе с записью в
-        // PATH, которую добавил install.ps1.
-        if fs::remove_dir(dir).is_ok() || !dir.exists() {
+        // Каталог программы — только наш: пустой (или с одним
+        // переименованным `.old`, который удалится после выхода) удаляется
+        // вместе с записью в PATH, которую добавил install.ps1.
+        let only_old = fs::read_dir(dir).is_ok_and(|rd| {
+            rd.flatten().all(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.starts_with(".sudact-mcp-rs") && n.ends_with(".old")
+            })
+        });
+        if fs::remove_dir(dir).is_ok() || !dir.exists() || only_old {
             match windows::remove_from_user_path(dir) {
                 Ok(true) => println!("{} убран из PATH", dir.display()),
                 Ok(false) => {}
