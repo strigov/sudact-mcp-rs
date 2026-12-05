@@ -302,6 +302,141 @@ async fn operative_missing_is_noted() {
     );
 }
 
+/// Описательная часть без маркера «УСТАНОВИЛ:» («суд, исследовав материалы
+/// дела, установил следующее:»), резолютив — в конце длинного акта: не весь
+/// текст, а начало, пропуск и резолютив; после потолка ответа резолютив остаётся.
+#[tokio::test]
+async fn operative_without_reasoning_marker_keeps_operative_part() {
+    let fake = FakeUpstream::empty();
+    let mut d = decision(
+        Section::Arbitral,
+        "NoReasoning01",
+        "Решение",
+        Default::default(),
+        Vec::new(),
+    );
+    let body = "Суд, исследовав материалы дела, установил следующее: истец поставил товар, ответчик его не оплатил.\n"
+        .repeat(800);
+    d.text = format!(
+        "АРБИТРАЖНЫЙ СУД ГОРОДА МОСКВЫ\nРЕШЕНИЕ\nДело № А40-1/2025\n{body}РЕШИЛ:\nвзыскать с ответчика 100 000 руб. долга.\n"
+    );
+    d.parts = parse::mark_parts(&d.text);
+    assert_eq!(d.parts.reasoning_start, None);
+    let start = d.parts.operative_start.unwrap();
+    assert!(start > 40_000, "{start}");
+    fake.with_decision(d.clone());
+    let mut out = services(&fake, Profile::None)
+        .get_decision(
+            DecisionInput {
+                section: Some(Section::Arbitral),
+                ..input("NoReasoning01")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.view, View::Operative);
+    let op = parse::operative(&d.text, &d.parts).unwrap();
+    let text = out.text.clone().unwrap();
+    assert!(text.starts_with("АРБИТРАЖНЫЙ СУД ГОРОДА МОСКВЫ"));
+    assert!(text.ends_with(&format!("\n[…]\n{op}")), "{text}");
+    assert!(text.chars().count() < 3_000);
+    let gap = out.gap.unwrap();
+    assert_eq!(
+        (gap.start, gap.end),
+        (parse::parts::HEAD_FALLBACK_CHARS, start)
+    );
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("описательной части не размечено")),
+        "{:?}",
+        out.notes
+    );
+    let rendered = out.fit(sudact_mcp::mcp::MAX_RESPONSE_CHARS);
+    assert!(!out.truncated);
+    assert!(rendered.contains("РЕШИЛ:\nвзыскать с ответчика 100 000 руб. долга."));
+    assert!(rendered.contains(&format!(
+        "символы 0–1 500 и {}–{} из {}",
+        digits(start),
+        digits(d.char_count()),
+        digits(d.char_count())
+    )));
+    assert!(
+        rendered.contains("view = full, offset = 1500"),
+        "{rendered}"
+    );
+
+    // view=head по тому же правилу: первые HEAD_FALLBACK_CHARS символов, а не весь
+    // текст до резолютива, с тем же примечанием.
+    let mut out = services(&fake, Profile::None)
+        .get_decision(
+            DecisionInput {
+                section: Some(Section::Arbitral),
+                view: Some(View::Head),
+                ..input("NoReasoning01")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let text = out.text.clone().unwrap();
+    assert!(text.starts_with("АРБИТРАЖНЫЙ СУД ГОРОДА МОСКВЫ"));
+    assert_eq!(text.chars().count(), parse::parts::HEAD_FALLBACK_CHARS);
+    assert!(out.gap.is_none());
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("описательной части не размечено")),
+        "{:?}",
+        out.notes
+    );
+    let rendered = out.fit(sudact_mcp::mcp::MAX_RESPONSE_CHARS);
+    assert!(!out.truncated);
+    assert!(rendered.contains(&format!("символы 0–1 500 из {}", digits(d.char_count()))));
+
+    // Резолютив близко к началу: шапка переходит прямо в него, весь текст.
+    let mut d = decision(
+        Section::Arbitral,
+        "NoReasoning02",
+        "Определение",
+        Default::default(),
+        Vec::new(),
+    );
+    d.text =
+        "АРБИТРАЖНЫЙ СУД\nОПРЕДЕЛЕНИЕ\nДело № А40-2/2025\nОПРЕДЕЛИЛ:\nвозвратить заявление.".into();
+    d.parts = parse::mark_parts(&d.text);
+    assert_eq!(d.parts.reasoning_start, None);
+    fake.with_decision(d.clone());
+    let out = services(&fake, Profile::None)
+        .get_decision(
+            DecisionInput {
+                section: Some(Section::Arbitral),
+                ..input("NoReasoning02")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.text.as_deref(), Some(d.text.as_str()));
+    assert!(out.gap.is_none());
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    // view=head: шапка — как прежде, до резолютива, без примечания.
+    let out = services(&fake, Profile::None)
+        .get_decision(
+            DecisionInput {
+                section: Some(Section::Arbitral),
+                view: Some(View::Head),
+                ..input("NoReasoning02")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.text.as_deref(), Some(parse::head(&d.text, &d.parts)));
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+}
+
 #[tokio::test]
 async fn bare_id_probes_sections() {
     // В regular нет — найден в arbitral.

@@ -21,7 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use chrono::NaiveDate;
 use governor::DefaultDirectRateLimiter;
-use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, REFERER};
+use reqwest::Url;
+use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, LOCATION, REFERER};
 use reqwest::redirect;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -30,7 +31,7 @@ use super::breaker::{Breaker, BreakerConfig, Pass, Rejection};
 use super::budget::DailyBudget;
 use super::config::UpstreamConfig;
 use super::lock;
-use super::queue::LaneQueue;
+use super::queue::{LaneQueue, Slot};
 use super::retry::{XorShift, next_poll_wait, retry_base, with_jitter};
 use super::sequence::{Flights, SearchLanes};
 use super::source::AjaxInterpreter;
@@ -43,8 +44,9 @@ use crate::domain::{
     Section, UpstreamError,
 };
 
-/// Предел цепочки перенаправлений.
-const MAX_REDIRECTS: usize = 5;
+/// Предел цепочки перенаправлений. Каждый переход — отдельный запрос: он
+/// проходит очередь, ограничитель частоты, выключатель и суточный потолок.
+const MAX_REDIRECTS: usize = 3;
 
 /// Предел размера тела ответа: страница акта — сотни килобайт.
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -96,6 +98,8 @@ enum Outcome {
     Pending,
     /// Код HTTP (страницы, которые разбирает вызывающий, и ошибки).
     Http(u16),
+    /// Допустимое перенаправление (3xx): переход выполняется, это не сбой.
+    Redirect(u16),
     Network,
     Timeout,
     TooLarge,
@@ -108,7 +112,7 @@ impl Outcome {
         match self {
             Outcome::Class(c) => c.as_str().to_string(),
             Outcome::Pending => "pending".to_string(),
-            Outcome::Http(code) => format!("http_{code}"),
+            Outcome::Http(code) | Outcome::Redirect(code) => format!("http_{code}"),
             Outcome::Network => "network".to_string(),
             Outcome::Timeout => "timeout".to_string(),
             Outcome::TooLarge => "too_large".to_string(),
@@ -119,7 +123,7 @@ impl Outcome {
     fn is_problem(&self) -> bool {
         match self {
             Outcome::Class(c) => !matches!(c, ResponseClass::Ok | ResponseClass::Empty),
-            Outcome::Pending | Outcome::Cancelled => false,
+            Outcome::Pending | Outcome::Cancelled | Outcome::Redirect(_) => false,
             Outcome::Http(code) => !(200..300).contains(code),
             Outcome::Network | Outcome::Timeout | Outcome::TooLarge => true,
         }
@@ -164,10 +168,25 @@ enum Reply {
         status: u16,
         body: String,
     },
-    /// Не-2xx; тело не читается.
+    /// 3xx; `to` — адрес из `Location` относительно адреса запроса.
+    Redirect {
+        status: u16,
+        to: Option<Url>,
+    },
+    /// Прочие не-2xx; тело не читается.
     Status(u16),
     Net(NetError),
     TooLarge,
+}
+
+/// Состоявшийся запрос. Адрес нужен только для поиска петли перенаправлений
+/// и никуда не записывается.
+struct Sent<'a> {
+    reply: Reply,
+    elapsed: Duration,
+    url: String,
+    /// Место в очереди: освобождается при сбросе.
+    _slot: Slot<'a>,
 }
 
 /// Куда отправляется запрос.
@@ -354,18 +373,6 @@ impl SudactClient {
         let urls = Endpoints::new(&cfg.base_url)?;
         let quota = cfg.quota()?;
 
-        let host = urls.host().to_string();
-        let https = urls.is_https();
-        let policy = redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() > MAX_REDIRECTS
-                || !redirect_allowed(&host, https, attempt.url())
-            {
-                // Ответ 3xx вернётся вызывающему и станет ошибкой `Unavailable`.
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        });
         let builder = reqwest::Client::builder()
             .tls_backend_rustls()
             .user_agent(cfg.user_agent.clone())
@@ -375,7 +382,8 @@ impl SudactClient {
             .deflate(true)
             .timeout(cfg.request_timeout)
             .connect_timeout(cfg.connect_timeout)
-            .redirect(policy)
+            // Перенаправления проходит `exchange`: каждый переход — через очередь.
+            .redirect(redirect::Policy::none())
             .pool_max_idle_per_host(cfg.max_connections);
         let builder = match &cfg.proxy {
             Some(proxy) => builder
@@ -484,7 +492,8 @@ impl SudactClient {
             .await
         {
             Err(UpstreamError::NotFound) => Err(inner.fail(UpstreamError::Unavailable {
-                reason: "адрес автодополнения sudact ответил HTTP 404".to_string(),
+                reason: "адрес автодополнения sudact ответил «страницы нет» (HTTP 404 или 410)"
+                    .to_string(),
                 retry_after: None,
             })),
             other => other,
@@ -704,16 +713,20 @@ impl Inner {
     }
 
     /// Один HTTP-запрос: очередь, частота, потолок, отправка, чтение тела.
+    /// `hop` — адрес перехода по перенаправлению вместо адреса вызова.
     /// Ошибка — только если запрос не состоялся (выключатель, потолок, отмена).
+    /// Место в очереди возвращается вместе с ответом: вызывающий держит его,
+    /// пока не учтёт ответ в выключателе.
     async fn send_once(
         &self,
         call: &Call,
+        hop: Option<&str>,
         prio: Priority,
         cancel: &CancellationToken,
         pass: Pass,
         attempt: u32,
-    ) -> Result<(Reply, Duration), UpstreamError> {
-        let _slot = self
+    ) -> Result<Sent<'_>, UpstreamError> {
+        let slot = self
             .unless_tripped(pass, self.queue.acquire(prio, cancel))
             .await??;
         cancellable(
@@ -727,26 +740,44 @@ impl Inner {
             lock(&self.stats).last_error = Some(describe(&e));
             return Err(e);
         }
-        let url = match &call.addr {
-            Addr::Fixed(url) => url.clone(),
-            Addr::DocAjax { query } => self.urls.doc_ajax(call.section, query, self.next_stamp()),
+        let url = match (hop, &call.addr) {
+            (Some(url), _) => url.to_string(),
+            (None, Addr::Fixed(url)) => url.clone(),
+            (None, Addr::DocAjax { query }) => {
+                self.urls.doc_ajax(call.section, query, self.next_stamp())
+            }
         };
         let started = Instant::now();
         let request = async {
             match self
                 .http
-                .get(url)
+                .get(url.as_str())
                 .headers(call.headers.clone())
                 .send()
                 .await
             {
                 Ok(resp) if resp.status().is_success() => read_body(resp).await,
+                Ok(resp) if resp.status().is_redirection() => Reply::Redirect {
+                    status: resp.status().as_u16(),
+                    to: resp
+                        .headers()
+                        .get(LOCATION)
+                        // Как у reqwest: UTF-8 без экранирования допустим,
+                        // `join` закодирует его в адресе.
+                        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                        .and_then(|loc| resp.url().join(loc).ok()),
+                },
                 Ok(resp) => Reply::Status(resp.status().as_u16()),
                 Err(e) => Reply::Net(NetError::of(&e)),
             }
         };
         match cancellable(cancel, request).await {
-            Ok(reply) => Ok((reply, started.elapsed())),
+            Ok(reply) => Ok(Sent {
+                reply,
+                elapsed: started.elapsed(),
+                url,
+                _slot: slot,
+            }),
             Err(e) => {
                 // Запрос ушёл на сайт: запись в журнале нужна и без ответа.
                 let elapsed = started.elapsed();
@@ -770,16 +801,50 @@ impl Inner {
             .fold(url, usize::max)
     }
 
+    /// Адрес следующего перехода по перенаправлению: только внутри sudact
+    /// (как [`redirect_allowed`]), не больше [`MAX_REDIRECTS`] переходов и без
+    /// возврата на уже запрошенный адрес.
+    fn redirect_target(
+        &self,
+        to: Option<Url>,
+        hops: usize,
+        visited: &[String],
+    ) -> Result<String, UpstreamError> {
+        let reason = match to {
+            Some(to) if redirect_allowed(self.urls.host(), self.urls.is_https(), &to) => {
+                let to = String::from(to);
+                if visited.contains(&to) {
+                    "перенаправление sudact по кругу"
+                } else if hops >= MAX_REDIRECTS {
+                    "слишком длинная цепочка перенаправлений sudact"
+                } else {
+                    return Ok(to);
+                }
+            }
+            _ => "недопустимое перенаправление: без адреса, за пределы sudact или с https на http",
+        };
+        Err(UpstreamError::Unavailable {
+            reason: reason.to_string(),
+            retry_after: None,
+        })
+    }
+
     /// Запрос с повторами и распознаванием кода ответа. Успешное тело
     /// превращает `classify`; он же даёт класс для журнала (иначе — код HTTP).
-    /// Сбои сети и 5xx после повторов, прочие 4xx и недопустимые
-    /// перенаправления считаются сбоями выключателя; 403 и 429 — блокировкой.
-    /// 404 — ничем: страницы не существует (для адресов поиска 404 переводит в
-    /// сбой [`Self::search_endpoint`]). Отказ из-за размера запроса (413, 414,
-    /// 431 и 400 на длинный запрос) — тоже ничем: его вызвал ввод одного
-    /// вызывающего, и выключатель не должен из-за него останавливать запросы
-    /// всех остальных. Ошибка тогда — `Unavailable` с советом сократить запрос,
-    /// без повторов.
+    /// Сбои сети, 5xx и 408 после повторов, прочие 4xx и недопустимые
+    /// перенаправления считаются сбоями выключателя; 403, 429 и класс `blocked`
+    /// от `classify` — блокировкой. 404 и 410 — ничем: страницы нет (для
+    /// адресов поиска 404 переводит в сбой [`Self::search_endpoint`]). Отказ из-за
+    /// размера запроса (413, 414, 431 и 400 на длинный запрос) — тоже ничем: его
+    /// вызвал ввод одного вызывающего, и выключатель не должен из-за него
+    /// останавливать запросы всех остальных. Ошибка тогда — `Unavailable` с
+    /// советом сократить запрос, без повторов.
+    ///
+    /// Перенаправления (3xx) проходятся здесь, каждый переход — отдельным
+    /// запросом через очередь, ограничитель частоты, выключатель и суточный
+    /// потолок; повтор после сбоя идёт по последнему адресу цепочки.
+    /// Блокировка и сбой фиксируются, пока место в очереди ещё занято: следующий
+    /// ожидающий уже видит разомкнутый выключатель.
     async fn exchange<T>(
         &self,
         call: &Call,
@@ -789,32 +854,67 @@ impl Inner {
         mut classify: impl FnMut(String) -> (T, Option<Outcome>),
     ) -> Result<T, UpstreamError> {
         let attempts = self.cfg.retries.saturating_add(1);
-        let mut attempt: u32 = 0;
+        let mut attempt: u32 = 1;
+        // Адрес после перенаправления, число переходов и запрошенные адреса.
+        let mut hop: Option<String> = None;
+        let mut hops: usize = 0;
+        let mut visited: Vec<String> = Vec::new();
         loop {
-            attempt += 1;
-            let (reply, elapsed) = self.send_once(call, prio, cancel, pass, attempt).await?;
+            let Sent {
+                reply,
+                elapsed,
+                url,
+                _slot: slot,
+            } = self
+                .send_once(call, hop.as_deref(), prio, cancel, pass, attempt)
+                .await?;
+            visited.push(url);
             let record = |outcome: Outcome, status: Option<u16>| {
                 self.record(call, prio, attempt, elapsed, &outcome, status);
             };
             let retryable = match reply {
                 Reply::Body { status, body } => {
                     let (value, outcome) = classify(body);
-                    record(outcome.unwrap_or(Outcome::Http(status)), Some(status));
+                    let outcome = outcome.unwrap_or(Outcome::Http(status));
+                    let blocked = outcome == Outcome::Class(ResponseClass::Blocked);
+                    record(outcome, Some(status));
+                    if blocked {
+                        return Err(self.block());
+                    }
                     return Ok(value);
+                }
+                Reply::Redirect { status, to } => {
+                    let next = self.redirect_target(to, hops, &visited);
+                    // Допустимый переход — обычная запись, недопустимый — предупреждение.
+                    record(
+                        if next.is_ok() {
+                            Outcome::Redirect(status)
+                        } else {
+                            Outcome::Http(status)
+                        },
+                        Some(status),
+                    );
+                    let next = next.map_err(|e| self.fail(e))?;
+                    // Переход — новый запрос: место в очереди отдаётся.
+                    drop(slot);
+                    hops += 1;
+                    hop = Some(next);
+                    continue;
                 }
                 Reply::Status(status @ (403 | 429)) => {
                     record(Outcome::Class(ResponseClass::Blocked), Some(status));
                     return Err(self.block());
                 }
-                Reply::Status(404) => {
-                    record(Outcome::Http(404), Some(404));
+                Reply::Status(status @ (404 | 410)) => {
+                    record(Outcome::Http(status), Some(status));
                     return Err(UpstreamError::NotFound);
                 }
                 Reply::Status(status) if rejected_as_too_large(status, self.longest_line(call)) => {
                     record(Outcome::Http(status), Some(status));
                     return Err(too_large_error(status));
                 }
-                Reply::Status(status) if status >= 500 => {
+                // 408: сайт не дождался запроса — сбой связи, а не отказ.
+                Reply::Status(status) if status >= 500 || status == 408 => {
                     record(Outcome::Http(status), Some(status));
                     UpstreamError::Unavailable {
                         reason: format!("sudact ответил HTTP {status}"),
@@ -823,14 +923,8 @@ impl Inner {
                 }
                 Reply::Status(status) => {
                     record(Outcome::Http(status), Some(status));
-                    let reason = if (300..400).contains(&status) {
-                        "недопустимое перенаправление: за пределы sudact или с https на http"
-                            .to_string()
-                    } else {
-                        format!("sudact ответил HTTP {status}")
-                    };
                     return Err(self.fail(UpstreamError::Unavailable {
-                        reason,
+                        reason: format!("sudact ответил HTTP {status}"),
                         retry_after: None,
                     }));
                 }
@@ -867,8 +961,11 @@ impl Inner {
             if attempt >= attempts {
                 return Err(self.fail(retryable));
             }
+            // Пауза перед повтором — без места в очереди.
+            drop(slot);
             let retry = usize::try_from(attempt - 1).unwrap_or(usize::MAX);
             pause(cancel, self.retry_delay(retry)).await?;
+            attempt += 1;
         }
     }
 
@@ -965,6 +1062,8 @@ impl Inner {
                     pause(cancel, wait.min(left)).await?;
                     wait = next_poll_wait(wait).max(min_pause);
                 }
+                // Обычно не доходит: `exchange` уже вернул блокировку по классу
+                // `blocked`; повторный вызов срок паузы не удваивает.
                 AjaxOutcome::NotJson => return Err(self.block()),
                 AjaxOutcome::Landing => return Err(self.fail(landing_error())),
                 AjaxOutcome::Mismatch(detail) => return Err(self.fail(mismatch(detail))),
@@ -1007,6 +1106,7 @@ impl Inner {
                 self.found(SearchPath::Sync);
                 Ok(found)
             }
+            // Как в `search_ajax`: блокировку уже вернул `exchange`.
             AjaxOutcome::NotJson => Err(self.block()),
             AjaxOutcome::Landing => Err(self.fail(landing_error())),
             AjaxOutcome::Mismatch(detail) => Err(self.fail(mismatch(detail))),
@@ -1016,13 +1116,13 @@ impl Inner {
         }
     }
 
-    /// 404 на адресе поиска — не «нет такой страницы»: адрес строит сервер, и
+    /// 404 (и 410) на адресе поиска — не «нет такой страницы»: адрес строит сервер, и
     /// 404 значит, что сайт сменил схему (architecture.md, 5.4). Это сбой
     /// выключателя, а ошибка `Unavailable` допускает запасной путь.
     fn search_endpoint<T>(&self, r: Result<T, UpstreamError>) -> Result<T, UpstreamError> {
         match r {
             Err(UpstreamError::NotFound) => Err(self.fail(UpstreamError::Unavailable {
-                reason: "адрес поиска sudact ответил HTTP 404".to_string(),
+                reason: "адрес поиска sudact ответил «страницы нет» (HTTP 404 или 410)".to_string(),
                 retry_after: None,
             })),
             other => other,
@@ -1065,6 +1165,9 @@ mod tests {
         assert!(!Outcome::Cancelled.is_problem());
         assert!(!Outcome::Http(200).is_problem());
         assert!(Outcome::Http(503).is_problem());
+        assert_eq!(Outcome::Redirect(302).label(), "http_302");
+        assert!(!Outcome::Redirect(302).is_problem());
+        assert!(Outcome::Http(302).is_problem());
         assert!(Outcome::Class(ResponseClass::Blocked).is_problem());
         assert!(!Outcome::Class(ResponseClass::Ok).is_problem());
         assert!(!Outcome::Pending.is_problem());

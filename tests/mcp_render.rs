@@ -312,6 +312,70 @@ fn decision_operative_reports_real_ranges() {
         "{}",
         t.lines().find(|l| l.starts_with("Текст (")).unwrap_or("")
     );
+    // Продолжение названо конкретным смещением в акте, а не «offset и max_chars».
+    assert_eq!(v["next_offset"].as_u64(), Some(end as u64));
+    assert!(
+        t.contains(&format!("продолжение — view=full, offset={end}.")),
+        "{t}"
+    );
+    assert!(t.contains(&format!("Продолжение текста: view = full, offset = {end}")));
+
+    // Усечено внутри шапки: продолжение — с места обрыва, до пропуска.
+    let mut big = out.clone();
+    big.text = Some(format!("{}\n[…]\n{op}", "Ш\n".repeat(30_000)));
+    big.char_count = 120_000;
+    big.gap = Some(TextGap {
+        start: 60_000,
+        end: 115_000,
+    });
+    let (t, v) = respond(big, MAX_RESPONSE_CHARS).unwrap();
+    assert_eq!(v["truncated"], true);
+    let kept = char_len(v["text"].as_str().unwrap());
+    assert!(kept < 60_000);
+    assert_eq!(v["next_offset"].as_u64(), Some(kept as u64));
+    assert!(
+        t.contains(&format!("продолжение — view=full, offset={kept}.")),
+        "{t}"
+    );
+    assert!(!t.contains("с offset и max_chars"), "{t}");
+}
+
+/// Усечение под потолок в режимах head и operative: строка пропуска и строка
+/// продолжения входят в оценку места — ответ не длиннее потолка, а примечание,
+/// продолжение и акты дела не срезаны.
+#[test]
+fn decision_truncated_head_and_operative_fit_cap() {
+    for max in [MAX_RESPONSE_CHARS, 20_000, 5_000] {
+        // operative: шапка 0–1 500, пропуск до 115 000, резолютив длиннее потолка
+        // и без переводов строк — режется ровно по бюджету.
+        let mut op = decision_output(
+            format!("{}\n[…]\n{}", "Ш".repeat(1500), "Р".repeat(60_000)),
+            0,
+            175_000,
+        );
+        op.view = View::Operative;
+        op.gap = Some(TextGap {
+            start: 1500,
+            end: 115_000,
+        });
+        // head: неразмеченная шапка, тоже длиннее потолка.
+        let mut head = decision_output("Ш".repeat(78_000), 0, 100_000);
+        head.view = View::Head;
+        for (out, gap) in [(op, true), (head, false)] {
+            let (t, v) = respond(out, max).unwrap();
+            assert!(char_len(&t) <= max, "{max}: {} символов", char_len(&t));
+            assert_eq!(v["truncated"], true);
+            let next = v["next_offset"].as_u64().unwrap();
+            assert!(
+                t.contains(&format!("Продолжение текста: view = full, offset = {next}")),
+                "{t}"
+            );
+            assert!(t.contains(&format!("продолжение — view=full, offset={next}.")));
+            assert_eq!(t.contains("Пропуск «[…]»"), gap);
+            assert!(t.contains("Другие акты этого дела (1):"), "{max}: {t}");
+            assert!(!t.contains("превышен потолок"), "{t}");
+        }
+    }
 }
 
 /// Ссылка на акт целиком — только когда в ответе не весь текст акта.

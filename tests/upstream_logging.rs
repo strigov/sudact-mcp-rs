@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::http::header::LOCATION;
 use axum::http::{StatusCode, Uri};
 use axum::response::IntoResponse;
 use serde_json::Value;
@@ -85,6 +86,10 @@ async fn log_has_one_event_per_request_and_no_query() {
                     "doc_ajax_regular_results_page1.json"
                 };
                 (StatusCode::OK, fixture(name)).into_response()
+            } else if uri.path() == "/regular/doc/Moved001/" {
+                (StatusCode::FOUND, [(LOCATION, "/regular/doc/Target01/")]).into_response()
+            } else if uri.path() == "/regular/doc/Target01/" {
+                (StatusCode::OK, "<html></html>").into_response()
             } else if uri.path() == "/regular/doc/SlowDoc1/" {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 (StatusCode::OK, "<html></html>").into_response()
@@ -155,12 +160,22 @@ async fn log_has_one_event_per_request_and_no_query() {
         "отмена не меняет последний класс ответа"
     );
 
+    // Допустимое перенаправление: по записи на переход, без предупреждения.
+    let moved = PageTarget::Doc(DocRef::new(
+        Section::Regular,
+        DocId::parse("Moved001").unwrap(),
+    ));
+    client
+        .fetch_html(&moved, Priority::Interactive, &never)
+        .await
+        .unwrap();
+
     let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
     let events: Vec<&str> = log
         .lines()
         .filter(|l| l.contains("запрос к sudact"))
         .collect();
-    assert_eq!(events.len(), 4, "одна запись на запрос: {log}");
+    assert_eq!(events.len(), 6, "одна запись на запрос: {log}");
 
     let has = |line: &str, field: &str, value: &str| {
         line.contains(&format!("{field}=\"{value}\"")) || line.contains(&format!("{field}={value}"))
@@ -173,6 +188,15 @@ async fn log_has_one_event_per_request_and_no_query() {
     assert!(has(events[2], "outcome", "http_404"));
     assert!(has(events[2], "lane", "background"));
     assert!(has(events[3], "outcome", "cancelled"));
+    assert!(events[2].contains("WARN"), "404 — предупреждение: {log}");
+    assert!(has(events[4], "outcome", "http_302"));
+    assert!(has(events[4], "http_status", "302"));
+    assert!(
+        events[4].contains("INFO"),
+        "переход — не предупреждение: {log}"
+    );
+    assert!(has(events[5], "outcome", "http_200"));
+    assert!(events[5].contains("INFO"));
     for line in &events {
         assert!(has(line, "section", "regular"));
         assert!(has(line, "attempt", "1"));
@@ -191,6 +215,8 @@ async fn log_has_one_event_per_request_and_no_query() {
         "127.0.0.1",
         "Missing404",
         "SlowDoc1",
+        "Moved001",
+        "Target01",
         req.cache_key().as_str(),
         req.search_key().as_str(),
     ] {

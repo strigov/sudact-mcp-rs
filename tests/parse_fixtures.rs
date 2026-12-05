@@ -495,6 +495,16 @@ fn decision_parts_and_reading() {
                 .contains("регресс")
         );
     }
+    // Фраза через разрыв абзаца («суд\n\nРЕШИЛ:») находится.
+    let fragments = parse::find_fragments(t, "суд решил", 10, 10);
+    assert_eq!(fragments.len(), 1);
+    assert!(fragments[0].text.contains("суд\n\nРЕШИЛ"));
+    let at: String = t
+        .chars()
+        .skip(fragments[0].offset)
+        .take(fragments[0].text.chars().count())
+        .collect();
+    assert_eq!(at, fragments[0].text);
 
     // Чтение частями по символам собирает текст без потерь.
     let mut offset = 0;

@@ -60,6 +60,8 @@ pub struct CallEnv {
     pub max_chars: usize,
     /// Добавлять `structuredContent` к успешному ответу (`--structured-output`).
     pub structured: bool,
+    /// Ссылка для коннектора в локальном HTTP-режиме — в ответ `sudact_status`.
+    pub connector_url: Option<String>,
 }
 
 /// Выполняет включённый инструмент `kind` и собирает результат.
@@ -136,8 +138,15 @@ pub async fn call_tool(
             .await
         }
         ToolKind::Status => {
+            let url = env.connector_url.clone();
             run(env, kind, args, ctx, |b, _: StatusInput, _| async move {
-                b.status().await
+                let mut s = b.status().await?;
+                if let Some(u) = url {
+                    s.notes.push(format!(
+                        "локальный HTTP-режим: ссылка для коннектора claude.ai и ChatGPT — {u}. Если в ней адрес 127.0.0.1, укажите адрес своего туннеля в настройке «Публичный адрес туннеля» (SUDACT_PUBLIC_URL)."
+                    ));
+                }
+                Ok(s)
             })
             .await
         }

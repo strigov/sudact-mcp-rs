@@ -124,6 +124,50 @@ pub(crate) fn strict_sections(
     Ok(plan)
 }
 
+/// Регион, заданный кодом, при поиске по нескольким разделам. Коды
+/// справочников разделов пересекаются и значат разное (1027 у общей
+/// юрисдикции — Еврейская автономная область, у арбитража — Московский
+/// судебный округ): без проверки один из разделов молча искал бы по другому
+/// региону. Если код есть в справочниках нескольких разделов плана под
+/// разными названиями — `invalid_argument` с перечнем значений. Название
+/// региона по-прежнему ищется в справочнике каждого раздела.
+pub(super) fn check_area_code(
+    sections: &[Section],
+    raw: &RawFilters,
+    dicts: &Dicts,
+) -> Result<(), ToolError> {
+    if sections.len() < 2 {
+        return Ok(());
+    }
+    let Some(a) = clean(&raw.area) else {
+        return Ok(());
+    };
+    let meanings: Vec<(Section, String)> = sections
+        .iter()
+        .filter_map(|&s| dicts.area_by_code(s, &a).map(|e| (s, e.name)))
+        .collect();
+    if meanings.windows(2).all(|w| w[0].1 == w[1].1) {
+        return Ok(());
+    }
+    let listed: Vec<String> = meanings
+        .iter()
+        .map(|(s, n)| format!("{} — «{n}»", s.as_str()))
+        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for (_, n) in meanings {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    Err(ToolError::invalid(format!(
+        "area: код «{}» в справочниках разделов значит разное: {}.",
+        shown(&a),
+        listed.join("; ")
+    ))
+    .with_action("Укажите регион названием или ограничьте scope одним разделом.")
+    .with_suggestions(names))
+}
+
 /// Приводит фильтры к запросу каждого раздела плана. Регион и инстанция —
 /// коды справочника раздела: у мировых судей коды регионов свои, у
 /// арбитража вместо регионов — судебные округа. Раздел, в справочнике
@@ -135,6 +179,7 @@ pub(crate) fn resolve_sections(
     raw: &RawFilters,
     dicts: &Dicts,
 ) -> Result<Vec<(Section, SiteQuery)>, ToolError> {
+    check_area_code(&plan.sections, raw, dicts)?;
     let mut out: Vec<(Section, SiteQuery)> = Vec::with_capacity(plan.sections.len());
     let mut first_err: Option<ToolError> = None;
     for &s in &plan.sections {
@@ -589,6 +634,63 @@ mod tests {
         assert_eq!(t.chars().count(), SNIPPET_CHARS);
         assert!(t.ends_with('…'));
         assert_eq!(trim_snippet("коротко"), "коротко");
+    }
+
+    fn plan(sections: &[Section]) -> ScopePlan {
+        ScopePlan {
+            sections: sections.to_vec(),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn area(a: &str) -> RawFilters {
+        RawFilters {
+            area: Some(a.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn area_code_with_different_meanings_is_rejected() {
+        let dicts = Dicts::embedded();
+        let all = [Section::Regular, Section::Magistrate, Section::Arbitral];
+        let mut p = plan(&all);
+        let e = resolve_sections(&mut p, &area("1027"), dicts).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert!(
+            e.message
+                .contains("regular — «Еврейская автономная область»")
+        );
+        assert!(e.message.contains("arbitral — «Московский судебный округ»"));
+        assert_eq!(
+            e.suggestions,
+            vec![
+                "Еврейская автономная область".to_string(),
+                "Московский судебный округ".to_string()
+            ]
+        );
+        // в одном разделе код однозначен
+        let mut p = plan(&[Section::Arbitral]);
+        let q = resolve_sections(&mut p, &area("1027"), dicts).unwrap();
+        assert_eq!(q[0].1.area.as_deref(), Some("1027"));
+    }
+
+    #[test]
+    fn area_names_and_unique_codes_work_across_sections() {
+        let dicts = Dicts::embedded();
+        let all = [Section::Regular, Section::Magistrate, Section::Arbitral];
+        // название ищется в справочнике каждого раздела
+        let mut p = plan(&all);
+        let q = resolve_sections(&mut p, &area("Еврейская автономная область"), dicts).unwrap();
+        assert_eq!(p.sections, vec![Section::Regular, Section::Magistrate]);
+        assert_eq!(q[0].1.area.as_deref(), Some("1027"));
+        assert!(q[1].1.area.is_some());
+        // код только одного раздела: остальные пропущены, как и прежде
+        let mut p = plan(&all);
+        let q = resolve_sections(&mut p, &area("1011"), dicts).unwrap();
+        assert_eq!(p.sections, vec![Section::Regular]);
+        assert_eq!(q[0].1.area.as_deref(), Some("1011"));
+        assert_eq!(p.skipped.len(), 2);
     }
 
     #[test]

@@ -34,6 +34,18 @@ MCP-сервер для поиска судебной практики РФ на
 - **Бережно к контексту модели.** Ответ — компактный текст без `structuredContent` (Claude Code при нём показывает модели только JSON, почти вдвое длиннее; включается `--structured-output`). Параметры описаны в описаниях инструментов, а не в схемах. Акт по умолчанию читается в виде «шапка и резолютив»; много актов — выгрузкой `sudact_export` в файлы, а не в разговор. Замеры — [`docs/research.md`](docs/research.md), 5.4.
 - **Обе эпохи протокола MCP** на одном адресе (`2026-07-28` без состояния и прежние ревизии через `initialize`).
 
+## Установка без своего сервера
+
+Сервер ставится на компьютер пользователя; клиент Claude сам запускает его и останавливает. Запросы к sudact.ru идут с вашего адреса — если включён VPN, добавьте `sudact.ru` в его исключения.
+
+| Клиент | Как поставить |
+|---|---|
+| Claude Code | Плагин из маркетплейса [`strigov-cc-plugins`](https://github.com/strigov/strigov-cc-plugins): `/plugin install sudact@strigov-cc-plugins`; бинарник своей платформы скачивается из выпуска при первом запуске |
+| Claude Desktop (macOS, Windows) | Пакет `sudact-mcp-rs-<версия>.mcpb` из [выпусков](https://github.com/strigov/sudact-mcp-rs/releases), двойной щелчок |
+| claude.ai, телефон, ChatGPT | Локальный HTTP-режим (`--local-http`) и ваш туннель — [`docs/tunnel.md`](docs/tunnel.md); либо сервер на VPS |
+
+Подробно, с ручной установкой и настройками — [`docs/install.md`](docs/install.md).
+
 ## Быстрый старт
 
 Сборка (нужен Rust 1.88+):
@@ -72,6 +84,7 @@ sudact-mcp-rs doctor
 | `capture-fixtures --out DIR` | Снятие эталонных страниц (только открытые адреса) |
 | `jobs list\|cancel\|delete` | Задания сбора выборки (нужен `--data-dir` сервера) |
 | `hash-token` | SHA-256 токена для `SUDACT_TOKEN_HASHES` |
+| `share-url` | Ссылка для коннектора в локальном HTTP-режиме (`--local-http`) |
 
 Настройки — флагами или переменными окружения (`sudact-mcp-rs --help`, `docs/operations.md`, раздел 6), в том числе `--structured-output`, `--export-dir`, `--public-url`, `--export-ttl-hours`.
 
@@ -84,6 +97,8 @@ sudact-mcp-rs doctor
 | [`docs/architecture.md`](docs/architecture.md) | Целевая архитектура: слои, доступ к sudact, инструменты, сбор выборки, скилл, развёртывание, план работ |
 | [`docs/casuslegal-synergy.md`](docs/casuslegal-synergy.md) | Совместная работа с CasusLegal: кто за что отвечает, правила соседства, стыковка данных, сценарии |
 | [`docs/operations.md`](docs/operations.md) | Эксплуатация: VPS, Caddy, systemd, токены, подключение клиентов, канарейка, резервные копии |
+| [`docs/install.md`](docs/install.md) | Локальная установка: плагин Claude Code, пакет `.mcpb`, ручная установка, где данные |
+| [`docs/tunnel.md`](docs/tunnel.md) | Веб-версия, телефон и ChatGPT при локальной установке: туннель, ссылка коннектора, VPN |
 
 Там, где `architecture.md` расходится с `idea.md`, действует `architecture.md`; список расхождений — в его разделе 1.
 
@@ -102,6 +117,9 @@ src/
   api/       вход и выход инструментов
 assets/      инструкции профилей, описания инструментов, скилл, темы методики, справочники
 deploy/      systemd, Caddy, сценарий доставки
+.claude-plugin/plugin.json   плагин Claude Code
+scripts/     запуск сервера из плагина: загрузка бинарника выпуска
+packaging/   пакет .mcpb для Claude Desktop
 tests/       тесты и эталонные страницы sudact
 ```
 

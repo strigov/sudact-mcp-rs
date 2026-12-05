@@ -141,17 +141,30 @@ pub struct Fragment {
     pub text: String,
 }
 
-/// Фрагменты вокруг вхождений `needle` (без учёта регистра и различия «е»/«ё»),
+/// Фрагменты вокруг вхождений `needle` (без учёта регистра, различия «е»/«ё»
+/// и числа пробельных символов подряд: «суд решил» находит «суд\n\nРЕШИЛ»),
 /// по `radius` символов с каждой стороны; пересекающиеся окна сливаются;
 /// не больше `max` фрагментов.
 pub fn find_fragments(text: &str, needle: &str, radius: usize, max: usize) -> Vec<Fragment> {
-    let needle = fold(needle.trim());
+    let needle = fold(needle)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if needle.is_empty() || max == 0 {
         return Vec::new();
     }
     let chars: Vec<char> = text.chars().collect();
-    // Свёртка сохраняет число символов, поэтому номера символов совпадают с исходными.
-    let hay: String = chars.iter().copied().map(fold_char).collect();
+    // Свёрнутый текст: серии пробельных символов схлопнуты в один пробел;
+    // `orig[i]` — номер исходного символа для i-го символа свёртки.
+    let mut hay = String::with_capacity(text.len());
+    let mut orig: Vec<usize> = Vec::with_capacity(chars.len());
+    for (i, c) in chars.iter().copied().map(fold_char).enumerate() {
+        if c == ' ' && hay.ends_with(' ') {
+            continue;
+        }
+        hay.push(c);
+        orig.push(i);
+    }
     let needle_chars = needle.chars().count();
     let mut windows: Vec<(usize, usize)> = Vec::new();
     let (mut seen_byte, mut seen_char) = (0, 0);
@@ -160,11 +173,11 @@ pub fn find_fragments(text: &str, needle: &str, radius: usize, max: usize) -> Ve
         let byte = from + pos;
         seen_char += hay[seen_byte..byte].chars().count();
         seen_byte = byte;
-        let start = seen_char.saturating_sub(radius);
-        let end = seen_char
-            .saturating_add(needle_chars)
-            .saturating_add(radius)
-            .min(chars.len());
+        // Границы совпадения в исходных символах.
+        let first = orig[seen_char];
+        let last = orig[seen_char + needle_chars - 1] + 1;
+        let start = first.saturating_sub(radius);
+        let end = last.saturating_add(radius).min(chars.len());
         match windows.last_mut() {
             Some(w) if start <= w.1 => w.1 = w.1.max(end),
             _ => {
@@ -316,5 +329,35 @@ mod tests {
         assert_eq!(find_fragments(t, "неустойка", 3, 1).len(), 1);
         assert!(find_fragments(t, "  ", 3, 10).is_empty());
         assert!(find_fragments(t, "отсутствует", 3, 10).is_empty());
+    }
+
+    #[test]
+    fn fragments_across_whitespace_runs() {
+        // Разрыв абзаца («\n\n») и неразрывные пробелы не мешают поиску фразы.
+        let t = "руководствуясь ст.199 ГПК РФ, суд\n\nРЕШИЛ:\n\nИск удовлетворить.";
+        let f = find_fragments(t, "суд решил", 2, 10);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].text, ", суд\n\nРЕШИЛ:\n");
+        assert_eq!(
+            t.chars().skip(f[0].offset).take(5).collect::<String>(),
+            ", суд"
+        );
+        // Серии пробелов в искомой строке тоже схлопываются.
+        assert_eq!(
+            find_fragments(t, " суд \t решил ", 0, 10)[0].text,
+            "суд\n\nРЕШИЛ"
+        );
+        let t = "в составе\u{a0}\u{a0}председательствующего\n \nсудьи Иванова";
+        let f = find_fragments(t, "в составе председательствующего судьи", 0, 10);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].offset, 0);
+        assert_eq!(
+            f[0].text,
+            "в составе\u{a0}\u{a0}председательствующего\n \nсудьи"
+        );
+        // Смещения после серии пробелов остаются исходными.
+        let f = find_fragments("а\n\n\nб  неустойка", "неустойка", 1, 10);
+        assert_eq!(f[0].offset, 6);
+        assert_eq!(f[0].text, " неустойка");
     }
 }

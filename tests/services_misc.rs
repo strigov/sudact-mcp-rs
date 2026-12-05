@@ -199,6 +199,56 @@ async fn find_court_validation_and_area() {
 }
 
 #[tokio::test]
+async fn find_court_area_code_with_different_meanings() {
+    // 1027 у общей юрисдикции — Еврейская автономная область, у арбитража —
+    // Московский судебный округ: без раздела арбитраж молча искал бы не там.
+    let fake = FakeUpstream::empty();
+    let svc = services(&fake, Profile::None);
+    let e = svc
+        .find_court(
+            FindCourtInput {
+                name: "Арбитражный суд".into(),
+                area: Some("1027".into()),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    assert!(e.message.contains("arbitral — «Московский судебный округ»"));
+    assert!(e.action.as_deref().unwrap_or_default().contains("section"));
+    assert_eq!(
+        e.suggestions,
+        vec![
+            "Еврейская автономная область".to_string(),
+            "Московский судебный округ".to_string()
+        ]
+    );
+    assert!(fake.searches().is_empty());
+
+    // В одном разделе код однозначен.
+    let out = svc
+        .find_court(
+            FindCourtInput {
+                name: "Арбитражный суд".into(),
+                area: Some("1027".into()),
+                section: Some(Section::Arbitral),
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.searched_sections(), vec![Section::Arbitral]);
+    assert!(
+        fake.searches()
+            .iter()
+            .all(|r| r.query.area.as_deref() == Some("1027"))
+    );
+    assert!(out.courts.is_empty());
+}
+
+#[tokio::test]
 async fn find_court_partial_failure_is_not_not_found() {
     // Пусто в общей юрисдикции, сбой в арбитраже: суда могло не оказаться
     // именно из-за сбоя — это ошибка, а не «не найден, проверьте написание».

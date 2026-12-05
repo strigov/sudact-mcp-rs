@@ -51,6 +51,62 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
+  # Локальная установка (architecture.md, 12.4): плагин, пакет .mcpb, скрипты запуска.
+  packaging:
+    name: Плагин, .mcpb, скрипты запуска
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5.0.0
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: shellcheck -s sh scripts/launch packaging/mcpb/build.sh
+      - name: JSON плагина
+        run: |
+          python3 - <<'PY'
+          import json
+          p = json.load(open(".claude-plugin/plugin.json", encoding="utf-8"))
+          assert p["name"] == "sudact", p["name"]
+          assert p["skills"] == "./assets/skills/", p.get("skills")
+          PY
+          test -f assets/skills/sudact-stats/SKILL.md
+          # Корневой .mcp.json подхватился бы как настройка проекта; bin/ в корне
+          # плагина не принимают claude.ai и Cowork (architecture.md, 12.4).
+          test ! -e .mcp.json
+          test ! -e bin
+      - name: Манифест .mcpb
+        run: npx --yes @anthropic-ai/mcpb@2.1.2 validate packaging/mcpb/manifest.json
+
+  # Пакет .mcpb и плагин несут бинарники под macOS и Windows: сборка не должна
+  # впервые сломаться при выпуске.
+  portable:
+    name: Сборка (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5.0.0
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2.7.8
+      - name: cargo build
+        run: cargo build --locked
+      - name: Проверка запуска
+        run: |
+          target/debug/sudact-mcp-rs --version
+          target/debug/sudact-mcp-rs --data-dir "$RUNNER_TEMP/data" share-url --public-url https://t.example
+
   deny:
     name: cargo-deny (${{ matrix.checks }})
     runs-on: ubuntu-24.04

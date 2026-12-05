@@ -26,8 +26,14 @@ fn init_logging(format: LogFormat) {
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
+    // До разбора и до запуска потоков: значения из форм настроек клиентов
+    // (`.mcpb`, плагин Claude Code) бывают пустыми или неподставленными.
+    let env_warnings = sudact_mcp::config::sanitize_env();
     let cli = Cli::parse();
     init_logging(cli.global.log_format);
+    for w in env_warnings {
+        tracing::warn!("{w}");
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

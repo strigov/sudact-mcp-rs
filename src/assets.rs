@@ -38,20 +38,17 @@ pub enum Profile {
     None,
     /// Рядом CasusLegal: названы его инструменты, `vsrf` запрашивается только явно.
     Casuslegal,
-    /// Рядом КонсультантПлюс (инструменты `consultant_*`).
-    Consultant,
 }
 
 impl Profile {
     /// Все профили.
-    pub const ALL: [Profile; 3] = [Profile::None, Profile::Casuslegal, Profile::Consultant];
+    pub const ALL: [Profile; 2] = [Profile::None, Profile::Casuslegal];
 
     /// Имя профиля, как в настройке `--profile`.
     pub fn as_str(self) -> &'static str {
         match self {
             Profile::None => "none",
             Profile::Casuslegal => "casuslegal",
-            Profile::Consultant => "consultant",
         }
     }
 }
@@ -72,7 +69,7 @@ impl FromStr for Profile {
             .find(|p| p.as_str() == key)
             .ok_or_else(|| {
                 format!(
-                    "неизвестный профиль «{}»: ожидается none, casuslegal или consultant",
+                    "неизвестный профиль «{}»: ожидается none или casuslegal",
                     s.trim()
                 )
             })
@@ -100,7 +97,6 @@ pub fn instructions(profile: Profile) -> &'static str {
     match profile {
         Profile::None => asset!("instructions/none.md"),
         Profile::Casuslegal => asset!("instructions/casuslegal.md"),
-        Profile::Consultant => asset!("instructions/consultant.md"),
     }
 }
 
@@ -137,7 +133,7 @@ pub struct SkillFile {
 /// Имя скилла (поле `name` шапки `SKILL.md`).
 pub const SKILL_NAME: &str = "sudact-stats";
 
-static SKILL_FILES: [SkillFile; 5] = [
+static SKILL_FILES: [SkillFile; 4] = [
     SkillFile {
         path: "SKILL.md",
         content: asset!("skills/sudact-stats/SKILL.md"),
@@ -153,10 +149,6 @@ static SKILL_FILES: [SkillFile; 5] = [
     SkillFile {
         path: "references/casuslegal.md",
         content: asset!("skills/sudact-stats/references/casuslegal.md"),
-    },
-    SkillFile {
-        path: "references/consultant.md",
-        content: asset!("skills/sudact-stats/references/consultant.md"),
     },
 ];
 
@@ -428,7 +420,7 @@ mod tests {
             assert_eq!(p.to_string().parse::<Profile>(), Ok(p));
         }
         assert_eq!(" CasusLegal ".parse::<Profile>(), Ok(Profile::Casuslegal));
-        assert_eq!("CONSULTANT".parse::<Profile>(), Ok(Profile::Consultant));
+        assert!("consultant".parse::<Profile>().is_err());
         let err = "garant".parse::<Profile>().unwrap_err();
         assert!(
             err.contains("garant") && err.contains("casuslegal"),
@@ -484,15 +476,12 @@ mod tests {
         }
         let texts: Vec<_> = Profile::ALL.iter().map(|p| instructions(*p)).collect();
         assert_ne!(texts[0], texts[1]);
-        assert_ne!(texts[0], texts[2]);
-        assert_ne!(texts[1], texts[2]);
     }
 
     #[test]
     fn instructions_name_neighbours_only_in_their_profile() {
         let none = instructions(Profile::None);
         assert!(!none.contains("casuslegal") && !none.contains("CasusLegal"));
-        assert!(!none.contains("consultant") && !none.contains("КонсультантПлюс"));
         assert!(none.contains("если они подключены"));
         assert!(none.contains("этот пласт не проверен"));
 
@@ -503,12 +492,6 @@ mod tests {
             cl.contains("vsrf"),
             "vsrf в профиле casuslegal — только явно"
         );
-        assert!(!cl.contains("consultant"));
-
-        let cons = instructions(Profile::Consultant);
-        assert!(cons.contains("consultant_*"));
-        assert!(cons.contains("КонсультантПлюс"));
-        assert!(!cons.contains("casuslegal") && !cons.contains("CasusLegal"));
     }
 
     #[test]
