@@ -37,6 +37,31 @@ pub fn load_or_create_secret(data_dir: &Path) -> io::Result<String> {
     }
     fs::create_dir_all(data_dir)?;
     let secret = crate::export::random_hex(32)?;
+    // Секрет появляется под своим именем только целиком: сначала закрытый
+    // временный файл, затем публикация жёсткой ссылкой, которая не заменяет
+    // уже существующий файл. Иначе соседний процесс (`share-url`, второй
+    // `serve`) мог бы прочитать пустой файл, а сбой между созданием и записью
+    // оставил бы негодный секрет навсегда.
+    let tmp = data_dir.join(format!(
+        ".{SECRET_FILE}.{}.tmp",
+        crate::export::random_hex(8)?
+    ));
+    let res = write_private(&tmp, &secret).and_then(|()| publish(&tmp, &path));
+    let _ = fs::remove_file(&tmp);
+    match res {
+        Ok(()) => Ok(secret),
+        // Другой процесс опубликовал секрет первым — берём его.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let s = fs::read_to_string(&path)?.trim().to_string();
+            validate_secret(&s).map_err(io::Error::other)?;
+            Ok(s)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Новый файл с секретом, доступный только владельцу, записанный на диск.
+fn write_private(path: &Path, secret: &str) -> io::Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -44,20 +69,21 @@ pub fn load_or_create_secret(data_dir: &Path) -> io::Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    match opts.open(&path) {
-        Ok(mut f) => {
-            f.write_all(secret.as_bytes())?;
-            f.write_all(b"\n")?;
-            f.sync_all()?;
-            Ok(secret)
-        }
-        // Другой процесс успел создать файл первым — берём его секрет.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let s = fs::read_to_string(&path)?.trim().to_string();
-            validate_secret(&s).map_err(io::Error::other)?;
-            Ok(s)
-        }
-        Err(e) => Err(e),
+    let mut f = opts.open(path)?;
+    f.write_all(secret.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()
+}
+
+/// Публикует готовый файл под именем `path`, не заменяя существующий
+/// (`AlreadyExists`, если он уже есть). Где жёстких ссылок нет, файл
+/// переименовывается, если имя ещё свободно.
+fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
+    match fs::hard_link(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) if path.exists() => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) => fs::rename(tmp, path),
     }
 }
 
@@ -108,6 +134,27 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o077, 0, "права {mode:o}");
         }
+    }
+
+    /// Одновременный первый запуск нескольких процессов: все получают один
+    /// и тот же целый секрет, временных файлов не остаётся.
+    #[test]
+    fn concurrent_creation_agrees_on_one_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let d = data.clone();
+                std::thread::spawn(move || load_or_create_secret(&d).unwrap())
+            })
+            .collect();
+        let got: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(got.iter().all(|s| s == &got[0] && s.len() == 64), "{got:?}");
+        let names: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec![SECRET_FILE.to_string()]);
     }
 
     #[test]
