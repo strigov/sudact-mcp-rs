@@ -22,6 +22,7 @@
 //! остальное — сбой, служба перезапускает процесс.
 
 pub mod logfile;
+pub mod tunnel;
 
 mod launchd;
 mod systemd;
@@ -40,7 +41,7 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Cli, Command, GlobalArgs, ServeArgs, ServiceInstallArgs, ServiceUninstallArgs,
+    Cli, Command, GlobalArgs, ServeArgs, ServiceInstallArgs, ServiceUninstallArgs, TunnelArg,
 };
 
 /// Файл настроек службы в каталоге данных.
@@ -94,6 +95,9 @@ pub struct ServiceConfig {
     /// Куда установлен бинарник (для `service uninstall`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_exe: Option<PathBuf>,
+    /// Программа ngrok, если туннель ведёт служба (`--tunnel ngrok`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngrok: Option<PathBuf>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -107,6 +111,7 @@ impl Default for ServiceConfig {
             listen: default_listen(),
             export_dir: None,
             installed_exe: None,
+            ngrok: None,
         }
     }
 }
@@ -153,6 +158,18 @@ impl ServiceConfig {
         }
         if let Some(l) = a.listen {
             c.listen = l;
+        }
+        match a.tunnel {
+            Some(TunnelArg::Ngrok) => {
+                c.ngrok = Some(tunnel::find_ngrok(a.ngrok_path.as_deref()).ok_or_else(|| {
+                    ConfigError(match &a.ngrok_path {
+                        Some(p) => format!("--ngrok-path {}: файла нет", p.display()),
+                        None => "ngrok не найден: установите его (docs/chatgpt.md) или укажите путь в --ngrok-path".into(),
+                    })
+                })?);
+            }
+            Some(TunnelArg::None) => c.ngrok = None,
+            None => {}
         }
         if let Some(d) = &a.export_dir {
             c.export_dir = Some(
@@ -519,7 +536,8 @@ pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()
         .with_context(|| format!("не создан каталог {}", layout.log_dir().display()))?;
     let prev = ServiceConfig::load(&layout.data_dir).ok().flatten();
     let mut cfg = ServiceConfig::merged(prev, &a)?;
-    let url = connector_url(&cfg, &layout.data_dir)?;
+    // Секрет создаётся до запуска службы: ссылка готова сразу.
+    connector_url(&cfg, &layout.data_dir)?;
 
     // Остановить прежний экземпляр до замены файлов: в Windows занятый
     // бинарник не заменить.
@@ -550,12 +568,18 @@ pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()
     println!("Журнал: {}", layout.log_file().display());
     match &started {
         Started::Now => {
-            if wait_healthy(cfg.listen, START_WAIT).await {
+            // С ngrok сервер стартует после того, как туннель сообщит адрес.
+            let within = if cfg.ngrok.is_some() {
+                START_WAIT + tunnel::URL_WAIT
+            } else {
+                START_WAIT
+            };
+            if wait_healthy(cfg.listen, within).await {
                 println!("Сервер запущен и будет запускаться при входе в систему.");
             } else {
                 println!(
                     "Автозапуск установлен, но сервер за {} с не ответил на http://{}/healthz.",
-                    START_WAIT.as_secs(),
+                    within.as_secs(),
                     cfg.listen
                 );
                 print_log_tail(&layout);
@@ -567,6 +591,19 @@ pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()
         }
         Started::Deferred(why) => println!("Автозапуск установлен. {why}"),
     }
+    if let Some(ngrok) = &cfg.ngrok {
+        // Адрес ngrok служба записывает в service.json сама.
+        if let Ok(Some(c)) = ServiceConfig::load(&layout.data_dir) {
+            cfg.public_url = c.public_url;
+        }
+        println!("Туннель: ngrok ({}), его ведёт служба.", ngrok.display());
+        if started == Started::Now && cfg.public_url.is_none() {
+            println!(
+                "ngrok не сообщил адрес. Проверьте: токен добавлен (`ngrok config add-authtoken <токен>`), VPN в режиме TUN (весь трафик). Подробности — в журнале."
+            );
+        }
+    }
+    let url = connector_url(&cfg, &layout.data_dir)?;
     print_url(&cfg, &url, &layout.exe());
     if !cfg!(windows) && !on_path(&layout.bin_dir) {
         println!(
@@ -696,6 +733,9 @@ pub async fn status(g: &GlobalArgs) -> anyhow::Result<()> {
         "Адрес туннеля: {}",
         cfg.public_url.as_deref().unwrap_or("не задан")
     );
+    if let Some(n) = &cfg.ngrok {
+        println!("Туннель ведёт служба: ngrok ({})", n.display());
+    }
     if layout
         .data_dir
         .join(crate::http::local::SECRET_FILE)
@@ -714,17 +754,59 @@ pub async fn status(g: &GlobalArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `service run`: настройки службы → аргументы `serve`.
-pub fn run_args(g: &GlobalArgs) -> anyhow::Result<(GlobalArgs, ServeArgs)> {
+/// Запоминает адрес туннеля, полученный от ngrok, в `service.json` (его
+/// показывают `service status` и `service install`).
+pub(crate) fn remember_public_url(data_dir: &Path, url: &str) {
+    let res = ServiceConfig::load(data_dir)
+        .map_err(|e| e.0)
+        .and_then(|c| {
+            let mut c = c.unwrap_or_default();
+            if c.public_url.as_deref() == Some(url) {
+                return Ok(());
+            }
+            c.public_url = Some(url.to_string());
+            c.save(data_dir).map_err(|e| e.to_string())
+        });
+    if let Err(e) = res {
+        tracing::warn!(error = %e, "адрес туннеля не записан в service.json");
+    }
+}
+
+/// `service run`: настройки службы → аргументы `serve`. Если туннель ведёт
+/// служба, сначала запускается ngrok и сервер поднимается с его адресом.
+pub async fn run_args(g: &GlobalArgs) -> anyhow::Result<(GlobalArgs, ServeArgs)> {
     let layout =
         Layout::resolve(g.data_dir.as_deref(), None).map_err(|e| ConfigError(format!("{e:#}")))?;
-    let cfg = ServiceConfig::load(&layout.data_dir)?.ok_or_else(|| {
+    let mut cfg = ServiceConfig::load(&layout.data_dir)?.ok_or_else(|| {
         ConfigError(format!(
             "нет {}: сначала выполните `sudact-mcp-rs service install`",
             layout.data_dir.join(CONFIG_FILE).display()
         ))
     })?;
     cfg.validate()?;
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        listen = %cfg.listen,
+        public_url = cfg.public_url.as_deref().unwrap_or("-"),
+        ngrok = cfg.ngrok.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into()),
+        "служба автозапуска"
+    );
+    if let Some(ngrok) = cfg.ngrok.clone() {
+        let mut t = tunnel::start(ngrok, cfg.listen.to_string());
+        match tunnel::wait_url(&mut t.url, tunnel::URL_WAIT).await {
+            Some(u) => {
+                if cfg.public_url.as_deref() != Some(u.as_str()) {
+                    remember_public_url(&layout.data_dir, &u);
+                    cfg.public_url = Some(u);
+                }
+            }
+            None => tracing::warn!(
+                "ngrok не сообщил адрес за {} с (нет токена? VPN не в режиме TUN?); сервер запускается с прежним адресом",
+                tunnel::URL_WAIT.as_secs()
+            ),
+        }
+        tunnel::watch_changes(t, cfg.public_url.clone(), layout.data_dir.clone());
+    }
     let cli = Cli::try_parse_from(cfg.serve_argv())
         .map_err(|e| ConfigError(format!("настройки службы: {e}")))?;
     let Command::Serve(a) = cli.command else {
@@ -732,12 +814,6 @@ pub fn run_args(g: &GlobalArgs) -> anyhow::Result<(GlobalArgs, ServeArgs)> {
     };
     let mut g = g.clone();
     g.data_dir = Some(layout.data_dir);
-    tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        listen = %cfg.listen,
-        public_url = cfg.public_url.as_deref().unwrap_or("-"),
-        "служба автозапуска"
-    );
     Ok((g, a))
 }
 
@@ -752,6 +828,8 @@ mod tests {
             export_dir: None,
             bin_dir: None,
             no_start: false,
+            tunnel: None,
+            ngrok_path: None,
         }
     }
 
@@ -823,13 +901,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn run_args_build_serve() {
+    #[tokio::test]
+    async fn run_args_build_serve() {
         let dir = tempfile::tempdir().unwrap();
         let g = Cli::try_parse_from(["x", "--data-dir", dir.path().to_str().unwrap(), "doctor"])
             .unwrap()
             .global;
-        let e = run_args(&g).unwrap_err();
+        let e = run_args(&g).await.unwrap_err();
         assert!(e.downcast_ref::<ConfigError>().is_some(), "{e:#}");
 
         ServiceConfig {
@@ -837,10 +915,11 @@ mod tests {
             listen: "127.0.0.1:9001".parse().unwrap(),
             export_dir: Some(dir.path().join("exp")),
             installed_exe: None,
+            ngrok: None,
         }
         .save(dir.path())
         .unwrap();
-        let (g2, a) = run_args(&g).unwrap();
+        let (g2, a) = run_args(&g).await.unwrap();
         assert_eq!(g2.data_dir.as_deref(), Some(dir.path()));
         assert!(a.local_http);
         assert_eq!(a.transport, crate::config::Transport::Http);

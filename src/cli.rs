@@ -49,7 +49,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             ServiceAction::Uninstall(a) => crate::service::uninstall(&cli.global, a),
             ServiceAction::Status => crate::service::status(&cli.global).await,
             ServiceAction::Run => {
-                let (g, a) = crate::service::run_args(&cli.global)?;
+                let (g, a) = crate::service::run_args(&cli.global).await?;
                 serve(&g, a).await
             }
         },

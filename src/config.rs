@@ -170,6 +170,21 @@ pub struct ServiceInstallArgs {
     /// Не запускать сейчас: сервер запустится при следующем входе.
     #[arg(long)]
     pub no_start: bool,
+    /// Туннель, который служба запускает и держит сама: `ngrok` (адрес туннеля
+    /// берётся из ngrok) или `none`.
+    #[arg(long, value_enum)]
+    pub tunnel: Option<TunnelArg>,
+    /// Путь к программе ngrok, если её нет в PATH.
+    #[arg(long)]
+    pub ngrok_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TunnelArg {
+    /// ngrok с постоянным dev-доменом аккаунта.
+    Ngrok,
+    /// Туннель запускается отдельно (Tailscale Funnel, Cloudflare и другие).
+    None,
 }
 
 #[derive(Debug, Clone, Args)]
