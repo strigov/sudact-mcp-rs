@@ -2,7 +2,7 @@
 
 *Дата: 4 декабря 2026. Статус: первая версия, в разработке; выпуска с бинарниками ещё нет. Основание — [`architecture.md`](architecture.md), разделы 12.4 и 15.*
 
-Сервер ставится на ваш компьютер. Клиент Claude сам запускает его при старте и останавливает при выходе; в простое сервер ничего не тратит. Запросы к sudact.ru идут с вашего адреса.
+Сервер ставится на ваш компьютер. Клиент Claude сам запускает его при старте и останавливает при выходе; в простое сервер ничего не тратит. Без Claude (для ChatGPT) сервер запускается сам при входе в систему — [`chatgpt.md`](chatgpt.md). Запросы к sudact.ru идут с вашего адреса.
 
 | Клиент | Как ставится | Скилл `sudact-stats` |
 |---|---|---|
@@ -10,7 +10,8 @@
 | Claude Code (Windows) | Плагин + ручная запись сервера, см. [ниже](#claude-code-в-windows) | Приходит с плагином |
 | Claude Desktop (macOS, Windows) | Пакет `.mcpb` из выпуска | Архив скилла из выпуска — загрузить в настройках Claude |
 | Codex CLI и другие клиенты с stdio | Бинарник из выпуска и запись в настройках клиента | Инструмент `sudact_guide` |
-| claude.ai, телефон, ChatGPT | Через туннель к локальному серверу | См. [`tunnel.md`](tunnel.md) |
+| ChatGPT без Claude | Установщик `install.sh` / `install.ps1`: сервер с автозапуском и туннелем ngrok, см. [`chatgpt.md`](chatgpt.md) | Инструмент `sudact_guide` |
+| claude.ai, телефон | Через туннель к локальному серверу | См. [`tunnel.md`](tunnel.md) |
 
 Файлы выпуска (`https://github.com/strigov/sudact-mcp-rs/releases`), для версии `X.Y.Z`:
 
@@ -20,6 +21,7 @@
 | `sudact-mcp-rs-X.Y.Z-x86_64-pc-windows-msvc.zip` | Бинарник для Windows |
 | `sudact-mcp-rs-X.Y.Z.mcpb` | Пакет для Claude Desktop: macOS (универсальный бинарник) и Windows |
 | `sudact-stats-skill-X.Y.Z.zip` | Скилл для загрузки в настройках Claude |
+| `install.sh`, `install.ps1` | Установщики сервера с автозапуском для ChatGPT ([`chatgpt.md`](chatgpt.md)): macOS и Linux, Windows |
 | `SHA256SUMS` | Контрольные суммы всех файлов |
 
 ## Claude Code

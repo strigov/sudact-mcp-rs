@@ -69,6 +69,7 @@ pub fn temp_root() -> PathBuf {
 /// пользователю процесса и закрыт для остальных. Иначе — ошибка: чужой или
 /// открытый каталог с этим именем выдал бы выгрузки другим пользователям.
 pub fn prepare_private_root(dir: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
     {

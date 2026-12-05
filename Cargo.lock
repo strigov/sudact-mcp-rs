@@ -2624,6 +2624,7 @@ dependencies = [
  "governor",
  "hex",
  "http",
+ "libc",
  "moka",
  "percent-encoding",
  "regex",
@@ -2644,6 +2645,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
