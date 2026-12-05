@@ -61,7 +61,14 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck -s sh scripts/launch packaging/mcpb/build.sh
+        run: shellcheck -s sh scripts/launch scripts/install.sh packaging/mcpb/build.sh
+      - name: install.ps1 только в ASCII
+        # Windows PowerShell 5.1 читает скачанный скрипт без кодировки как ISO-8859-1.
+        run: |
+          if LC_ALL=C grep -n '[^[:print:][:space:]]' scripts/install.ps1; then
+            echo "::error::install.ps1 должен быть только в ASCII"
+            exit 1
+          fi
       - name: JSON плагина
         run: |
           python3 - <<'PY'
@@ -97,15 +104,169 @@ jobs:
           persist-credentials: false
       - name: Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
           rustup default "$RUST_TOOLCHAIN"
       - uses: Swatinem/rust-cache@v2.7.8
+      # Код под cfg(windows) и cfg(target_os = "macos") (src/service,
+      # sudact-mcp-rs-bg) на Linux не компилируется вовсе.
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: cargo build
         run: cargo build --locked
       - name: Проверка запуска
         run: |
           target/debug/sudact-mcp-rs --version
           target/debug/sudact-mcp-rs --data-dir "$RUNNER_TEMP/data" share-url --public-url https://t.example
+
+  # Автозапуск для ChatGPT (docs/chatgpt.md) на настоящих Linux, macOS и
+  # Windows: установщик из «выпуска» на этом компьютере, служба ОС, ответ
+  # через имя туннеля, перезапуск после гибели процесса, смена адреса, снятие.
+  autostart:
+    name: Автозапуск (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: 0.0.0-ci
+      TARGET: ${{ matrix.target }}
+      PUBLIC: https://ci.example
+    steps:
+      - uses: actions/checkout@v5.0.0
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2.7.8
+      - name: cargo build
+        run: cargo build --locked --bins
+
+      - name: Выпуск на этом компьютере
+        run: |
+          name="sudact-mcp-rs-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/debug/sudact-mcp-rs.exe target/debug/sudact-mcp-rs-bg.exe "dist/$name/"
+            (cd dist && 7z a -tzip -bso0 "$name.zip" "$name")
+          else
+            cp target/debug/sudact-mcp-rs "dist/$name/"
+            (cd dist && tar -czf "$name.tar.gz" "$name")
+          fi
+          rm -rf "dist/$name"
+          for f in install.sh install.ps1; do
+            sed "s/@VERSION@/$VERSION/g" "scripts/$f" > "dist/$f"
+          done
+          (cd dist && if command -v sha256sum >/dev/null; then sha256sum -- *; else shasum -a 256 -- *; fi) > SHA256SUMS
+          mv SHA256SUMS dist/
+          cat dist/SHA256SUMS
+          py=$(command -v python3 || command -v python)
+          nohup "$py" -m http.server 18765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
+          sleep 3
+          echo "SUDACT_RELEASE_BASE_URL=http://127.0.0.1:18765" >> "$GITHUB_ENV"
+          case "$RUNNER_OS" in
+            Linux)
+              echo "BIN=$HOME/.local/bin/sudact-mcp-rs" >> "$GITHUB_ENV"
+              echo "DATA=$HOME/.local/share/sudact-mcp-rs" >> "$GITHUB_ENV" ;;
+            macOS)
+              echo "BIN=$HOME/.local/bin/sudact-mcp-rs" >> "$GITHUB_ENV"
+              echo "DATA=$HOME/Library/Application Support/sudact-mcp-rs" >> "$GITHUB_ENV" ;;
+            Windows)
+              echo "BIN=$(cygpath -u "$LOCALAPPDATA")/Programs/sudact-mcp-rs/sudact-mcp-rs.exe" >> "$GITHUB_ENV"
+              echo "DATA=$(cygpath -u "$LOCALAPPDATA")/sudact-mcp-rs/data" >> "$GITHUB_ENV" ;;
+          esac
+
+      - name: Менеджер служб пользователя (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for _ in $(seq 1 30); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+
+      - name: install.sh
+        if: runner.os != 'Windows'
+        run: curl -fsSL "$SUDACT_RELEASE_BASE_URL/install.sh" | sh -s -- --public-url "$PUBLIC"
+
+      - name: install.ps1 (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:SUDACT_PUBLIC_URL_INSTALL = $env:PUBLIC
+          irm "$env:SUDACT_RELEASE_BASE_URL/install.ps1" | iex
+
+      - name: Сервер отвечает через имя туннеля
+        run: |
+          "$BIN" service status
+          secret=$(tr -d '\r\n' < "$DATA/local-http-secret")
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          code() {
+            curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H "Host: $1" -X POST \
+              -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+              -d "$init" "http://127.0.0.1:8787/c/$secret/mcp"
+          }
+          [ "$(code ci.example)" = 200 ]
+          [ "$(code evil.example)" = 403 ]
+
+      - name: Перезапуск после гибели процесса
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            taskkill //F //IM sudact-mcp-rs.exe
+          else
+            pkill -KILL -f 'sudact-mcp-rs --data-dir'
+          fi
+          sleep 2
+          for _ in $(seq 1 60); do
+            curl -fs --noproxy '*' http://127.0.0.1:8787/healthz >/dev/null && exit 0
+            sleep 1
+          done
+          echo "::error::служба не перезапустила сервер за минуту"
+          exit 1
+
+      - name: Смена адреса туннеля
+        run: |
+          "$BIN" service install --public-url https://ci2.example
+          secret=$(tr -d '\r\n' < "$DATA/local-http-secret")
+          h=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Host: ci2.example' "http://127.0.0.1:8787/c/$secret/mcp")
+          [ "$h" != 403 ]
+          "$BIN" service status | grep -F "https://ci2.example/c/$secret/mcp"
+
+      - name: Снятие
+        run: |
+          "$BIN" service uninstall --purge
+          sleep 2
+          if curl -fs --noproxy '*' http://127.0.0.1:8787/healthz; then
+            echo "::error::сервер работает после снятия"
+            exit 1
+          fi
+          [ ! -e "$DATA" ]
+          if [ "$RUNNER_OS" = Windows ]; then
+            [ ! -e "$(dirname "$BIN")/sudact-mcp-rs-bg.exe" ]
+          else
+            [ ! -e "$BIN" ]
+          fi
+
+      - name: Журналы
+        if: failure()
+        run: |
+          for f in "$DATA"/logs/*; do echo "== $f"; tail -50 "$f"; done || true
+          case "$RUNNER_OS" in
+            Linux) systemctl --user status sudact-mcp-rs.service --no-pager || true
+                   journalctl --user -u sudact-mcp-rs.service --no-pager -n 50 || true ;;
+            macOS) launchctl print "gui/$(id -u)/io.github.strigov.sudact-mcp-rs" || true ;;
+            Windows) schtasks //Query //V //FO LIST | grep -A30 sudact || true ;;
+          esac
 
   deny:
     name: cargo-deny (${{ matrix.checks }})

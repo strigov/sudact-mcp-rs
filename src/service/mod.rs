@@ -567,7 +567,7 @@ pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()
         }
         Started::Deferred(why) => println!("Автозапуск установлен. {why}"),
     }
-    print_url(&cfg, &url);
+    print_url(&cfg, &url, &layout.exe());
     if !cfg!(windows) && !on_path(&layout.bin_dir) {
         println!(
             "Каталог {} не в PATH: команды вызывайте полным путём или добавьте его в PATH.",
@@ -577,20 +577,22 @@ pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()
     Ok(())
 }
 
-fn print_url(cfg: &ServiceConfig, url: &str) {
+fn print_url(cfg: &ServiceConfig, url: &str, exe: &Path) {
+    println!();
     match &cfg.public_url {
         Some(_) => {
-            println!();
-            println!("Ссылка для коннектора (в ChatGPT — «Без аутентификации»):");
+            println!("Ссылка для коннектора (аутентификация — «No authentication»):");
             println!("{url}");
         }
         None => {
-            println!();
             println!("Адрес на этом компьютере: {url}");
             println!(
                 "Для ChatGPT нужен туннель (docs/chatgpt.md). Когда у туннеля будет адрес, выполните:"
             );
-            println!("  sudact-mcp-rs service install --public-url https://<адрес туннеля>");
+            println!(
+                "  \"{}\" service install --public-url https://<адрес туннеля>",
+                exe.display()
+            );
         }
     }
 }
