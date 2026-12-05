@@ -9,7 +9,7 @@ use std::time::Duration;
 use clap::Parser;
 use sudact_mcp::config::{Cli, Command, LogFormat, ServiceAction};
 use sudact_mcp::service::logfile::{self, RotatingFile};
-use sudact_mcp::service::{ConfigError, EXIT_CONFIG};
+use sudact_mcp::service::{ConfigError, EXIT_CONFIG, exit_code_for_config_error};
 use tracing_subscriber::EnvFilter;
 
 fn init_logging(format: LogFormat, file: Option<&Path>) {
@@ -89,7 +89,13 @@ fn main() -> ExitCode {
                 tracing::error!("{e:#}");
             }
             if e.downcast_ref::<ConfigError>().is_some() {
-                ExitCode::from(EXIT_CONFIG)
+                // `service run` под службой: код, при котором она не
+                // перезапускает процесс впустую.
+                ExitCode::from(if log_file.is_some() {
+                    exit_code_for_config_error()
+                } else {
+                    EXIT_CONFIG
+                })
             } else {
                 ExitCode::FAILURE
             }

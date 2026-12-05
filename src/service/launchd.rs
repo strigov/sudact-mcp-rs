@@ -71,6 +71,22 @@ pub fn plist(program: &str, args: &[String], data_dir: &str, err_log: &str) -> S
 }
 
 /// Путь plist в домашнем каталоге.
+/// Файл, куда launchd пишет stderr процесса.
+pub const ERR_LOG: &str = "launchd.err.log";
+/// Предел `launchd.err.log`: файл открывает launchd, ротировать его нечем,
+/// поэтому `service run` обрезает его при запуске.
+pub const ERR_LOG_LIMIT: u64 = 1024 * 1024;
+
+/// Обрезает `launchd.err.log`, если он вырос больше предела.
+pub fn trim_err_log(log_dir: &Path) {
+    let p = log_dir.join(ERR_LOG);
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > ERR_LOG_LIMIT)
+        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p)
+    {
+        let _ = f.set_len(0);
+    }
+}
+
 pub fn plist_path(home: &Path) -> std::path::PathBuf {
     home.join("Library/LaunchAgents")
         .join(format!("{LABEL}.plist"))
@@ -124,7 +140,7 @@ mod imp {
             path_str(&reg.program)?,
             &reg.args,
             path_str(&reg.data_dir)?,
-            path_str(&reg.log_dir.join("launchd.err.log"))?,
+            path_str(&reg.log_dir.join(super::ERR_LOG))?,
         );
         let tmp = dir.join(format!(".{LABEL}.plist.tmp"));
         fs::write(&tmp, text).with_context(|| format!("не записан {}", tmp.display()))?;

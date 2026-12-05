@@ -125,6 +125,53 @@ pub fn task_xml(user_id: &str, program: &str, args: &[String], workdir: &str) ->
     )
 }
 
+/// Строка PowerShell в одинарных кавычках.
+pub fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Аргумент `powershell -EncodedCommand`: base64 от UTF-16LE.
+pub fn ps_encode(script: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for ch in bytes.chunks(3) {
+        let n = (ch[0] as u32) << 16
+            | (*ch.get(1).unwrap_or(&0) as u32) << 8
+            | *ch.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= ch.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Сценарий PowerShell: убрать каталог из PATH пользователя (как его добавил
+/// `install.ps1`, с сохранением REG_EXPAND_SZ). Код выхода 10 — убран.
+pub fn ps_remove_from_path(dir: &str) -> String {
+    format!(
+        r#"$d = {d}.TrimEnd('\')
+$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+if (-not $k) {{ exit 0 }}
+try {{
+  $cur = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  $parts = @($cur -split ';' | Where-Object {{ $_ -ne '' -and $_.TrimEnd('\') -ne $d }})
+  $new = $parts -join ';'
+  if ($new -ne $cur) {{
+    $k.SetValue('Path', $new, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    [Environment]::SetEnvironmentVariable('SUDACT_INSTALL_REFRESH', $null, 'User')
+    exit 10
+  }}
+}} finally {{ $k.Close() }}
+"#,
+        d = ps_quote(dir)
+    )
+}
+
 /// UTF-16LE с BOM: в такой кодировке `schtasks /XML` читает файл задачи.
 pub fn utf16le_bom(s: &str) -> Vec<u8> {
     let mut out = vec![0xFF, 0xFE];
@@ -234,6 +281,54 @@ mod imp {
         Ok(true)
     }
 
+    fn powershell(script: &str) -> std::io::Result<Command> {
+        let mut c = Command::new("powershell.exe");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &super::ps_encode(script),
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+        Ok(c)
+    }
+
+    /// Убирает каталог из PATH пользователя; `true`, если он там был.
+    pub fn remove_from_user_path(dir: &std::path::Path) -> anyhow::Result<bool> {
+        let o = powershell(&super::ps_remove_from_path(path_str(dir)?))?
+            .output()
+            .context("не запустился powershell")?;
+        match o.status.code() {
+            Some(10) => Ok(true),
+            Some(0) => Ok(false),
+            _ => bail!("PATH не изменён: {}", text(&o)),
+        }
+    }
+
+    /// Запущенную программу Windows удалить не даёт, но переименовать —
+    /// да. Файл переносится во временный каталог, а удаляет его отдельный
+    /// процесс PowerShell, когда эта программа завершится.
+    pub fn remove_running_exe(f: &std::path::Path) -> anyhow::Result<()> {
+        let name = format!(
+            "sudact-mcp-rs-{}.old",
+            crate::export::random_hex(6).context("случайное имя")?
+        );
+        let tmp = std::env::temp_dir().join(name);
+        fs::rename(f, &tmp)
+            .with_context(|| format!("не перемещён {} в {}", f.display(), tmp.display()))?;
+        let script = format!(
+            "$p = {pid}; try {{ Wait-Process -Id $p -Timeout 60 -ErrorAction SilentlyContinue }} catch {{}}\nStart-Sleep -Milliseconds 500\nRemove-Item -LiteralPath {f} -Force -ErrorAction SilentlyContinue\n",
+            pid = std::process::id(),
+            f = super::ps_quote(path_str(&tmp)?)
+        );
+        // Не ждём: файл удалится после выхода; не удалится — останется во
+        // временном каталоге, который чистит Windows.
+        let _ = powershell(&script).and_then(|mut c| c.spawn());
+        Ok(())
+    }
+
     pub fn query() -> anyhow::Result<Registered> {
         let (name, _) = user()?;
         Ok(if schtasks(&["/Query", "/TN", &name])?.status.success() {
@@ -245,7 +340,9 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{install, preflight, query, stop, uninstall};
+pub use imp::{
+    install, preflight, query, remove_from_user_path, remove_running_exe, stop, uninstall,
+};
 
 #[cfg(test)]
 mod tests {
@@ -286,6 +383,19 @@ mod tests {
         ));
         let b = utf16le_bom("<a/>");
         assert_eq!(&b[..4], &[0xFF, 0xFE, b'<', 0]);
+    }
+
+    #[test]
+    fn powershell_helpers() {
+        assert_eq!(ps_quote("C:\\O'Neil"), "'C:\\O''Neil'");
+        // [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('exit 10'))
+        assert_eq!(ps_encode("exit 10"), "ZQB4AGkAdAAgADEAMAA=");
+        assert_eq!(ps_encode("ab"), "YQBiAA==");
+        let s = ps_remove_from_path(r"C:\Users\Иван\AppData\Local\Programs\sudact-mcp-rs");
+        assert!(s.starts_with(
+            r"$d = 'C:\Users\Иван\AppData\Local\Programs\sudact-mcp-rs'.TrimEnd('\')"
+        ));
+        assert!(s.contains("ExpandString"));
     }
 
     #[test]

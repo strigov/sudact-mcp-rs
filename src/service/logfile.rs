@@ -35,11 +35,11 @@ impl RotatingFile {
             limit: limit.max(1),
         };
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if size >= me.limit {
-            me.rotate()?;
-        } else {
+        if size < me.limit || me.rotate().is_err() {
+            // Не вышло переименовать (файл держит антивирус или читатель) —
+            // пишем дальше в тот же файл; ротация повторится позже.
             me.file = Some(append(path)?);
-            me.size = size;
+            me.size = size.min(me.limit / 2);
         }
         Ok(me)
     }
@@ -51,6 +51,9 @@ impl RotatingFile {
         PathBuf::from(s)
     }
 
+    /// Переименовывает файл в `.1` и открывает новый. При ошибке
+    /// переименования файл открывается заново на дописывание, а следующая
+    /// попытка будет через половину предела: запись не теряется.
     fn rotate(&mut self) -> io::Result<()> {
         // Windows не переименовывает открытый файл: сначала закрыть.
         self.file = None;
@@ -58,7 +61,13 @@ impl RotatingFile {
         match fs::rename(&self.path, &prev) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                if let Ok(f) = append(&self.path) {
+                    self.file = Some(f);
+                    self.size = self.limit / 2;
+                }
+                return Err(e);
+            }
         }
         self.file = Some(append(&self.path)?);
         self.size = 0;
@@ -73,7 +82,7 @@ fn append(path: &Path) -> io::Result<File> {
 impl Write for RotatingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.size > 0 && self.size.saturating_add(buf.len() as u64) > self.limit {
-            // Не вышло — пишем в прежний файл, если он ещё открыт.
+            // Не вышло — пишем в прежний файл, если он снова открыт.
             if let Err(e) = self.rotate()
                 && self.file.is_none()
             {
@@ -116,6 +125,24 @@ pub fn tail(path: &Path, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_writing_when_rotation_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        // `server.log.1` — непустой каталог: переименование не удаётся.
+        let prev = RotatingFile::previous(&path);
+        fs::create_dir_all(prev.join("x")).unwrap();
+        fs::write(&path, "0123456789\n").unwrap();
+        let mut f = RotatingFile::open(&path, 10).unwrap();
+        f.write_all(b"abcdefgh\n").unwrap();
+        f.write_all(b"ABCDEFGH\n").unwrap();
+        f.flush().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "0123456789\nabcdefgh\nABCDEFGH\n"
+        );
+    }
 
     #[test]
     fn rotates_at_limit_and_keeps_one_previous() {

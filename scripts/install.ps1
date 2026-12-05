@@ -95,7 +95,12 @@ if ($ServiceArgs.Count -eq 0 -and $env:SUDACT_INSTALL_ARGS) {
         & $exe @a
         if ($LASTEXITCODE -ne 0) { throw "sudact: service install failed (exit code $LASTEXITCODE)" }
 
-        # User PATH, keeping REG_EXPAND_SZ entries intact.
+        # User PATH, keeping REG_EXPAND_SZ entries intact. With --bin-dir the
+        # program is where the user put it: PATH is left to them.
+        if (@($ServiceArgs | Where-Object { $_ -like '--bin-dir*' }).Count -gt 0) {
+            Write-Host 'sudact: --bin-dir given; PATH not changed'
+            return
+        }
         $dir = Join-Path $env:LOCALAPPDATA 'Programs\sudact-mcp-rs'
         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
         try {

@@ -263,11 +263,19 @@ jobs:
             exit 1
           fi
           [ ! -e "$DATA" ]
+          # В Windows программа удаляет и саму себя (запущенную) и свой каталог.
+          [ ! -e "$BIN" ]
           if [ "$RUNNER_OS" = Windows ]; then
-            [ ! -e "$(dirname "$BIN")/sudact-mcp-rs-bg.exe" ]
-          else
-            [ ! -e "$BIN" ]
+            [ ! -e "$(dirname "$BIN")" ]
           fi
+
+      - name: Снятие убрало каталог из PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\sudact-mcp-rs'
+          $p = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (@($p -split ';') -contains $dir) { Write-Error "PATH still has $dir"; exit 1 }
 
       - name: Журналы
         if: failure()

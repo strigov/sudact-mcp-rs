@@ -56,9 +56,13 @@ pub fn url_from_log_line(line: &str) -> Option<String> {
 }
 
 /// Ищет программу ngrok: явный путь или PATH и обычные места установки.
+/// Путь возвращается абсолютным, но символические ссылки не разрешаются:
+/// `/snap/bin/ngrok` ведёт на `/usr/bin/snap`, который выбирает программу по
+/// имени запуска, а ссылка Homebrew указывает в каталог версии, который
+/// исчезает при обновлении.
 pub fn find_ngrok(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        return p.is_file().then(|| p.to_path_buf());
+        return p.is_file().then(|| std::path::absolute(p).ok()).flatten();
     }
     let exe = if cfg!(windows) { "ngrok.exe" } else { "ngrok" };
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
@@ -83,7 +87,7 @@ pub fn find_ngrok(explicit: Option<&Path>) -> Option<PathBuf> {
     dirs.into_iter()
         .map(|d| d.join(exe))
         .find(|p| p.is_file())
-        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+        .and_then(|p| std::path::absolute(&p).ok())
 }
 
 fn spawn(ngrok: &Path, listen: &str) -> std::io::Result<Child> {
@@ -287,6 +291,17 @@ mod tests {
         assert_eq!(find_ngrok(Some(&dir.path().join("ngrok"))), None);
         let f = dir.path().join("ngrok");
         std::fs::write(&f, "").unwrap();
-        assert_eq!(find_ngrok(Some(&f)), Some(f));
+        assert_eq!(find_ngrok(Some(&f)), Some(f.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("snap");
+        std::fs::write(&real, "").unwrap();
+        let link = dir.path().join("ngrok");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(find_ngrok(Some(&link)), Some(link));
     }
 }

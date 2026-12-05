@@ -18,8 +18,10 @@
 //! повторный `service install --public-url …`, регистрация не меняется.
 //!
 //! Коды выхода `service run`: 0 — остановлен штатно, 78 — ошибка настройки
-//! (перезапуск бесполезен: systemd и `sudact-mcp-rs-bg.exe` его не делают),
-//! остальное — сбой, служба перезапускает процесс.
+//! (перезапуск бесполезен: systemd и `sudact-mcp-rs-bg.exe` его не делают;
+//! в macOS launchd перезапускает при любом ненулевом коде, поэтому там при
+//! ошибке настройки код 0 — см. [`exit_code_for_config_error`]), остальное —
+//! сбой, служба перезапускает процесс.
 
 pub mod logfile;
 pub mod tunnel;
@@ -65,6 +67,18 @@ pub const EXE_NAME: &str = if cfg!(windows) {
 };
 /// Запускатель без окна для Планировщика Windows (`src/bin/sudact-mcp-rs-bg.rs`).
 pub const BG_EXE_NAME: &str = "sudact-mcp-rs-bg.exe";
+
+/// Код выхода `service run` при ошибке настройки. launchd (`KeepAlive` с
+/// `SuccessfulExit = false`) перезапускал бы и код 78 — раз в 30 секунд без
+/// конца, поэтому в macOS это 0; исправленные настройки `service install`
+/// перезапускает сам.
+pub fn exit_code_for_config_error() -> u8 {
+    if cfg!(target_os = "macos") {
+        0
+    } else {
+        EXIT_CONFIG
+    }
+}
 
 /// Ошибка настройки: `service run` завершается кодом [`EXIT_CONFIG`], и служба
 /// не перезапускает процесс впустую.
@@ -127,9 +141,24 @@ const DEFAULT_RATE_PER_SEC: f64 = 1.0;
 const DEFAULT_DAILY_CAP: u32 = 3000;
 const DEFAULT_JOB_MAX_REQUESTS: u32 = 300;
 
-/// Общие параметры сервера, отличные от умолчаний, в виде аргументов.
-/// Учитываются и заданные переменными `SUDACT_*`: служба их не увидит.
-pub fn server_args_from(g: &GlobalArgs) -> Result<Vec<String>, ConfigError> {
+/// Задан ли параметр явно в этом процессе: в командной строке или
+/// переменной окружения.
+pub fn given_in_process(flag: &str, env: &str) -> bool {
+    let eq = format!("{flag}=");
+    std::env::args_os()
+        .skip(1)
+        .any(|a| a.to_str().is_some_and(|a| a == flag || a.starts_with(&eq)))
+        || std::env::var_os(env).is_some_and(|v| !v.is_empty())
+}
+
+/// Общие параметры сервера в виде аргументов: отличные от умолчаний и
+/// заданные явно (`given(флаг, переменная)`), даже если равны умолчанию, —
+/// так явное `--rate-per-sec 1` заменяет сохранённое значение. Учитываются
+/// и переменные `SUDACT_*`: служба их не увидит.
+pub fn server_args_from(
+    g: &GlobalArgs,
+    given: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<String>, ConfigError> {
     let mut v = Vec::new();
     let mut opt = |name: &str, val: String| {
         v.push(name.to_string());
@@ -141,13 +170,15 @@ pub fn server_args_from(g: &GlobalArgs) -> Result<Vec<String>, ConfigError> {
     if let Some(u) = g.user_agent.as_deref().filter(|u| !u.trim().is_empty()) {
         opt("--user-agent", u.to_string());
     }
-    if g.rate_per_sec != DEFAULT_RATE_PER_SEC {
+    if g.rate_per_sec != DEFAULT_RATE_PER_SEC || given("--rate-per-sec", "SUDACT_RATE_PER_SEC") {
         opt("--rate-per-sec", g.rate_per_sec.to_string());
     }
-    if g.daily_cap != DEFAULT_DAILY_CAP {
+    if g.daily_cap != DEFAULT_DAILY_CAP || given("--daily-cap", "SUDACT_DAILY_CAP") {
         opt("--daily-cap", g.daily_cap.to_string());
     }
-    if g.job_max_requests != DEFAULT_JOB_MAX_REQUESTS {
+    if g.job_max_requests != DEFAULT_JOB_MAX_REQUESTS
+        || given("--job-max-requests", "SUDACT_JOB_MAX_REQUESTS")
+    {
         opt("--job-max-requests", g.job_max_requests.to_string());
     }
     if let Some(d) = &g.dicts_file {
@@ -193,7 +224,15 @@ impl ServiceConfig {
         ));
         let mut text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         text.push('\n');
-        let res = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, &path));
+        // Только владельцу: в server_args может быть прокси с паролем.
+        let write = || -> io::Result<()> {
+            let mut o = fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            io::Write::write_all(&mut o.open(&tmp)?, text.as_bytes())
+        };
+        let res = write().and_then(|()| fs::rename(&tmp, &path));
         if res.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -213,13 +252,30 @@ impl ServiceConfig {
         if a.reset_server_options || !server_args.is_empty() {
             c.server_args = server_args;
         }
+        // `--ngrok-path` без `--tunnel` означает ngrok.
+        let tunnel = match (a.tunnel, &a.ngrok_path) {
+            (None, Some(_)) => Some(TunnelArg::Ngrok),
+            (t, _) => t,
+        };
         if let Some(u) = &a.public_url {
-            c.public_url = normalize_public_url(u).map_err(ConfigError)?;
+            let u = normalize_public_url(u).map_err(ConfigError)?;
+            // Адрес, заданный при ngrok, служба сразу заменила бы адресом ngrok.
+            let ngrok_stays = match tunnel {
+                Some(TunnelArg::Ngrok) => true,
+                Some(TunnelArg::None) => false,
+                None => c.ngrok.is_some(),
+            };
+            if u.is_some() && ngrok_stays {
+                return Err(ConfigError(
+                    "--public-url: адрес туннеля берётся из ngrok, которого ведёт служба; чтобы указать свой туннель, добавьте --tunnel none".into(),
+                ));
+            }
+            c.public_url = u;
         }
         if let Some(l) = a.listen {
             c.listen = l;
         }
-        match a.tunnel {
+        match tunnel {
             Some(TunnelArg::Ngrok) => {
                 c.ngrok = Some(tunnel::find_ngrok(a.ngrok_path.as_deref()).ok_or_else(|| {
                     ConfigError(match &a.ngrok_path {
@@ -597,35 +653,52 @@ fn connector_url(c: &ServiceConfig, data_dir: &Path) -> anyhow::Result<String> {
 /// `service install`.
 pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()> {
     refuse_root()?;
-    platform::preflight()?;
+    // Без менеджера служб (WSL, контейнер) программа и настройки всё равно
+    // ставятся: сервер запускается вручную `service run`.
+    let preflight = platform::preflight();
     let layout = Layout::resolve(g.data_dir.as_deref(), a.bin_dir.as_deref())?;
     fs::create_dir_all(layout.log_dir())
         .with_context(|| format!("не создан каталог {}", layout.log_dir().display()))?;
     let prev = ServiceConfig::load(&layout.data_dir).ok().flatten();
-    let mut cfg = ServiceConfig::merged(prev, &a, server_args_from(g)?)?;
+    let mut cfg = ServiceConfig::merged(prev, &a, server_args_from(g, given_in_process)?)?;
+    let src = std::env::current_exe().context("не найден путь к запущенному бинарнику")?;
+    let bg_src = src.with_file_name(BG_EXE_NAME);
+    // Все проверки — до остановки работающего сервера и замены файлов.
+    if cfg!(windows) && !bg_src.is_file() {
+        bail!(
+            "рядом с {} нет {BG_EXE_NAME}: распакуйте архив выпуска целиком",
+            src.display()
+        );
+    }
     // Секрет создаётся до запуска службы: ссылка готова сразу.
     connector_url(&cfg, &layout.data_dir)?;
 
     // Остановить прежний экземпляр до замены файлов: в Windows занятый
     // бинарник не заменить.
-    platform::stop()?;
+    if preflight.is_ok() {
+        platform::stop()?;
+    }
 
-    let src = std::env::current_exe().context("не найден путь к запущенному бинарнику")?;
     install_file(&src, &layout.exe())?;
     if cfg!(windows) {
-        let bg_src = src.with_file_name(BG_EXE_NAME);
-        if !bg_src.is_file() {
-            bail!(
-                "рядом с {} нет {BG_EXE_NAME}: распакуйте архив выпуска целиком",
-                src.display()
-            );
-        }
         install_file(&bg_src, &layout.bg_exe())?;
     }
     cleanup_bin_dir(&layout.bin_dir);
     cfg.installed_exe = Some(layout.exe());
     cfg.save(&layout.data_dir)
         .with_context(|| format!("не записаны настройки в {}", layout.data_dir.display()))?;
+
+    if let Err(e) = preflight {
+        println!("Бинарник: {}", layout.exe().display());
+        println!("Каталог данных: {}", layout.data_dir.display());
+        println!();
+        println!("Автозапуск не установлен: {e:#}");
+        println!("Запускайте сервер сами; он работает, пока открыт терминал:");
+        println!("  {}", run_command(&layout, g.data_dir.is_some()));
+        let url = connector_url(&cfg, &layout.data_dir)?;
+        print_url(&cfg, &url, &layout.exe());
+        return Ok(());
+    }
 
     let reg = Registration::new(&layout)?;
     let started = platform::install(&reg, !a.no_start)?;
@@ -664,11 +737,6 @@ pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()
             cfg.public_url = c.public_url;
         }
         println!("Туннель: ngrok ({}), его ведёт служба.", ngrok.display());
-        if started == Started::Now && cfg.public_url.is_none() {
-            println!(
-                "ngrok не сообщил адрес. Проверьте: токен добавлен (`ngrok config add-authtoken <токен>`), VPN в режиме TUN (весь трафик). Подробности — в журнале."
-            );
-        }
     }
     let url = connector_url(&cfg, &layout.data_dir)?;
     print_url(&cfg, &url, &layout.exe());
@@ -681,12 +749,31 @@ pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()
     Ok(())
 }
 
+/// Команда ручного запуска сервера с настройками службы.
+fn run_command(layout: &Layout, custom_data_dir: bool) -> String {
+    let exe = format!("\"{}\"", layout.exe().display());
+    if custom_data_dir {
+        format!(
+            "{exe} --data-dir \"{}\" service run",
+            layout.data_dir.display()
+        )
+    } else {
+        format!("{exe} service run")
+    }
+}
+
 fn print_url(cfg: &ServiceConfig, url: &str, exe: &Path) {
     println!();
     match &cfg.public_url {
         Some(_) => {
             println!("Ссылка для коннектора (аутентификация — «No authentication»):");
             println!("{url}");
+        }
+        None if cfg.ngrok.is_some() => {
+            println!("Адрес на этом компьютере: {url}");
+            println!(
+                "ngrok ещё не сообщил адрес туннеля. Проверьте: токен добавлен (`ngrok config add-authtoken <токен>`), VPN в режиме «весь трафик». Ссылку покажет `service status`; подробности — в журнале."
+            );
         }
         None => {
             println!("Адрес на этом компьютере: {url}");
@@ -741,21 +828,36 @@ pub fn uninstall(g: &GlobalArgs, a: ServiceUninstallArgs) -> anyhow::Result<()> 
     {
         files.push(dir.join(BG_EXE_NAME));
     }
+    #[cfg(windows)]
     let me = std::env::current_exe().ok();
     for f in files {
         if !f.exists() {
             continue;
         }
-        if cfg!(windows) && me.as_deref().is_some_and(|m| same_file(m, &f)) {
-            println!(
-                "{} запущен сейчас и не может удалить сам себя: удалите файл вручную.",
-                f.display()
-            );
+        #[cfg(windows)]
+        if me.as_deref().is_some_and(|m| same_file(m, &f)) {
+            match windows::remove_running_exe(&f) {
+                Ok(()) => println!("Удалён {}", f.display()),
+                Err(e) => println!("Не удалён {} (удалите вручную): {e:#}", f.display()),
+            }
             continue;
         }
         match fs::remove_file(&f) {
             Ok(()) => println!("Удалён {}", f.display()),
             Err(e) => println!("Не удалён {}: {e}", f.display()),
+        }
+    }
+    #[cfg(windows)]
+    if let Some(dir) = exe.parent() {
+        cleanup_bin_dir(dir);
+        // Каталог программы — только наш: пустой удаляется вместе с записью в
+        // PATH, которую добавил install.ps1.
+        if fs::remove_dir(dir).is_ok() || !dir.exists() {
+            match windows::remove_from_user_path(dir) {
+                Ok(true) => println!("{} убран из PATH", dir.display()),
+                Ok(false) => {}
+                Err(e) => println!("{} не убран из PATH: {e:#}", dir.display()),
+            }
         }
     }
     if a.purge {
@@ -851,6 +953,9 @@ pub async fn run_args(g: &GlobalArgs) -> anyhow::Result<(GlobalArgs, ServeArgs)>
         ))
     })?;
     cfg.validate()?;
+    if cfg!(target_os = "macos") {
+        launchd::trim_err_log(&layout.log_dir());
+    }
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         listen = %cfg.listen,
@@ -955,14 +1060,21 @@ mod tests {
 
     #[test]
     fn server_options_are_kept_until_replaced() {
-        assert!(server_args_from(&global(&[])).unwrap().is_empty());
-        let sa = server_args_from(&global(&[
-            "--upstream-proxy",
-            "socks5://127.0.0.1:1080",
-            "--rate-per-sec",
-            "0.5",
-            "--sync-fallback",
-        ]))
+        assert!(
+            server_args_from(&global(&[]), |_, _| false)
+                .unwrap()
+                .is_empty()
+        );
+        let sa = server_args_from(
+            &global(&[
+                "--upstream-proxy",
+                "socks5://127.0.0.1:1080",
+                "--rate-per-sec",
+                "0.5",
+                "--sync-fallback",
+            ]),
+            |_, _| false,
+        )
         .unwrap();
         assert_eq!(
             sa,
@@ -991,10 +1103,50 @@ mod tests {
         a.reset_server_options = true;
         let c4 = ServiceConfig::merged(Some(c3), &a, vec![]).unwrap();
         assert!(c4.server_args.is_empty());
+        // Явно заданное значение по умолчанию тоже попадает в набор.
+        let d = server_args_from(&global(&["--rate-per-sec", "1"]), |f, _| {
+            f == "--rate-per-sec"
+        })
+        .unwrap();
+        assert_eq!(d, ["--rate-per-sec", "1"]);
         // Порядок: общие параметры перед подкомандой.
         let argv = c.serve_argv();
         assert_eq!(argv[1], "--upstream-proxy");
         assert!(argv.iter().position(|s| s == "serve").unwrap() > 5);
+    }
+
+    #[test]
+    fn public_url_conflicts_with_ngrok() {
+        let dir = tempfile::tempdir().unwrap();
+        let ng = dir.path().join("ngrok");
+        fs::write(&ng, "").unwrap();
+        // --ngrok-path без --tunnel включает ngrok.
+        let mut a = args(None);
+        a.ngrok_path = Some(ng.clone());
+        let c = ServiceConfig::merged(None, &a, vec![]).unwrap();
+        assert_eq!(c.ngrok.as_deref(), Some(ng.as_path()));
+        // Свой адрес при ngrok молча затёрся бы — ошибка.
+        assert!(
+            ServiceConfig::merged(Some(c.clone()), &args(Some("https://my.example")), vec![])
+                .is_err()
+        );
+        let mut a = args(Some("https://my.example"));
+        a.tunnel = Some(TunnelArg::None);
+        let c2 = ServiceConfig::merged(Some(c.clone()), &a, vec![]).unwrap();
+        assert_eq!(c2.ngrok, None);
+        assert_eq!(c2.public_url.as_deref(), Some("https://my.example"));
+        // Пустой адрес при ngrok допустим.
+        assert!(ServiceConfig::merged(Some(c), &args(Some("")), vec![]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        ServiceConfig::default().save(dir.path()).unwrap();
+        let m = fs::metadata(dir.path().join(CONFIG_FILE)).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

@@ -107,7 +107,7 @@ mod imp {
             Err(e) => format!("{e:#}"),
         };
         bail!(
-            "менеджер служб пользователя systemd недоступен ({why}). Без systemd (WSL, контейнер) запускайте сервер сами: sudact-mcp-rs service run"
+            "менеджер служб пользователя systemd недоступен ({why}): сеанс без systemd (WSL, контейнер, su)"
         )
     }
 
