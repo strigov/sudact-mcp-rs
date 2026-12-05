@@ -42,11 +42,10 @@
     "profile": {
       "type": "string",
       "title": "Профиль совместной работы",
-      "description": "none — сервер один; casuslegal — рядом подключён CasusLegal; consultant — рядом КонсультантПлюс.",
+      "description": "none — сервер один; casuslegal — рядом подключён CasusLegal.",
       "options": [
         "none",
-        "casuslegal",
-        "consultant"
+        "casuslegal"
       ],
       "default": "none"
     },

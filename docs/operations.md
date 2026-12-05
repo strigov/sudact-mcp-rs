@@ -175,7 +175,7 @@ ExecStart=/usr/local/bin/sudact-mcp-rs serve --transport http --listen 127.0.0.1
 | `SUDACT_PUBLIC_HOSTS` | — | Публичные имена сервера через запятую. **Обязательна** для HTTP |
 | `SUDACT_TOKEN_HASHES` | — | SHA-256 Bearer-токенов через запятую. Без неё `/mcp` выключен |
 | `SUDACT_SECRET_PATH` | — | Секрет пути `/c/<секрет>/mcp`, 64 hex-символа. Без неё путь выключен |
-| `SUDACT_PROFILE` | `none` | Профиль соседства: `none`, `casuslegal`, `consultant` |
+| `SUDACT_PROFILE` | `none` | Профиль соседства: `none`, `casuslegal` |
 | `SUDACT_TOOLS` | `core,stats,service` | Группы инструментов. Без `stats` не публикуются и промпты `stats`, `rare`, и скилл `sudact-stats`; выключенные инструменты перечисляются в конце `instructions` |
 | `SUDACT_LISTEN` | `127.0.0.1:8787` | Адрес HTTP (в службе задан флагом) |
 | `SUDACT_DATA_DIR` | — | Каталог данных (в службе задан флагом); без него — хранилище в памяти |

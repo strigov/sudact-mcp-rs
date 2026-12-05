@@ -98,7 +98,6 @@ pub fn profile_from_arg(p: ProfileArg) -> Profile {
     match p {
         ProfileArg::None => Profile::None,
         ProfileArg::Casuslegal => Profile::Casuslegal,
-        ProfileArg::Consultant => Profile::Consultant,
     }
 }
 
@@ -476,7 +475,7 @@ mod tests {
     /// для `--instructions-file`.
     #[test]
     fn builtin_instructions_fit_without_cutting() {
-        for p in [Profile::None, Profile::Casuslegal, Profile::Consultant] {
+        for p in Profile::ALL {
             let text = assets::instructions(p);
             assert!(!text.trim().is_empty(), "{p}");
             assert!(
@@ -493,10 +492,6 @@ mod tests {
         assert_eq!(
             profile_from_arg(ProfileArg::Casuslegal),
             Profile::Casuslegal
-        );
-        assert_eq!(
-            profile_from_arg(ProfileArg::Consultant),
-            Profile::Consultant
         );
     }
 }

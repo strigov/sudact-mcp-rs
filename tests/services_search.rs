@@ -690,11 +690,6 @@ async fn companion_hint_only_in_casuslegal_profile() {
         .await
         .unwrap();
     assert!(out.companion_hint.is_none());
-    let out = services(&fake, Profile::Consultant)
-        .search(q("поставка"), token())
-        .await
-        .unwrap();
-    assert!(out.companion_hint.is_none());
 
     // общая юрисдикция: корпус по преобладающей категории
     let fake = FakeUpstream::new(|r| {

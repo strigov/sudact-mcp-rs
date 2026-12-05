@@ -90,7 +90,6 @@ pub enum ProfileArg {
     #[default]
     None,
     Casuslegal,
-    Consultant,
 }
 
 /// Группа инструментов (architecture.md, 8.1).
@@ -186,7 +185,7 @@ pub fn fix_env_value(name: &str, v: &str) -> EnvFix {
     let t = v.trim();
     if name == "SUDACT_PROFILE" && ProfileArg::from_str(t, true).is_err() {
         return EnvFix::Remove(Some(format!(
-            "SUDACT_PROFILE: неизвестный профиль «{t}», беру none (допустимо: none, casuslegal, consultant)"
+            "SUDACT_PROFILE: неизвестный профиль «{t}», беру none (допустимо: none, casuslegal)"
         )));
     }
     if t == v {
@@ -558,9 +557,13 @@ mod tests {
         assert_eq!(fix_env_value("SUDACT_PROFILE", "none"), EnvFix::Keep);
         assert_eq!(fix_env_value("SUDACT_PROFILE", "CasusLegal"), EnvFix::Keep);
         assert_eq!(
-            fix_env_value("SUDACT_PROFILE", " consultant "),
-            EnvFix::Set("consultant".into())
+            fix_env_value("SUDACT_PROFILE", " casuslegal "),
+            EnvFix::Set("casuslegal".into())
         );
+        assert!(matches!(
+            fix_env_value("SUDACT_PROFILE", "consultant"),
+            EnvFix::Remove(Some(_))
+        ));
         match fix_env_value("SUDACT_PROFILE", "Касус") {
             EnvFix::Remove(Some(w)) => assert!(w.contains("беру none"), "{w}"),
             other => panic!("{other:?}"),

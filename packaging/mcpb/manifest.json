@@ -80,7 +80,7 @@
     "profile": {
       "type": "string",
       "title": "Профиль совместной работы",
-      "description": "Одно из значений: none — сервер один; casuslegal — рядом подключён CasusLegal; consultant — рядом КонсультантПлюс.",
+      "description": "Одно из значений: none — сервер один; casuslegal — рядом подключён CasusLegal.",
       "default": "none",
       "required": false
     },
