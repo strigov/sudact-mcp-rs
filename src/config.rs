@@ -177,6 +177,10 @@ pub struct ServiceInstallArgs {
     /// Путь к программе ngrok, если её нет в PATH.
     #[arg(long)]
     pub ngrok_path: Option<PathBuf>,
+    /// Забыть сохранённые параметры сервера (`--upstream-proxy`,
+    /// `--rate-per-sec` и другие) и взять только заданные сейчас.
+    #[arg(long)]
+    pub reset_server_options: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

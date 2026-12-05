@@ -203,7 +203,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          $env:SUDACT_PUBLIC_URL_INSTALL = $env:PUBLIC
+          $env:SUDACT_INSTALL_ARGS = "--public-url $env:PUBLIC"
           irm "$env:SUDACT_RELEASE_BASE_URL/install.ps1" | iex
 
       - name: Сервер отвечает через имя туннеля
@@ -234,9 +234,21 @@ jobs:
           echo "::error::служба не перезапустила сервер за минуту"
           exit 1
 
-      - name: Смена адреса туннеля
+      # Повторная установка поверх работающей; на Windows — второй способ
+      # запуска install.ps1, с аргументами после блока сценария.
+      - name: Смена адреса туннеля (повторная установка)
+        if: runner.os != 'Windows'
+        run: '"$BIN" service install --public-url https://ci2.example'
+      - name: Смена адреса туннеля (install.ps1 с аргументами)
+        if: runner.os == 'Windows'
+        shell: powershell
         run: |
-          "$BIN" service install --public-url https://ci2.example
+          Remove-Item Env:SUDACT_INSTALL_ARGS -ErrorAction SilentlyContinue
+          & ([scriptblock]::Create((irm "$env:SUDACT_RELEASE_BASE_URL/install.ps1"))) --public-url https://ci2.example
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Новый адрес принят
+        run: |
           secret=$(tr -d '\r\n' < "$DATA/local-http-secret")
           h=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Host: ci2.example' "http://127.0.0.1:8787/c/$secret/mcp")
           [ "$h" != 403 ]

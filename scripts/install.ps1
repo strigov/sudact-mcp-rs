@@ -3,10 +3,13 @@
 #
 #   irm https://github.com/strigov/sudact-mcp-rs/releases/latest/download/install.ps1 | iex
 #
-# With a tunnel address:
+# Arguments for `sudact-mcp-rs service install` (for example --tunnel ngrok):
 #
-#   $env:SUDACT_PUBLIC_URL_INSTALL = 'https://<tunnel>'; irm .../install.ps1 | iex
-#   & ([scriptblock]::Create((irm .../install.ps1))) -PublicUrl https://<tunnel>
+#   & ([scriptblock]::Create((irm .../install.ps1))) --tunnel ngrok
+#   $env:SUDACT_INSTALL_ARGS = '--tunnel ngrok'; irm .../install.ps1 | iex
+#
+# or run `sudact-mcp-rs service install --tunnel ngrok` afterwards in the same
+# window: the installer puts the program on PATH.
 #
 # Downloads the Windows archive of the release, checks it against SHA256SUMS,
 # runs `sudact-mcp-rs.exe service install` (copies the program to
@@ -20,10 +23,15 @@
 # The version is filled in at release (.github/workflows/release.yml).
 # Environment: SUDACT_RELEASE_BASE_URL (mirror), SUDACT_VERSION (not a release copy).
 
-param([string]$PublicUrl = $env:SUDACT_PUBLIC_URL_INSTALL)
+# No param() block: a plain script passes `--tunnel ngrok` through $args as is,
+# while an advanced one would try to bind `--tunnel` as its own parameter.
+$ServiceArgs = @($args)
+if ($ServiceArgs.Count -eq 0 -and $env:SUDACT_INSTALL_ARGS) {
+    $ServiceArgs = @($env:SUDACT_INSTALL_ARGS -split '\s+' | Where-Object { $_ -ne '' })
+}
 
 & {
-    param([string]$PublicUrl)
+    param([string[]]$ServiceArgs)
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -83,7 +91,7 @@ param([string]$PublicUrl = $env:SUDACT_PUBLIC_URL_INSTALL)
         }
 
         $a = @('service', 'install')
-        if ($PublicUrl) { $a += @('--public-url', $PublicUrl) }
+        if ($ServiceArgs.Count -gt 0) { $a += $ServiceArgs }
         & $exe @a
         if ($LASTEXITCODE -ne 0) { throw "sudact: service install failed (exit code $LASTEXITCODE)" }
 
@@ -106,4 +114,4 @@ param([string]$PublicUrl = $env:SUDACT_PUBLIC_URL_INSTALL)
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
-} $PublicUrl
+} $ServiceArgs

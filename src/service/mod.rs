@@ -98,6 +98,11 @@ pub struct ServiceConfig {
     /// Программа ngrok, если туннель ведёт служба (`--tunnel ngrok`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ngrok: Option<PathBuf>,
+    /// Общие параметры сервера, заданные при установке (`--upstream-proxy`,
+    /// `--rate-per-sec` …), в виде аргументов командной строки: у службы нет
+    /// переменных окружения оболочки, из которой её ставили.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_args: Vec<String>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -112,8 +117,54 @@ impl Default for ServiceConfig {
             export_dir: None,
             installed_exe: None,
             ngrok: None,
+            server_args: Vec::new(),
         }
     }
+}
+
+/// Значения общих параметров сервера по умолчанию (`config::GlobalArgs`).
+const DEFAULT_RATE_PER_SEC: f64 = 1.0;
+const DEFAULT_DAILY_CAP: u32 = 3000;
+const DEFAULT_JOB_MAX_REQUESTS: u32 = 300;
+
+/// Общие параметры сервера, отличные от умолчаний, в виде аргументов.
+/// Учитываются и заданные переменными `SUDACT_*`: служба их не увидит.
+pub fn server_args_from(g: &GlobalArgs) -> Result<Vec<String>, ConfigError> {
+    let mut v = Vec::new();
+    let mut opt = |name: &str, val: String| {
+        v.push(name.to_string());
+        v.push(val);
+    };
+    if let Some(p) = g.upstream_proxy.as_deref().filter(|p| !p.trim().is_empty()) {
+        opt("--upstream-proxy", p.to_string());
+    }
+    if let Some(u) = g.user_agent.as_deref().filter(|u| !u.trim().is_empty()) {
+        opt("--user-agent", u.to_string());
+    }
+    if g.rate_per_sec != DEFAULT_RATE_PER_SEC {
+        opt("--rate-per-sec", g.rate_per_sec.to_string());
+    }
+    if g.daily_cap != DEFAULT_DAILY_CAP {
+        opt("--daily-cap", g.daily_cap.to_string());
+    }
+    if g.job_max_requests != DEFAULT_JOB_MAX_REQUESTS {
+        opt("--job-max-requests", g.job_max_requests.to_string());
+    }
+    if let Some(d) = &g.dicts_file {
+        let abs = crate::export::files::absolute(d)
+            .map_err(|e| ConfigError(format!("--dicts-file {}: {e}", d.display())))?;
+        let s = abs
+            .to_str()
+            .ok_or_else(|| ConfigError(format!("--dicts-file {}: путь не в UTF-8", d.display())))?;
+        opt("--dicts-file", s.to_string());
+    }
+    if g.no_doc_cache {
+        v.push("--no-doc-cache".into());
+    }
+    if g.sync_fallback {
+        v.push("--sync-fallback".into());
+    }
+    Ok(v)
 }
 
 impl ServiceConfig {
@@ -151,8 +202,17 @@ impl ServiceConfig {
 
     /// Прежние настройки, поверх — то, что задано в `service install`.
     /// Пустой `--public-url ""` убирает адрес туннеля.
-    pub fn merged(prev: Option<Self>, a: &ServiceInstallArgs) -> Result<Self, ConfigError> {
+    pub fn merged(
+        prev: Option<Self>,
+        a: &ServiceInstallArgs,
+        server_args: Vec<String>,
+    ) -> Result<Self, ConfigError> {
         let mut c = prev.unwrap_or_default();
+        // Параметры сервера заменяются набором целиком: так сохранённое
+        // не смешивается с новым, а повторная установка без них ничего не теряет.
+        if a.reset_server_options || !server_args.is_empty() {
+            c.server_args = server_args;
+        }
         if let Some(u) = &a.public_url {
             c.public_url = normalize_public_url(u).map_err(ConfigError)?;
         }
@@ -178,6 +238,8 @@ impl ServiceConfig {
             );
         }
         c.validate()?;
+        Cli::try_parse_from(c.serve_argv())
+            .map_err(|e| ConfigError(format!("параметры сервера: {e}")))?;
         Ok(c)
     }
 
@@ -212,6 +274,11 @@ impl ServiceConfig {
         .iter()
         .map(OsString::from)
         .collect();
+        // Общие параметры — перед подкомандой, как их понимает clap.
+        let at = 1;
+        for (i, s) in self.server_args.iter().enumerate() {
+            v.insert(at + i, s.into());
+        }
         v.push(self.listen.to_string().into());
         if let Some(u) = &self.public_url {
             v.push("--public-url".into());
@@ -535,7 +602,7 @@ pub async fn install(g: &GlobalArgs, a: ServiceInstallArgs) -> anyhow::Result<()
     fs::create_dir_all(layout.log_dir())
         .with_context(|| format!("не создан каталог {}", layout.log_dir().display()))?;
     let prev = ServiceConfig::load(&layout.data_dir).ok().flatten();
-    let mut cfg = ServiceConfig::merged(prev, &a)?;
+    let mut cfg = ServiceConfig::merged(prev, &a, server_args_from(g)?)?;
     // Секрет создаётся до запуска службы: ссылка готова сразу.
     connector_url(&cfg, &layout.data_dir)?;
 
@@ -812,9 +879,12 @@ pub async fn run_args(g: &GlobalArgs) -> anyhow::Result<(GlobalArgs, ServeArgs)>
     let Command::Serve(a) = cli.command else {
         unreachable!("serve_argv начинается с serve")
     };
-    let mut g = g.clone();
-    g.data_dir = Some(layout.data_dir);
-    Ok((g, a))
+    // Общие параметры — из service.json; каталог данных и формат журнала —
+    // как у самого `service run`.
+    let mut sg = cli.global;
+    sg.data_dir = Some(layout.data_dir);
+    sg.log_format = g.log_format;
+    Ok((sg, a))
 }
 
 #[cfg(test)]
@@ -830,7 +900,15 @@ mod tests {
             no_start: false,
             tunnel: None,
             ngrok_path: None,
+            reset_server_options: false,
         }
+    }
+
+    fn global(argv: &[&str]) -> GlobalArgs {
+        let mut v = vec!["x"];
+        v.extend_from_slice(argv);
+        v.push("doctor");
+        Cli::try_parse_from(v).unwrap().global
     }
 
     #[test]
@@ -857,22 +935,66 @@ mod tests {
 
     #[test]
     fn config_merge_keeps_previous_values() {
-        let c = ServiceConfig::merged(None, &args(Some("https://t.example/"))).unwrap();
+        let c = ServiceConfig::merged(None, &args(Some("https://t.example/")), vec![]).unwrap();
         assert_eq!(c.public_url.as_deref(), Some("https://t.example"));
         assert_eq!(c.listen, default_listen());
 
         let mut a = args(None);
         a.listen = Some("127.0.0.1:9000".parse().unwrap());
-        let c2 = ServiceConfig::merged(Some(c.clone()), &a).unwrap();
+        let c2 = ServiceConfig::merged(Some(c.clone()), &a, vec![]).unwrap();
         assert_eq!(c2.public_url.as_deref(), Some("https://t.example"));
         assert_eq!(c2.listen.port(), 9000);
 
-        let c3 = ServiceConfig::merged(Some(c2), &args(Some(""))).unwrap();
+        let c3 = ServiceConfig::merged(Some(c2), &args(Some("")), vec![]).unwrap();
         assert_eq!(c3.public_url, None);
 
         let mut a = args(None);
         a.listen = Some("0.0.0.0:8787".parse().unwrap());
-        assert!(ServiceConfig::merged(None, &a).is_err());
+        assert!(ServiceConfig::merged(None, &a, vec![]).is_err());
+    }
+
+    #[test]
+    fn server_options_are_kept_until_replaced() {
+        assert!(server_args_from(&global(&[])).unwrap().is_empty());
+        let sa = server_args_from(&global(&[
+            "--upstream-proxy",
+            "socks5://127.0.0.1:1080",
+            "--rate-per-sec",
+            "0.5",
+            "--sync-fallback",
+        ]))
+        .unwrap();
+        assert_eq!(
+            sa,
+            [
+                "--upstream-proxy",
+                "socks5://127.0.0.1:1080",
+                "--rate-per-sec",
+                "0.5",
+                "--sync-fallback"
+            ]
+        );
+        let c = ServiceConfig::merged(None, &args(None), sa.clone()).unwrap();
+        assert_eq!(c.server_args, sa);
+        // Повторная установка без параметров их не теряет.
+        let c2 = ServiceConfig::merged(Some(c.clone()), &args(None), vec![]).unwrap();
+        assert_eq!(c2.server_args, sa);
+        // Новый набор заменяет прежний целиком.
+        let c3 = ServiceConfig::merged(
+            Some(c2),
+            &args(None),
+            vec!["--daily-cap".into(), "100".into()],
+        )
+        .unwrap();
+        assert_eq!(c3.server_args, ["--daily-cap", "100"]);
+        let mut a = args(None);
+        a.reset_server_options = true;
+        let c4 = ServiceConfig::merged(Some(c3), &a, vec![]).unwrap();
+        assert!(c4.server_args.is_empty());
+        // Порядок: общие параметры перед подкомандой.
+        let argv = c.serve_argv();
+        assert_eq!(argv[1], "--upstream-proxy");
+        assert!(argv.iter().position(|s| s == "serve").unwrap() > 5);
     }
 
     #[test]
@@ -916,11 +1038,18 @@ mod tests {
             export_dir: Some(dir.path().join("exp")),
             installed_exe: None,
             ngrok: None,
+            server_args: vec![
+                "--rate-per-sec".into(),
+                "0.5".into(),
+                "--no-doc-cache".into(),
+            ],
         }
         .save(dir.path())
         .unwrap();
         let (g2, a) = run_args(&g).await.unwrap();
         assert_eq!(g2.data_dir.as_deref(), Some(dir.path()));
+        assert_eq!(g2.rate_per_sec, 0.5);
+        assert!(g2.no_doc_cache);
         assert!(a.local_http);
         assert_eq!(a.transport, crate::config::Transport::Http);
         assert_eq!(a.listen.port(), 9001);
