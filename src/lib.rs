@@ -17,6 +17,7 @@ pub mod http;
 pub mod mcp;
 pub mod parse;
 pub mod sampling;
+pub mod service;
 pub mod services;
 pub mod store;
 pub mod upstream;

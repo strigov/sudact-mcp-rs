@@ -7,9 +7,12 @@
 #   sudact-mcp-rs-x86_64-unknown-linux-musl(.sha256)  голый бинарник для VPS:
 #       deploy/deploy.sh с RELEASE=… берёт эти имена
 #   sudact-mcp-rs-<версия>-<цель>.tar.gz (.zip у Windows)  внутри каталог
-#       с тем же именем: бинарник, LICENSE, README.md; их качают
-#       scripts/launch и scripts/launch.ps1 (плагин Claude Code) и
-#       packaging/mcpb/build.sh
+#       с тем же именем: бинарник, LICENSE, README.md (у Windows ещё
+#       sudact-mcp-rs-bg.exe — запуск из автозапуска без окна); их качают
+#       scripts/launch и scripts/launch.ps1 (плагин Claude Code),
+#       scripts/install.sh и scripts/install.ps1, packaging/mcpb/build.sh
+#   install.sh, install.ps1                    установщики с автозапуском для
+#       ChatGPT (docs/chatgpt.md); ссылка releases/latest/download/<имя>
 #   sudact-mcp-rs-<версия>.mcpb                 пакет для Claude Desktop
 #   sudact-stats-skill-<версия>.zip             скилл для загрузки в Claude
 #   SHA256SUMS                                  «<хэш>  <имя>» для всех архивов
@@ -147,6 +150,9 @@ jobs:
         run: |
           mkdir -p "dist/$NAME"
           cp "target/$TARGET/release/sudact-mcp-rs$EXE" LICENSE README.md "dist/$NAME/"
+          if [ -n "$EXE" ]; then
+            cp "target/$TARGET/release/sudact-mcp-rs-bg.exe" "dist/$NAME/"
+          fi
           cd dist
           if [ -n "$EXE" ]; then
             7z a -tzip -bso0 "$NAME.zip" "$NAME"
@@ -196,10 +202,24 @@ jobs:
           test -f assets/skills/sudact-stats/SKILL.md
           (cd assets/skills && zip -q -X -r "../../dist/sudact-stats-skill-$VERSION.zip" sudact-stats)
 
+      - name: Установщики
+        # Версия вшивается: releases/latest/download/install.sh всегда ставит
+        # архивы своего выпуска. install.ps1 — только ASCII: Windows
+        # PowerShell 5.1 читает скачанный скрипт без кодировки как ISO-8859-1.
+        run: |
+          for f in install.sh install.ps1; do
+            sed "s/@VERSION@/$VERSION/g" "scripts/$f" > "dist/$f"
+          done
+          sh -n dist/install.sh
+          grep -q "version='$VERSION'" dist/install.sh
+          grep -q "version = '$VERSION'" dist/install.ps1
+          perl -ne 'if (/[^\x00-\x7F]/) { print "$.: $_"; $bad = 1 } END { exit($bad ? 1 : 0) }' dist/install.ps1 \
+            || { echo "::error::install.ps1 должен быть только в ASCII"; exit 1; }
+
       - name: SHA256SUMS
         run: |
           cd dist
-          shasum -a 256 -- *.tar.gz *.zip *.mcpb > SHA256SUMS
+          shasum -a 256 -- *.tar.gz *.zip *.mcpb install.sh install.ps1 > SHA256SUMS
           cat SHA256SUMS
           ls -l
 
@@ -227,13 +247,16 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           - Claude Code: плагин \`sudact@strigov-cc-plugins\`, бинарник скачивается сам (docs/install.md).
           - Claude Desktop (macOS, Windows): \`sudact-mcp-rs-$VERSION.mcpb\`.
+          - ChatGPT и другие клиенты через туннель, сервер с автозапуском (docs/chatgpt.md):
+            macOS и Linux — \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh\`,
+            Windows — \`irm https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.ps1 | iex\`.
           - VPS: \`sudact-mcp-rs-x86_64-unknown-linux-musl\` и \`deploy/deploy.sh\` (docs/operations.md).
           - Вручную: архив своей платформы; контрольные суммы — \`SHA256SUMS\`.
           - Скилл для загрузки в настройках Claude: \`sudact-stats-skill-$VERSION.zip\`.
 
           После публикации: поднять \`version\` в \`.claude-plugin/plugin.json\` до \`$VERSION\`.
           EOF
-          files=(dist/*.tar.gz dist/*.zip dist/*.mcpb dist/SHA256SUMS
+          files=(dist/*.tar.gz dist/*.zip dist/*.mcpb dist/SHA256SUMS dist/install.sh dist/install.ps1
                  dist/sudact-mcp-rs-x86_64-unknown-linux-musl dist/sudact-mcp-rs-x86_64-unknown-linux-musl.sha256)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Повторный запуск: заменить файлы у существующего выпуска.

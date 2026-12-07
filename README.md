@@ -36,13 +36,14 @@ MCP-сервер для поиска судебной практики РФ на
 
 ## Установка без своего сервера
 
-Сервер ставится на компьютер пользователя; клиент Claude сам запускает его и останавливает. Запросы к sudact.ru идут с вашего адреса — если включён VPN, добавьте `sudact.ru` в его исключения.
+Сервер ставится на компьютер пользователя; клиент Claude сам запускает его и останавливает, а без Claude сервер запускается сам при входе в систему. Запросы к sudact.ru идут с вашего адреса — если включён VPN, добавьте `sudact.ru` в его исключения.
 
 | Клиент | Как поставить |
 |---|---|
 | Claude Code | Плагин из маркетплейса [`strigov-cc-plugins`](https://github.com/strigov/strigov-cc-plugins): `/plugin install sudact@strigov-cc-plugins`; бинарник своей платформы скачивается из выпуска при первом запуске |
 | Claude Desktop (macOS, Windows) | Пакет `sudact-mcp-rs-<версия>.mcpb` из [выпусков](https://github.com/strigov/sudact-mcp-rs/releases), двойной щелчок |
-| claude.ai, телефон, ChatGPT | Локальный HTTP-режим (`--local-http`) и ваш туннель — [`docs/tunnel.md`](docs/tunnel.md); либо сервер на VPS |
+| ChatGPT без Claude | Одна команда: сервер с автозапуском при входе и туннелем ngrok — [`docs/chatgpt.md`](docs/chatgpt.md) |
+| claude.ai, телефон | Локальный HTTP-режим (`--local-http`) и ваш туннель — [`docs/tunnel.md`](docs/tunnel.md); либо сервер на VPS |
 
 Подробно, с ручной установкой и настройками — [`docs/install.md`](docs/install.md).
 
@@ -98,6 +99,7 @@ sudact-mcp-rs doctor
 | [`docs/casuslegal-synergy.md`](docs/casuslegal-synergy.md) | Совместная работа с CasusLegal: кто за что отвечает, правила соседства, стыковка данных, сценарии |
 | [`docs/operations.md`](docs/operations.md) | Эксплуатация: VPS, Caddy, systemd, токены, подключение клиентов, канарейка, резервные копии |
 | [`docs/install.md`](docs/install.md) | Локальная установка: плагин Claude Code, пакет `.mcpb`, ручная установка, где данные |
+| [`docs/chatgpt.md`](docs/chatgpt.md) | ChatGPT без Claude: установка одной командой, автозапуск, ngrok, коннектор, управление службой |
 | [`docs/tunnel.md`](docs/tunnel.md) | Веб-версия, телефон и ChatGPT при локальной установке: туннель, ссылка коннектора, VPN |
 
 Там, где `architecture.md` расходится с `idea.md`, действует `architecture.md`; список расхождений — в его разделе 1.
@@ -115,10 +117,12 @@ src/
   mcp/       обработчик rmcp: инструменты, представление ответа, скилл, промпты
   http/      axum: маршруты, авторизация, /healthz, /readyz, выгрузки /x/
   api/       вход и выход инструментов
+  service/   автозапуск без Claude: launchd, systemd --user, Планировщик Windows, туннель ngrok
+  bin/       sudact-mcp-rs-bg.exe — запуск без окна для Планировщика Windows
 assets/      инструкции профилей, описания инструментов, скилл, темы методики, справочники
 deploy/      systemd, Caddy, сценарий доставки
 .claude-plugin/plugin.json   плагин Claude Code
-scripts/     запуск сервера из плагина: загрузка бинарника выпуска
+scripts/     запуск сервера из плагина: загрузка бинарника выпуска; установщики install.sh, install.ps1
 packaging/   пакет .mcpb для Claude Desktop
 tests/       тесты и эталонные страницы sudact
 ```

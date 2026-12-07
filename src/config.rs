@@ -126,6 +126,79 @@ pub enum Command {
     /// Напечатать ссылку для коннектора в локальном HTTP-режиме (`--local-http`):
     /// её вставляют в настройки claude.ai или ChatGPT. Секрет — из каталога данных.
     ShareUrl(ShareUrlArgs),
+    /// Автозапуск сервера для ChatGPT и других клиентов через туннель
+    /// (docs/chatgpt.md): установить, снять, проверить.
+    Service(ServiceArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ServiceArgs {
+    #[command(subcommand)]
+    pub action: ServiceAction,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ServiceAction {
+    /// Установить или обновить: скопировать бинарник в постоянное место,
+    /// сохранить настройки, включить запуск при входе в систему и запустить.
+    /// Повторный вызов меняет только заданные настройки.
+    Install(ServiceInstallArgs),
+    /// Снять автозапуск и удалить установленный бинарник.
+    Uninstall(ServiceUninstallArgs),
+    /// Состояние: установлен ли автозапуск, отвечает ли сервер, ссылка коннектора.
+    Status,
+    /// Запуск из автозапуска с настройками из service.json (вызывает служба).
+    #[command(hide = true)]
+    Run,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ServiceInstallArgs {
+    /// Адрес туннеля (https://…); пустая строка убирает его.
+    #[arg(long)]
+    pub public_url: Option<String>,
+    /// Петлевой адрес HTTP-режима (по умолчанию 127.0.0.1:8787).
+    #[arg(long)]
+    pub listen: Option<SocketAddr>,
+    /// Каталог выгрузок по ссылке (по умолчанию <каталог данных>/exports).
+    #[arg(long)]
+    pub export_dir: Option<PathBuf>,
+    /// Куда положить бинарник (по умолчанию ~/.local/bin или
+    /// %LOCALAPPDATA%\Programs\sudact-mcp-rs).
+    #[arg(long)]
+    pub bin_dir: Option<PathBuf>,
+    /// Не запускать сейчас: сервер запустится при следующем входе.
+    #[arg(long)]
+    pub no_start: bool,
+    /// Туннель, который служба запускает и держит сама: `ngrok` (адрес туннеля
+    /// берётся из ngrok) или `none`.
+    #[arg(long, value_enum)]
+    pub tunnel: Option<TunnelArg>,
+    /// Путь к программе ngrok, если её нет в PATH.
+    #[arg(long)]
+    pub ngrok_path: Option<PathBuf>,
+    /// Забыть сохранённые параметры сервера (`--upstream-proxy`,
+    /// `--rate-per-sec` и другие) и взять только заданные сейчас.
+    #[arg(long)]
+    pub reset_server_options: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TunnelArg {
+    /// ngrok с постоянным dev-доменом аккаунта.
+    Ngrok,
+    /// Туннель запускается отдельно (Tailscale Funnel, Cloudflare и другие).
+    None,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ServiceUninstallArgs {
+    /// Удалить и каталог данных (секрет ссылки, кэш, задания выборки).
+    #[arg(long)]
+    pub purge: bool,
+    /// Каталог бинарника, если он задавался при установке.
+    #[arg(long)]
+    pub bin_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
