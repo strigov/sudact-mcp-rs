@@ -127,7 +127,7 @@ jobs:
           bin="target/${TARGET}/release/sudact-mcp-rs"
           file "$bin"
           # Ни загрузчика, ни разделяемых библиотек.
-          file -b "$bin" | grep -Eq 'static(-pie)? linked'
+          file -b "$bin" | grep -Eq 'static(ally|-pie)? linked'
           if readelf -l "$bin" | grep -q INTERP; then
             echo "::error::в бинарнике есть PT_INTERP — сборка не статическая"
             exit 1
