@@ -330,6 +330,7 @@ mod tests {
                 "query",
                 "scope",
                 "article",
+                "proceeding",
                 "case_number",
                 "date_from",
                 "date_to",
@@ -816,16 +817,30 @@ mod tests {
         let views = ["full", "head", "operative"];
         let mut scopes = vec!["all"];
         scopes.extend(Section::ALL.map(Section::as_str));
+        let proceedings = ["civil", "criminal", "kas", "koap"];
         for (label, text) in all_texts() {
-            for (key, allowed) in [("view=", &views[..]), ("scope=", &scopes[..])] {
+            for (key, allowed) in [
+                ("view=", &views[..]),
+                ("scope=", &scopes[..]),
+                ("proceeding=", &proceedings[..]),
+            ] {
                 for (i, _) in text.match_indices(key) {
                     let value = leading_ident(&text[i + key.len()..]);
                     assert!(allowed.contains(&value), "{label}: {key}{value}");
                 }
             }
         }
-        // sudact_search перечисляет все значения scope.
+        // sudact_search перечисляет все значения scope и proceeding.
         let search = tool_description("sudact_search").unwrap();
+        for p in proceedings {
+            assert!(
+                mentions_word(search, p),
+                "sudact_search: нет proceeding {p}"
+            );
+            let parsed: crate::api::Proceeding =
+                serde_json::from_value(serde_json::Value::String(p.to_string())).unwrap();
+            assert_eq!(parsed.as_str(), p);
+        }
         for scope in &scopes {
             assert!(
                 mentions_word(search, scope),

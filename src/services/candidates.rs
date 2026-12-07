@@ -167,13 +167,13 @@ async fn find(
     let results: Vec<(usize, Collected)> = stream::iter(units.into_iter().map(|u| {
         let up = inner.upstream.clone();
         async move {
-            let spec = CollectSpec {
-                section: u.section,
-                listing: Listing::Search(u.site),
-                start: Pos::FIRST,
+            let spec = CollectSpec::plain(
+                u.section,
+                Listing::Search(u.site),
+                Pos::FIRST,
                 want,
                 max_pages,
-            };
+            );
             (u.query, collect_pages(up, spec, clock, true).await)
         }
     }))

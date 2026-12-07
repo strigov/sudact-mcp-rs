@@ -5,7 +5,7 @@ mod services_common;
 use std::time::{Duration, Instant};
 
 use services_common::*;
-use sudact_mcp::api::{Scope, SearchInput, SectionStatus};
+use sudact_mcp::api::{Proceeding, Scope, SearchInput, SectionStatus};
 use sudact_mcp::assets::Profile;
 use sudact_mcp::domain::{ErrorCode, SearchPage, SearchPath, Section, UpstreamError};
 use sudact_mcp::mcp::render::Render;
@@ -311,7 +311,7 @@ async fn article_variants_zero_one_many() {
 }
 
 #[tokio::test]
-async fn relaxed_fallback_is_hidden() {
+async fn relaxed_fallback_is_not_a_result() {
     let fake = FakeUpstream::new(|r| {
         Ok(match r.section {
             Section::Regular => fixture_page(
@@ -340,11 +340,23 @@ async fn relaxed_fallback_is_hidden() {
     assert!(s.relaxed_fallback);
     assert_eq!(s.total_found, Some(0));
     assert!(!s.date_filter_suspect, "скрытые карточки не проверяются");
+    // Образец ослабленной выдачи — три карточки с коротким фрагментом, не результат.
+    assert_eq!(s.relaxed_preview.len(), 3);
+    for c in &s.relaxed_preview {
+        assert!(c.snippet.chars().count() <= 160, "{}", c.snippet);
+    }
+    // Об ослабленной выдаче сказано один раз — в самом разделе.
+    assert!(out.notes.iter().all(|n| !n.contains("ослабленн")));
+    let text = out.render();
+    assert_eq!(text.matches("ослабленному запросу").count(), 1, "{text}");
+    assert!(text.contains("Ниже не результат"));
+    assert!(text.contains("Что попробовать"));
     assert!(
-        out.notes
+        out.next_steps
             .iter()
-            .any(|n| n.contains("ослабленному запросу; они не показаны"))
+            .any(|n| n == "без date_from и date_to")
     );
+    assert!(out.next_steps.iter().any(|n| n.contains("scope: \"all\"")));
     assert!(out.next_cursor.is_none());
     // Только одна страница: ослабленная выдача не листается.
     assert_eq!(fake.pages_of(Section::Regular), vec![1]);
@@ -624,15 +636,58 @@ async fn cancellation_stops_the_call() {
     assert_eq!(e.code, ErrorCode::Internal);
 }
 
+const ART_7_9: &str = "Статья 7.9. Самовольное занятие лесных участков(КОАП)";
+
 #[tokio::test]
-async fn hints_only_when_everything_is_empty() {
+async fn long_query_is_rejected_before_any_request() {
     let fake = FakeUpstream::empty();
     let svc = services(&fake, Profile::None);
-    let out = svc
+    let e = svc
         .search(
             q("взыскание неустойки по договору поставки за просрочку ст. 333"),
             token(),
         )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    assert!(e.message.contains("Поиск не выполнялся"), "{}", e.message);
+    let action = e.action.unwrap();
+    assert!(action.contains("2–4"), "{action}");
+    assert!(action.contains("article"), "{action}");
+    assert!(fake.searches().is_empty());
+    assert_eq!(fake.article_count(), 0);
+
+    // Пять значимых слов выполняются, предупреждение — первым в ответе.
+    let fake = FakeUpstream::new(|r| Ok(page(r.section, r.page, 1, 1, false)));
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                scope: Some(Scope::Regular),
+                ..q("взыскание неустойки по договору поставки за просрочку")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.hints.len(), 1, "{:?}", out.hints);
+    assert!(out.hints[0].contains("5 значимых слов"));
+    let text = out.render();
+    assert!(text.starts_with("Внимание:"), "{text}");
+    assert!(out.next_steps.is_empty());
+
+    // Запрос по правилу — без предупреждений.
+    let out = services(&fake, Profile::None)
+        .search(q("снижение неустойки"), token())
+        .await
+        .unwrap();
+    assert!(out.hints.is_empty());
+}
+
+#[tokio::test]
+async fn article_reference_in_query_is_hinted_only_when_empty() {
+    let fake = FakeUpstream::empty();
+    let out = services(&fake, Profile::None)
+        .search(q("неустойка ст. 333 ГК"), token())
         .await
         .unwrap();
     assert!(
@@ -640,20 +695,382 @@ async fn hints_only_when_everything_is_empty() {
             .iter()
             .all(|s| s.status == SectionStatus::Empty)
     );
-    assert_eq!(out.hints.len(), 2, "{:?}", out.hints);
-    assert!(out.hints.iter().any(|h| h.contains("2–4")));
-    assert!(out.hints.iter().any(|h| h.contains("article")));
+    assert_eq!(out.hints.len(), 1, "{:?}", out.hints);
+    assert!(out.hints[0].contains("article"));
 
-    // Есть результат — подсказок нет.
+    // Есть результат — подсказки нет.
     let fake = FakeUpstream::new(|r| Ok(page(r.section, r.page, 1, 1, false)));
     let out = services(&fake, Profile::None)
+        .search(q("неустойка ст. 333 ГК"), token())
+        .await
+        .unwrap();
+    assert!(out.hints.is_empty());
+}
+
+/// Первый вызов из разбора сессии 07.12.2026: шесть слов, четыре из них —
+/// название статьи, уже заданной в `article`.
+#[tokio::test]
+async fn article_title_words_are_dropped_from_the_site_query() {
+    let fake = FakeUpstream::new(|r| {
+        Ok(with_category(
+            page(r.section, r.page, 2, 2, false),
+            "Гражданское",
+        ))
+    });
+    fake.with_articles(&[ART_7_9]);
+    let input = SearchInput {
+        article: Some("ст. 7.9 КоАП".into()),
+        area: Some("Красноярский край".into()),
+        scope: Some(Scope::Regular),
+        date_from: Some("2023-01-01".into()),
+        limit: Some(15),
+        ..q("самовольное занятие лесного участка срок давности")
+    };
+    let out = services(&fake, Profile::Casuslegal)
+        .search(input, token())
+        .await
+        .unwrap();
+    let sent = fake.searches();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].query.text.as_deref(), Some("срок давности"));
+    assert_eq!(sent[0].query.article.as_deref(), Some(ART_7_9));
+    assert_eq!(out.hints.len(), 1, "{:?}", out.hints);
+    assert!(out.hints[0].contains("искалось «срок давности»"));
+    // Соседнему источнику уходит то, что искалось.
+    let h = out.companion_hint.as_ref().expect("подсказка");
+    assert_eq!(h.arguments["query"], "срок давности");
+    let text = out.render();
+    assert!(
+        text.find("Внимание:").unwrap() < text.find("## Суды общей").unwrap(),
+        "{text}"
+    );
+
+    // Весь запрос — название статьи: остаётся поиск по статье.
+    let fake = FakeUpstream::new(|r| Ok(page(r.section, r.page, 2, 2, false)));
+    fake.with_articles(&[ART_7_9]);
+    let out = services(&fake, Profile::None)
         .search(
-            q("взыскание неустойки по договору поставки за просрочку ст. 333"),
+            SearchInput {
+                article: Some("7.9 КоАП".into()),
+                scope: Some(Scope::Regular),
+                ..q("самовольное занятие лесных участков самовольно")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.searches()[0].query.text, None);
+    assert!(
+        out.hints[0].contains("только по article"),
+        "{:?}",
+        out.hints
+    );
+}
+
+/// Страница из десяти карточек: категории по кругу из `cats`.
+fn mixed(r: &sudact_mcp::domain::SearchRequest, total: usize, cats: &[&str]) -> SearchPage {
+    let mut p = paged(r, total);
+    let start = (r.page as usize - 1) * 10;
+    for (i, c) in p.cards.iter_mut().enumerate() {
+        c.category = Some(cats[(start + i) % cats.len()].to_string());
+    }
+    p
+}
+
+#[tokio::test]
+async fn proceeding_filters_cards_and_reads_more_pages() {
+    // Каждая четвёртая карточка — дело об административном правонарушении.
+    let cats = [
+        "Гражданское",
+        "Гражданское",
+        "Административное",
+        "Административные правонарушения",
+    ];
+    let fake = FakeUpstream::new(move |r| Ok(mixed(r, 200, &cats)));
+    let svc = services(&fake, Profile::None);
+    let input = SearchInput {
+        scope: Some(Scope::Regular),
+        proceeding: Some(Proceeding::Koap),
+        limit: Some(5),
+        ..q("лесной участок")
+    };
+    let out = svc.search(input.clone(), token()).await.unwrap();
+    let s = &out.sections[0];
+    assert_eq!(out.proceeding, Some(Proceeding::Koap));
+    assert_eq!(s.status, SectionStatus::Ok);
+    assert_eq!(s.results.len(), 5);
+    for c in &s.results {
+        assert_eq!(
+            c.category.as_deref(),
+            Some("Административные правонарушения")
+        );
+    }
+    // 5 подходящих — это 20 просмотренных карточек: две страницы вместо одной.
+    assert_eq!(fake.pages_of(Section::Regular), vec![1, 2]);
+    assert_eq!(s.scanned, Some(20));
+    assert_eq!(s.total_found, Some(200), "число найденного — до отбора");
+    assert_eq!(s.rejected.get("Гражданское"), Some(&10));
+    assert_eq!(s.rejected.get("Административное"), Some(&5));
+    let text = out.render();
+    assert!(
+        text.contains("найдено 200; просмотрено 20; показано 5"),
+        "{text}"
+    );
+    assert!(text.contains("proceeding = koap"));
+
+    // Продолжение по курсору идёт с третьей страницы и не повторяет карточки.
+    let more = svc
+        .search(
+            SearchInput {
+                cursor: out.next_cursor.clone(),
+                ..input.clone()
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.pages_of(Section::Regular), vec![1, 2, 3, 4]);
+    let first: Vec<_> = s.results.iter().map(|c| c.doc_id.clone()).collect();
+    assert!(
+        more.sections[0]
+            .results
+            .iter()
+            .all(|c| !first.contains(&c.doc_id))
+    );
+
+    // Курсор от вызова без proceeding к вызову с ним не подходит.
+    let e = svc
+        .search(
+            SearchInput {
+                proceeding: Some(Proceeding::Civil),
+                cursor: out.next_cursor.clone(),
+                ..input
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+}
+
+/// Второй вызов из разбора сессии: по запросу найдено 27 актов, дел об
+/// административных правонарушениях среди них нет.
+#[tokio::test]
+async fn proceeding_with_no_matching_cards_says_what_was_found() {
+    let fake = FakeUpstream::new(|r| {
+        Ok(mixed(
+            r,
+            27,
+            &[
+                "Гражданское",
+                "Гражданское",
+                "Гражданские и административные",
+            ],
+        ))
+    });
+    fake.with_articles(&[ART_7_9]);
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                article: Some("ст. 7.9 КоАП".into()),
+                scope: Some(Scope::Regular),
+                proceeding: Some(Proceeding::Koap),
+                ..q("контрольного надзорного мероприятия")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let s = &out.sections[0];
+    assert_eq!(s.status, SectionStatus::Empty);
+    assert!(s.results.is_empty());
+    assert_eq!(s.scanned, Some(27));
+    assert_eq!(s.total_found, Some(27));
+    assert_eq!(fake.pages_of(Section::Regular), vec![1, 2, 3]);
+    assert!(out.next_cursor.is_none());
+    assert!(
+        out.next_steps[0].starts_with("без proceeding: акты по запросу есть (27)"),
+        "{:?}",
+        out.next_steps
+    );
+    let text = out.render();
+    assert!(
+        text.contains("найдено 27; просмотрено 27; среди просмотренных нет дел этого вида (koap)"),
+        "{text}"
+    );
+    assert!(text.contains(
+        "Отсеяно по виду производства: Гражданские и административные — 9, Гражданское — 18."
+    ));
+    assert!(!text.contains("в sudact не найдено"));
+}
+
+#[tokio::test]
+async fn koap_article_without_proceeding_is_hinted() {
+    let fake = FakeUpstream::new(|r| {
+        Ok(mixed(
+            r,
+            27,
+            &[
+                "Гражданское",
+                "Гражданское",
+                "Гражданское",
+                "Гражданское",
+                "Административные правонарушения",
+            ],
+        ))
+    });
+    fake.with_articles(&[ART_7_9]);
+    let svc = services(&fake, Profile::None);
+    let input = SearchInput {
+        article: Some("ст. 7.9 КоАП".into()),
+        scope: Some(Scope::Regular),
+        ..q("контрольного мероприятия")
+    };
+    let out = svc.search(input.clone(), token()).await.unwrap();
+    assert_eq!(out.hints.len(), 1, "{:?}", out.hints);
+    assert!(out.hints[0].contains("из 10 показанных актов"));
+    assert!(out.hints[0].contains("— 2."));
+    assert!(out.hints[0].contains("proceeding: \"koap\""));
+
+    // С proceeding предупреждения нет.
+    let out = svc
+        .search(
+            SearchInput {
+                proceeding: Some(Proceeding::Koap),
+                ..input
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(out.hints.is_empty(), "{:?}", out.hints);
+
+    // Статья ГК вида производства не задаёт.
+    let fake = FakeUpstream::new(|r| Ok(mixed(r, 27, &["Административное"])));
+    fake.with_articles(&["Статья 333. Уменьшение неустойки(ГК РФ)"]);
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                article: Some("333 ГК".into()),
+                scope: Some(Scope::Regular),
+                ..q("снижение неустойки")
+            },
             token(),
         )
         .await
         .unwrap();
     assert!(out.hints.is_empty());
+}
+
+#[tokio::test]
+async fn series_of_similar_acts_take_one_slot() {
+    let same = "Земельный участок относится к землям лесного фонда и находится в федеральной собственности, полномочия собственника осуществляет Рослесхоз в лице территориального органа";
+    let fake = FakeUpstream::new(move |r| {
+        let mut p = paged(r, 30);
+        let start = (r.page as usize - 1) * 10;
+        for (i, c) in p.cards.iter_mut().enumerate() {
+            let n = start + i;
+            c.court_canonical = Some(if n < 6 {
+                "Кировский районный суд г. Самары (Самарская область)".to_string()
+            } else {
+                format!("Суд № {n} (Самарская область)")
+            });
+            c.case_number = Some(format!("2-{n}/2026"));
+            c.snippet = if n < 4 {
+                // серия: тот же суд, фрагмент отличается одним словом
+                format!("{same} {n}")
+            } else if n == 4 {
+                // тот же суд, другой фрагмент — не серия
+                "Суд взыскал с ответчика неустойку по договору поставки товара за просрочку оплаты и отказал в остальной части".to_string()
+            } else if n == 5 {
+                "Постановление должностного лица отменено, производство по делу прекращено за истечением срока давности привлечения".to_string()
+            } else {
+                format!("{same} {n}")
+            };
+        }
+        Ok(p)
+    });
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                scope: Some(Scope::Regular),
+                limit: Some(10),
+                ..q("лесной фонд")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let s = &out.sections[0];
+    // Три акта серии не заняли места: показано десять разных, прочитана вторая страница.
+    assert_eq!(s.results.len(), 10);
+    assert_eq!(fake.pages_of(Section::Regular), vec![1, 2]);
+    assert_eq!(s.series.len(), 1);
+    assert_eq!(s.series[0].doc_id, s.results[0].doc_id);
+    let twins: Vec<_> = s.series[0]
+        .twins
+        .iter()
+        .map(|t| t.case_number.clone().unwrap())
+        .collect();
+    assert_eq!(twins, vec!["2-1/2026", "2-2/2026", "2-3/2026"]);
+    let shown: Vec<_> = s
+        .results
+        .iter()
+        .map(|c| c.case_number.clone().unwrap())
+        .collect();
+    assert_eq!(shown[..3], ["2-0/2026", "2-4/2026", "2-5/2026"]);
+    let text = out.render();
+    assert!(
+        text.contains("Ещё 3 акта того же суда с почти тем же фрагментом: 2-1/2026"),
+        "{text}"
+    );
+    // Курсор продолжает с карточки после последней показанной.
+    assert!(out.next_cursor.is_some());
+}
+
+#[tokio::test]
+async fn empty_result_offers_one_change_at_a_time() {
+    let fake = FakeUpstream::empty();
+    fake.with_articles(&[ART_7_9]);
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                article: Some("ст. 7.9 КоАП".into()),
+                area: Some("Красноярский край".into()),
+                scope: Some(Scope::Regular),
+                date_from: Some("2023-01-01".into()),
+                ..q("срок давности привлечения")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.next_steps,
+        vec![
+            "query короче: два самых характерных слова из «срок давности привлечения»".to_string(),
+            "без area".to_string(),
+            "без date_from".to_string(),
+            "без query: все акты с упоминанием статьи".to_string(),
+        ]
+    );
+    let text = out.render();
+    assert!(text.contains("Что попробовать — тот же вызов с одной правкой:\n- query короче"));
+
+    // Есть результат — правок не предлагают.
+    let fake = FakeUpstream::new(|r| Ok(page(r.section, r.page, 1, 1, false)));
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                area: Some("Красноярский край".into()),
+                scope: Some(Scope::Regular),
+                ..q("срок давности")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(out.next_steps.is_empty());
 }
 
 fn with_category(mut p: SearchPage, category: &str) -> SearchPage {

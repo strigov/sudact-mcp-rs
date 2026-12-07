@@ -65,6 +65,60 @@ impl Scope {
     }
 }
 
+/// Вид производства: отбор актов по категории дела, которую sudact пишет в
+/// карточке после названия суда. Формы поиска сайта такого поля не дают,
+/// поэтому отбор делает сервер по карточкам выдачи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Proceeding {
+    /// Гражданские дела («Гражданское», «Гражданские и административные»).
+    Civil,
+    /// Уголовные дела («Уголовное»).
+    Criminal,
+    /// Административные дела по КАС («Административное», «Гражданские и административные»).
+    Kas,
+    /// Дела об административных правонарушениях по КоАП («Административные правонарушения»).
+    Koap,
+}
+
+impl Proceeding {
+    /// Значение параметра `proceeding`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Proceeding::Civil => "civil",
+            Proceeding::Criminal => "criminal",
+            Proceeding::Kas => "kas",
+            Proceeding::Koap => "koap",
+        }
+    }
+
+    /// Название по-русски, во множественном числе.
+    pub fn title_ru(self) -> &'static str {
+        match self {
+            Proceeding::Civil => "гражданские дела",
+            Proceeding::Criminal => "уголовные дела",
+            Proceeding::Kas => "административные дела (КАС)",
+            Proceeding::Koap => "дела об административных правонарушениях (КоАП)",
+        }
+    }
+
+    /// Относится ли категория карточки к этому виду производства. Карточка без
+    /// категории не относится ни к одному.
+    pub fn matches(self, category: Option<&str>) -> bool {
+        let Some(c) = category else {
+            return false;
+        };
+        let c = c.to_lowercase();
+        let offence = c.contains("правонаруш");
+        match self {
+            Proceeding::Civil => c.contains("гражданск"),
+            Proceeding::Criminal => c.contains("уголовн"),
+            Proceeding::Kas => c.contains("административн") && !offence,
+            Proceeding::Koap => offence,
+        }
+    }
+}
+
 /// Раздел, пропущенный из-за строгих фильтров.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SkippedSection {
@@ -91,7 +145,8 @@ pub struct CompanionHint {
 pub enum SectionStatus {
     /// Есть карточки.
     Ok,
-    /// Поиск завершён, в sudact не найдено.
+    /// Поиск завершён, показать нечего: в sudact не найдено либо среди
+    /// просмотренных карточек нет дел заданного вида производства.
     Empty,
     /// Раздел не ответил: см. поле `error`. Это не пустой результат.
     Error,
@@ -130,6 +185,25 @@ mod tests {
         obj::<SampleRowsOutput>();
         obj::<ExportInput>();
         obj::<ExportOutput>();
+    }
+
+    #[test]
+    fn proceeding_matches_site_categories() {
+        use Proceeding::*;
+        let m = |p: Proceeding, c: &str| p.matches(Some(c));
+        assert!(m(Civil, "Гражданское"));
+        assert!(m(Civil, "Гражданские и административные"));
+        assert!(m(Kas, "Административное"));
+        assert!(m(Kas, "Гражданские и административные"));
+        assert!(!m(Kas, "Административные правонарушения"));
+        assert!(m(Koap, "Административные правонарушения"));
+        assert!(!m(Koap, "Административное"));
+        assert!(m(Criminal, "Уголовное"));
+        assert!(!m(Criminal, "Материалы"));
+        assert!(!Koap.matches(None));
+        let p: Proceeding = serde_json::from_str("\"koap\"").unwrap();
+        assert_eq!(p, Koap);
+        assert_eq!(p.as_str(), "koap");
     }
 
     #[test]

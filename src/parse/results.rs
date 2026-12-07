@@ -238,13 +238,24 @@ fn snippet_after(anchor: ElementRef<'_>) -> String {
     ellipsize(text, SNIPPET_MAX_CHARS)
 }
 
+/// Номер без хвоста прежних номеров: sudact дописывает их в скобках и после
+/// «~» («2-30/2025(2-369/2024;2-3261/2023;)~М-1885/2023» → «2-30/2025»).
+fn main_number(s: &str) -> &str {
+    let cut = s.find(['(', '~']).unwrap_or(s.len());
+    if s[..cut].chars().any(|c| c.is_ascii_digit()) {
+        &s[..cut]
+    } else {
+        s
+    }
+}
+
 /// Номер дела карточки: «по делу № X» в заголовке; иначе у арбитража — первый
 /// номер вида «А60-…» во фрагменте; иначе номер после первого «№» в заголовке.
 fn card_case_number(section: Section, title: &str, snippet: &str) -> Option<String> {
     let after = |re: &Regex| {
         re.captures(title)
             .and_then(|c| c.get(1))
-            .and_then(|m| normalize_case_number(m.as_str()))
+            .and_then(|m| normalize_case_number(main_number(m.as_str())))
     };
     after(&PO_DELU)
         .or_else(|| {
@@ -318,6 +329,23 @@ mod tests {
         assert_eq!(
             card_case_number(Section::Arbitral, "Решение от 1 мая 2025 г.", ""),
             None
+        );
+        // Хвост прежних номеров в номер дела не входит.
+        assert_eq!(
+            card_case_number(
+                Section::Regular,
+                "Решение № 2-3468/2025 от 13 сентября 2025 г. по делу № 2-30/2025(2-369/2024;2-3261/2023;)~М-1885/2023",
+                ""
+            ),
+            Some("2-30/2025".into())
+        );
+        assert_eq!(
+            card_case_number(
+                Section::Regular,
+                "Решение № 2-16/2025(2-497/2024;)~М-465/2024 от 5 января 2026 г.",
+                ""
+            ),
+            Some("2-16/2025".into())
         );
     }
 

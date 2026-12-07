@@ -560,13 +560,13 @@ async fn find(
     let collected: Vec<Collected> = join_all(plan.sections.iter().map(|s| {
         collect_pages(
             inner.upstream.clone(),
-            CollectSpec {
-                section: *s,
-                listing: Listing::Search(query.clone()),
-                start: Pos::FIRST,
-                want: usize::try_from(PAGES * super::common::PAGE_SIZE).unwrap_or(20),
-                max_pages: PAGES,
-            },
+            CollectSpec::plain(
+                *s,
+                Listing::Search(query.clone()),
+                Pos::FIRST,
+                usize::try_from(PAGES * super::common::PAGE_SIZE).unwrap_or(20),
+                PAGES,
+            ),
             clock,
             false,
         )
