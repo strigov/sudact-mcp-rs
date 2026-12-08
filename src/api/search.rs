@@ -3,22 +3,29 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{CompanionHint, Scope, SectionStatus, SkippedSection};
-use crate::domain::{Card, SearchPath, Section, ToolError};
+use std::collections::BTreeMap;
+
+use super::{CompanionHint, Proceeding, Scope, SectionStatus, SkippedSection};
+use crate::domain::{Card, DocId, SearchPath, Section, ToolError};
 
 /// Параметры `sudact_search`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchInput {
-    /// Текст запроса: 2–4 слова. Поиск буквальный.
+    /// Текст запроса: 2–4 слова; в акте должны быть все. От шести значимых
+    /// слов поиск не выполняется.
     #[serde(default)]
     pub query: Option<String>,
     /// `all` (практические разделы) или один раздел.
     #[serde(default)]
     pub scope: Option<Scope>,
     /// Статья закона: «333 ГК», «ст. 159 УК РФ». Приводится к каноническому виду сайта.
+    /// Отбирает акты, где статья упомянута, а не дела по этой статье.
     #[serde(default)]
     pub article: Option<String>,
+    /// Вид производства: отбор по категории дела из карточки.
+    #[serde(default)]
+    pub proceeding: Option<Proceeding>,
     /// Номер дела или документа.
     #[serde(default)]
     pub case_number: Option<String>,
@@ -49,6 +56,24 @@ pub struct SearchInput {
     pub cursor: Option<String>,
 }
 
+/// Акт из серии однотипных: тот же суд и почти тот же фрагмент, что у
+/// показанной карточки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Twin {
+    pub doc_id: DocId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case_number: Option<String>,
+}
+
+/// Серия однотипных актов: показана одна карточка, остальные перечислены.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Series {
+    /// Показанная карточка серии.
+    pub doc_id: DocId,
+    /// Остальные акты серии; в `limit` не входят.
+    pub twins: Vec<Twin>,
+}
+
 /// Выдача одного раздела.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SectionResult {
@@ -68,10 +93,24 @@ pub struct SectionResult {
     /// запросу; эти карточки в `results` не включаются.
     #[serde(default)]
     pub relaxed_fallback: bool,
+    /// Первые карточки выдачи по ослабленному запросу — не результат поиска,
+    /// а образец того, что сайт предлагает взамен.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relaxed_preview: Vec<Card>,
+    /// Сколько карточек просмотрено при отборе по `proceeding` (`total_found`
+    /// считается до отбора).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned: Option<u32>,
+    /// Категории карточек, отсеянных по `proceeding`, и их число.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejected: BTreeMap<String, u32>,
     /// Ошибка раздела (`status = error`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ToolError>,
     pub results: Vec<Card>,
+    /// Серии однотипных актов среди `results`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series: Vec<Series>,
 }
 
 /// Ответ `sudact_search`.
@@ -87,15 +126,23 @@ pub struct SearchOutput {
     /// Автодополнение дало несколько вариантов статьи: поиск не выполнялся, выберите один.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub article_variants: Vec<String>,
+    /// Вид производства, по которому отобраны карточки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proceeding: Option<Proceeding>,
     pub sections: Vec<SectionResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections_skipped: Vec<SkippedSection>,
     /// Примечания только об этом вызове: что проигнорировано, усечено, подозрительно.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// Подсказки при пустой выдаче (сервер сам ничего не переписывает).
+    /// Предупреждения о запросе, выводятся первыми: что сервер убрал из
+    /// `query`, чем запрос нарушает правило длины, почему выдача может быть не
+    /// по теме.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
+    /// Пустая выдача: тот же вызов с одной правкой, от самой вероятной.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion_hint: Option<CompanionHint>,
     /// Курсор следующих страниц, если они есть.

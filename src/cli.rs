@@ -13,7 +13,7 @@ use chrono::Utc;
 use rmcp::ServiceExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{CanaryRecord, DecisionInput, ExportInput, Scope, SearchInput, View};
+use crate::api::{CanaryRecord, DecisionInput, ExportInput, Proceeding, Scope, SearchInput, View};
 use crate::app::{App, tool_names};
 use crate::assets::Profile;
 use crate::config::{
@@ -406,10 +406,19 @@ async fn search(g: &crate::config::GlobalArgs, a: SearchArgs) -> anyhow::Result<
     let app = App::build(g, Profile::None, tool_names(&all_groups())).await?;
     let scope: Scope = serde_json::from_value(serde_json::Value::String(a.scope.clone()))
         .with_context(|| format!("неизвестная область поиска: {}", a.scope))?;
+    let proceeding: Option<Proceeding> = a
+        .proceeding
+        .as_ref()
+        .map(|p| {
+            serde_json::from_value(serde_json::Value::String(p.clone()))
+                .with_context(|| format!("неизвестный вид производства: {p}"))
+        })
+        .transpose()?;
     let input = SearchInput {
         query: a.query,
         scope: Some(scope),
         article: a.article,
+        proceeding,
         case_number: a.case_number,
         date_from: a.date_from,
         date_to: a.date_to,

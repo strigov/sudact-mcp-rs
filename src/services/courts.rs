@@ -167,13 +167,7 @@ async fn site(
             ..Default::default()
         };
         match resolve_filters(s, &raw, &inner.dicts) {
-            Ok(q) => specs.push(CollectSpec {
-                section: s,
-                listing: Listing::Search(q),
-                start: Pos::FIRST,
-                want: 10,
-                max_pages: 1,
-            }),
+            Ok(q) => specs.push(CollectSpec::plain(s, Listing::Search(q), Pos::FIRST, 10, 1)),
             Err(e) => area_errors.push((s, e)),
         }
     }

@@ -9,8 +9,10 @@
 //! `resource_link` на акт целиком ([`Render::resource_links`]). Правила:
 //!
 //! - подписи по-русски, одна карточка — один блок;
-//! - примечания и подсказки — в конце и только об этом вызове; постоянные
-//!   правила источника живут в `instructions` и здесь не повторяются;
+//! - предупреждения о запросе (`hints`) — первыми строками ответа: от них
+//!   зависит, как читать выдачу; примечания — в конце; и те и другие только
+//!   об этом вызове, постоянные правила источника живут в `instructions` и
+//!   здесь не повторяются;
 //! - текст актов и фрагменты — недоверенные данные: выводятся только в своих
 //!   полях, в кавычках или отдельным блоком;
 //! - потолок — [`MAX_RESPONSE_CHARS`](super::MAX_RESPONSE_CHARS) символов. При
@@ -21,6 +23,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use rmcp::model::Resource;
 use serde::Serialize;
@@ -28,7 +33,7 @@ use serde_json::Value;
 
 use super::acts;
 use crate::api::*;
-use crate::domain::{Card, Header, PageLinks, Quoted, Section, ToolError};
+use crate::domain::{Card, Header, PageLinks, Quoted, Section, ToolError, case_numbers_match};
 use crate::parse::parts::GAP;
 
 /// Записать строку в буфер (ошибка записи в `String` невозможна).
@@ -237,15 +242,52 @@ fn push_skipped(o: &mut String, skipped: &[SkippedSection]) {
     }
 }
 
-/// Карточка выдачи: номер, заголовок сайта, суд, категория или суть спора,
-/// номер дела, ссылка, фрагмент.
-fn push_card(o: &mut String, num: &str, c: &Card, show_section: bool) {
+static TITLE_PARTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?P<kind>[^№]+?)(?:\s+№\s*(?P<first>\S+)(?P<chain>.*?))?\s+(?P<date>от\s+\d{1,2}\s+\p{L}+\s+\d{4}\s*г\.)(?:\s+по\s+делу\s+№\s*\S.*)?$",
+    )
+    .expect("regex")
+});
+
+/// Заголовок сайта без цепочки номеров: вид акта и дата. sudact пишет в
+/// заголовок все прежние номера дела и материала («Решение № 2-38/2026
+/// 2-38/2026(2-928/2025;)~М-784/2025 … от 26 января 2026 г. по делу
+/// № 2-38/2026»), а номер дела карточка показывает отдельным полем. Первый
+/// номер остаётся, если он не совпадает с номером дела. Заголовок иного вида
+/// и заголовок карточки без номера дела не меняются.
+pub fn short_title(title: &str, case_number: Option<&str>) -> String {
+    let title = one_line(title);
+    let Some(case) = case_number else {
+        return title;
+    };
+    let Some(c) = TITLE_PARTS.captures(&title) else {
+        return title;
+    };
+    let kind = c.name("kind").map_or("", |m| m.as_str());
+    let date = c.name("date").map_or("", |m| m.as_str());
+    // Первый номер — без хвоста прежних номеров в скобках и после «~».
+    let first = c
+        .name("first")
+        .and_then(|m| m.as_str().split(['(', '~']).next())
+        .filter(|f| f.chars().any(|ch| ch.is_ascii_digit()));
+    match first {
+        Some(first) if !case_numbers_match(first, case) => format!("{kind} № {first} {date}"),
+        _ => format!("{kind} {date}"),
+    }
+}
+
+/// Карточка выдачи: метка, заголовок сайта, суд, категория или суть спора,
+/// номер дела, ссылка, фрагмент. `short` — заголовок без цепочки номеров
+/// ([`short_title`]).
+fn push_card(o: &mut String, mark: &str, c: &Card, show_section: bool, short: bool) {
     let title = if c.sudact_title.trim().is_empty() {
         "(без заголовка)".to_string()
+    } else if short {
+        short_title(&c.sudact_title, c.case_number.as_deref())
     } else {
         one_line(&c.sudact_title)
     };
-    ln!(o, "{num}. {title}");
+    ln!(o, "{mark} {title}");
     let mut facts: Vec<String> = Vec::new();
     if show_section {
         facts.push(format!("раздел: {}", c.section.as_str()));
@@ -375,14 +417,51 @@ fn push_error_tail(o: &mut String, indent: &str, e: &ToolError) {
 
 // ---------------------------------------------------------------- sudact_search
 
-fn push_section(o: &mut String, s: &SectionResult) {
+/// Акты серии под показанной карточкой: номер дела и `doc_id` каждого.
+fn push_twins(o: &mut String, twins: &[Twin]) {
+    if twins.is_empty() {
+        return;
+    }
+    let items: Vec<String> = twins
+        .iter()
+        .map(|t| match &t.case_number {
+            Some(n) => format!("{n} (doc_id: {})", t.doc_id),
+            None => format!("doc_id: {}", t.doc_id),
+        })
+        .collect();
+    ln!(
+        o,
+        "   Ещё {} того же суда с почти тем же фрагментом: {}",
+        acts_word_count(twins.len()),
+        items.join("; ")
+    );
+}
+
+/// «1 акт», «3 акта», «5 актов».
+fn acts_word_count(n: usize) -> String {
+    let word = match (n % 10, n % 100) {
+        (1, r) if r != 11 => "акт",
+        (2..=4, r) if !(12..=14).contains(&r) => "акта",
+        _ => "актов",
+    };
+    format!("{n} {word}")
+}
+
+fn push_section(o: &mut String, s: &SectionResult, proceeding: Option<Proceeding>) {
+    let found = fmt_total(s.total_found, s.total_is_lower_bound);
+    let scanned = s
+        .scanned
+        .map(|n| format!("; просмотрено {}", group_digits(u64::from(n))))
+        .unwrap_or_default();
     let status = match s.status {
-        SectionStatus::Ok => format!(
-            "найдено {}; показано {}",
-            fmt_total(s.total_found, s.total_is_lower_bound),
-            s.results.len()
-        ),
-        SectionStatus::Empty => "в sudact не найдено".to_string(),
+        SectionStatus::Ok => format!("найдено {found}{scanned}; показано {}", s.results.len()),
+        SectionStatus::Empty => match (proceeding, s.scanned) {
+            (Some(p), Some(n)) if n > 0 => format!(
+                "найдено {found}{scanned}; среди просмотренных нет дел этого вида ({})",
+                p.as_str()
+            ),
+            _ => "в sudact не найдено".to_string(),
+        },
         SectionStatus::Error => match &s.error {
             Some(e) => format!("ошибка {}: {}", e.code.as_str(), one_line(&e.message)),
             None => "ошибка (подробности не переданы)".to_string(),
@@ -399,11 +478,29 @@ fn push_section(o: &mut String, s: &SectionResult) {
     if let Some(e) = &s.error {
         push_error_tail(o, "", e);
     }
+    if !s.rejected.is_empty() {
+        let cats: Vec<String> = s
+            .rejected
+            .iter()
+            .map(|(c, n)| format!("{} — {n}", one_line(c)))
+            .collect();
+        ln!(o, "Отсеяно по виду производства: {}.", cats.join(", "));
+    }
     if s.relaxed_fallback {
-        ln!(
-            o,
-            "По точному запросу не найдено; сайт показал выдачу по ослабленному запросу — она не включена."
-        );
+        if s.relaxed_preview.is_empty() {
+            ln!(
+                o,
+                "По точному запросу не найдено; сайт показал выдачу по ослабленному запросу — она не включена."
+            );
+        } else {
+            ln!(
+                o,
+                "По точному запросу не найдено. Ниже не результат, а первые акты, которые sudact предлагает по ослабленному запросу (какие условия он снял, сайт не сообщает):"
+            );
+            for c in &s.relaxed_preview {
+                push_card(o, "~", c, false, true);
+            }
+        }
     }
     if s.date_filter_suspect {
         ln!(
@@ -412,7 +509,10 @@ fn push_section(o: &mut String, s: &SectionResult) {
         );
     }
     for (i, c) in s.results.iter().enumerate() {
-        push_card(o, &(i + 1).to_string(), c, false);
+        push_card(o, &format!("{}.", i + 1), c, false, true);
+        if let Some(series) = s.series.iter().find(|x| x.doc_id == c.doc_id) {
+            push_twins(o, &series.twins);
+        }
     }
 }
 
@@ -431,12 +531,31 @@ impl Render for SearchOutput {
                 ln!(o, "{}. {}", i + 1, one_line(v));
             }
         }
+        if let Some(p) = self.proceeding {
+            ln!(
+                o,
+                "Вид производства: {} (proceeding = {}) — отбор по категории карточки; число «найдено» — до отбора.",
+                p.title_ru(),
+                p.as_str()
+            );
+        }
+        // Предупреждения о запросе — до выдачи: от них зависит, как её читать.
+        if !self.hints.is_empty() {
+            ln!(o, "Внимание:");
+            for h in &self.hints {
+                ln!(o, "- {}", one_line(h));
+            }
+        }
         for s in &self.sections {
-            push_section(&mut o, s);
+            push_section(&mut o, s, self.proceeding);
         }
         push_skipped(&mut o, &self.sections_skipped);
+        push_list(
+            &mut o,
+            "Что попробовать — тот же вызов с одной правкой",
+            &self.next_steps,
+        );
         push_list(&mut o, "Примечания", &self.notes);
-        push_list(&mut o, "Подсказки", &self.hints);
         push_companion(&mut o, &self.companion_hint);
         if let Some(c) = &self.next_cursor {
             ln!(o);
@@ -465,7 +584,9 @@ impl Render for SearchOutput {
             else {
                 return false;
             };
-            sec.results.pop();
+            if let Some(c) = sec.results.pop() {
+                sec.series.retain(|x| x.doc_id != c.doc_id);
+            }
             *dropped.entry(sec.section).or_default() += 1;
             let total: usize = dropped.values().sum();
             let per: Vec<String> = dropped
@@ -551,7 +672,7 @@ impl Render for FindCandidatesOutput {
         if !self.candidates.is_empty() {
             ln!(o);
             for (i, c) in self.candidates.iter().enumerate() {
-                push_card(&mut o, &(i + 1).to_string(), &c.card, true);
+                push_card(&mut o, &format!("{}.", i + 1), &c.card, true, false);
                 let m: Vec<String> = c.matched_queries.iter().map(|q| q.to_string()).collect();
                 ln!(
                     o,
@@ -834,7 +955,7 @@ impl Render for FindCaseOutput {
         }
         for (i, a) in self.acts.iter().enumerate() {
             ln!(o);
-            push_card(&mut o, &(i + 1).to_string(), &a.card, true);
+            push_card(&mut o, &format!("{}.", i + 1), &a.card, true, false);
             let mut facts = vec![format!("привязка: {}", matched_by_label(a.matched_by))];
             if let Some(from) = &a.related_from {
                 facts.push(format!("из акта {from}"));
@@ -1349,7 +1470,7 @@ impl Render for SampleStatusOutput {
 
 fn push_row(o: &mut String, r: &SampleRow) {
     ln!(o);
-    push_card(o, &r.index.to_string(), &r.card, false);
+    push_card(o, &format!("{}.", r.index), &r.card, false, false);
     ln!(
         o,
         "   Часть «{}»; вес {}",
@@ -1618,6 +1739,65 @@ impl Render for ExportOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_without_number_chain() {
+        let t = |title: &str, case: Option<&str>| short_title(title, case);
+        assert_eq!(
+            t(
+                "Решение № 2-38/2026 2-38/2026(2-928/2025;)~М-784/2025 2-928/2025 М-784/2025 от 26 января 2026 г. по делу № 2-38/2026",
+                Some("2-38/2026")
+            ),
+            "Решение от 26 января 2026 г."
+        );
+        assert_eq!(
+            t(
+                "Апелляционное определение № 33-18257/2026 Ж-19928/2026 от 25 мая 2026 г.",
+                Some("33-18257/2026")
+            ),
+            "Апелляционное определение от 25 мая 2026 г."
+        );
+        // Первый номер не совпадает с номером дела — остаётся.
+        assert_eq!(
+            t(
+                "Решение № 2-3468/2025 от 13 сентября 2025 г. по делу № 2-30/2025(2-369/2024;2-3261/2023;)~М-1885/2023",
+                Some("2-30/2025")
+            ),
+            "Решение № 2-3468/2025 от 13 сентября 2025 г."
+        );
+        assert_eq!(
+            t(
+                "Решение № 2-16/2025(2-497/2024;)~М-465/2024 от 5 января 2026 г.",
+                Some("2-16/2025")
+            ),
+            "Решение от 5 января 2026 г."
+        );
+        assert_eq!(
+            t(
+                "Постановление от 27 августа 2025 г. по делу № А60-8698/2025",
+                Some("А60-8698/2025")
+            ),
+            "Постановление от 27 августа 2025 г."
+        );
+        // Иной вид заголовка и карточка без номера дела не меняются.
+        let odd = "Определение от 16 декабря 2025 г. 17 ААС";
+        assert_eq!(t(odd, Some("А60-5533/2025")), odd);
+        let plain = "Решение № 2-38/2026 от 26 января 2026 г. по делу № 2-38/2026";
+        assert_eq!(t(plain, None), plain);
+        assert_eq!(
+            t("Решение по делу RegP02C00xx", Some("1")),
+            "Решение по делу RegP02C00xx"
+        );
+    }
+
+    #[test]
+    fn acts_word_forms() {
+        assert_eq!(acts_word_count(1), "1 акт");
+        assert_eq!(acts_word_count(3), "3 акта");
+        assert_eq!(acts_word_count(5), "5 актов");
+        assert_eq!(acts_word_count(11), "11 актов");
+        assert_eq!(acts_word_count(22), "22 акта");
+    }
 
     #[test]
     fn digits_and_floats() {

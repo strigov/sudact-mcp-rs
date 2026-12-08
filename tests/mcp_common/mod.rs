@@ -78,8 +78,12 @@ pub fn section_result(section: Section, n: usize) -> SectionResult {
         path: SearchPath::Ajax,
         date_filter_suspect: false,
         relaxed_fallback: false,
+        relaxed_preview: vec![],
+        scanned: None,
+        rejected: Default::default(),
         error: None,
         results: (0..n).map(|i| card(section, i)).collect(),
+        series: vec![],
     }
 }
 
@@ -89,6 +93,7 @@ pub fn search_output(sections: &[(Section, usize)]) -> SearchOutput {
         evidence: EVIDENCE_RAW_SNIPPET.into(),
         article: Some("Статья 333. Уменьшение неустойки(ГК РФ)".into()),
         article_variants: vec![],
+        proceeding: None,
         sections: sections
             .iter()
             .map(|(s, n)| section_result(*s, *n))
@@ -96,6 +101,7 @@ pub fn search_output(sections: &[(Section, usize)]) -> SearchOutput {
         sections_skipped: vec![],
         notes: vec![],
         hints: vec![],
+        next_steps: vec![],
         companion_hint: None,
         next_cursor: None,
         truncated: false,

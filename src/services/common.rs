@@ -2,6 +2,7 @@
 //! листание страниц раздела со сроком, обрезка фрагментов, подсказки о
 //! соседнем источнике, сроки и отмена.
 
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{CompanionHint, Scope, SkippedSection};
+use crate::api::{CompanionHint, Proceeding, Scope, SkippedSection};
 use crate::assets::Profile;
 use crate::domain::resolve::DateRange;
 use crate::domain::{
@@ -356,15 +357,26 @@ pub(crate) struct PageMeta {
     pub path: SearchPath,
 }
 
+/// Сколько карточек ослабленной выдачи сохраняется как образец.
+pub(crate) const RELAXED_PREVIEW: usize = 3;
+
 /// Итог листания одного раздела.
 #[derive(Debug, Clone)]
 pub(crate) struct Collected {
     pub section: Section,
     /// Карточки по точному запросу, не больше запрошенного.
     pub cards: Vec<Card>,
+    /// Акты серий: номер карточки в `cards`, которую акт повторяет, и сам акт.
+    pub twins: Vec<(usize, Card)>,
+    /// Сколько карточек просмотрено: взятые, акты серий и отсеянные.
+    pub scanned: u32,
+    /// Категории карточек, отсеянных по виду производства, и их число.
+    pub rejected: BTreeMap<String, u32>,
     pub first: Option<PageMeta>,
     /// Сайт показал выдачу по ослабленному запросу: её карточки не взяты.
     pub relaxed: bool,
+    /// Первые карточки ослабленной выдачи — образец, а не результат.
+    pub relaxed_cards: Vec<Card>,
     /// Откуда продолжать (`None` — выдача исчерпана).
     pub next: Option<Pos>,
     /// Ошибка, на которой листание остановилось.
@@ -387,6 +399,76 @@ pub(crate) struct CollectSpec {
     pub want: usize,
     /// Не больше стольких страниц за вызов.
     pub max_pages: u32,
+    /// Брать только карточки этого вида производства; остальные в `want` не входят.
+    pub proceeding: Option<Proceeding>,
+    /// Сводить серии однотипных актов: акт того же суда с почти тем же
+    /// фрагментом в `want` не входит и уходит в `twins`.
+    pub collapse: bool,
+}
+
+impl CollectSpec {
+    /// Листание без отбора и без сведения серий.
+    pub(crate) fn plain(
+        section: Section,
+        listing: Listing,
+        start: Pos,
+        want: usize,
+        max_pages: u32,
+    ) -> CollectSpec {
+        CollectSpec {
+            section,
+            listing,
+            start,
+            want,
+            max_pages,
+            proceeding: None,
+            collapse: false,
+        }
+    }
+}
+
+/// Наименьшее число слов фрагмента, при котором акты сравниваются как серия.
+const SERIES_MIN_WORDS: usize = 8;
+
+/// Доля общих слов двух фрагментов (мера Жаккара), с которой акты одного суда
+/// считаются серией.
+const SERIES_SIMILARITY: f64 = 0.7;
+
+/// Признаки карточки для сведения серий: суд и слова фрагмента.
+struct SeriesKey {
+    court: String,
+    words: HashSet<String>,
+}
+
+impl SeriesKey {
+    /// `None` — карточку не с чем сравнивать: нет суда или фрагмент слишком короткий.
+    fn of(c: &Card) -> Option<SeriesKey> {
+        let court = norm_name(c.court_canonical.as_deref().or(c.court.as_deref())?);
+        let words: HashSet<String> = norm_name(&c.snippet)
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= 3)
+            .map(str::to_string)
+            .collect();
+        (!court.is_empty() && words.len() >= SERIES_MIN_WORDS).then_some(SeriesKey { court, words })
+    }
+
+    fn same_series(&self, other: &SeriesKey) -> bool {
+        if self.court != other.court {
+            return false;
+        }
+        let common = self.words.intersection(&other.words).count();
+        let union = self.words.len() + other.words.len() - common;
+        union > 0 && common as f64 / union as f64 >= SERIES_SIMILARITY
+    }
+}
+
+/// Категория карточки для счёта отсеянных.
+fn category_label(c: &Card) -> String {
+    c.category
+        .as_deref()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "без категории".to_string())
 }
 
 async fn fetch_page(
@@ -411,7 +493,8 @@ async fn fetch_page(
 /// Листает страницы раздела строго по порядку, пока не набрано `want`
 /// карточек, выдача не кончилась, не исчерпан предел страниц или не
 /// наступил срок. Страница по ослабленному запросу останавливает листание:
-/// её карточки — не результат.
+/// её карточки — не результат. Карточки, отсеянные по виду производства, и
+/// акты серий в `want` не входят: вместо них листание берёт следующие.
 pub(crate) async fn collect_pages(
     upstream: Arc<dyn Upstream>,
     spec: CollectSpec,
@@ -422,8 +505,12 @@ pub(crate) async fn collect_pages(
     let mut out = Collected {
         section,
         cards: Vec::new(),
+        twins: Vec::new(),
+        scanned: 0,
+        rejected: BTreeMap::new(),
         first: None,
         relaxed: false,
+        relaxed_cards: Vec::new(),
         next: None,
         error: None,
         timed_out: false,
@@ -432,6 +519,8 @@ pub(crate) async fn collect_pages(
     };
     let mut pos = spec.start;
     let mut exhausted = false;
+    // Признаки взятых карточек, в том же порядке, что `out.cards`.
+    let mut keys: Vec<Option<SeriesKey>> = Vec::new();
     loop {
         if out.cards.len() >= spec.want || out.pages_requested >= spec.max_pages {
             break;
@@ -470,16 +559,44 @@ pub(crate) async fn collect_pages(
         }
         if page.relaxed_fallback {
             out.relaxed = true;
+            out.relaxed_cards = page.cards.into_iter().take(RELAXED_PREVIEW).collect();
             exhausted = true;
             break;
         }
         let avail = page.cards.len();
         let skip = usize::try_from(pos.skip).unwrap_or(usize::MAX).min(avail);
-        let take = (spec.want - out.cards.len()).min(avail - skip);
-        out.cards
-            .extend(page.cards.into_iter().skip(skip).take(take));
-        if skip + take < avail {
-            pos.skip = u32::try_from(skip + take).unwrap_or(u32::MAX);
+        // Сколько карточек страницы разобрано, считая пропущенные по позиции.
+        let mut used = skip;
+        for card in page.cards.into_iter().skip(skip) {
+            if let Some(p) = spec.proceeding
+                && !p.matches(card.category.as_deref())
+            {
+                *out.rejected.entry(category_label(&card)).or_default() += 1;
+            } else {
+                let key = if spec.collapse {
+                    SeriesKey::of(&card)
+                } else {
+                    None
+                };
+                let lead = key.as_ref().and_then(|k| {
+                    keys.iter()
+                        .position(|l| l.as_ref().is_some_and(|l| l.same_series(k)))
+                });
+                match lead {
+                    Some(i) => out.twins.push((i, card)),
+                    // Место для новой карточки кончилось: она остаётся следующему вызову.
+                    None if out.cards.len() >= spec.want => break,
+                    None => {
+                        keys.push(key);
+                        out.cards.push(card);
+                    }
+                }
+            }
+            used += 1;
+            out.scanned = out.scanned.saturating_add(1);
+        }
+        if used < avail {
+            pos.skip = u32::try_from(used).unwrap_or(u32::MAX);
         } else if page.has_next {
             pos = Pos {
                 page: pos.page.saturating_add(1),

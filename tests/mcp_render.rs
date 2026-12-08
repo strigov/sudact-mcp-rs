@@ -85,10 +85,119 @@ fn search_section_statuses() {
         "Пропущенные разделы:\n- Верховный суд (vsrf): фильтр не поддерживается [instance]"
     ));
     assert!(text.contains("Примечания:\n- Параметр judge проигнорирован."));
-    assert!(text.contains("Подсказки:\n- Запрос длиннее пяти слов."));
+    assert!(text.contains("Внимание:\n- Запрос длиннее пяти слов."));
     assert!(text.contains("cursor = \"c2\""));
-    // Примечания и подсказки — в конце.
+    // Предупреждения о запросе — до выдачи, примечания — в конце.
+    assert!(text.find("Внимание:").unwrap() < text.find("## Суды общей").unwrap());
     assert!(text.find("Примечания").unwrap() > text.find("## Арбитражные").unwrap());
+}
+
+#[test]
+fn search_titles_drop_the_number_chain() {
+    let mut out = search_output(&[(Section::Regular, 2)]);
+    out.sections[0].results[0].sudact_title =
+        "Решение № 2-0/2025 2-0/2025(2-928/2024;)~М-784/2024 2-928/2024 М-784/2024 от 26 января 2026 г. по делу № 2-0/2025"
+            .into();
+    let text = out.render();
+    assert!(text.contains("1. Решение от 26 января 2026 г.\n"), "{text}");
+    assert!(text.contains("дело: 2-0/2025"));
+    assert!(!text.contains("М-784/2024"));
+    // В структуре заголовок сайта остаётся как есть.
+    let (_, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(
+        value["sections"][0]["results"][0]["sudact_title"]
+            .as_str()
+            .unwrap()
+            .contains("М-784/2024")
+    );
+}
+
+#[test]
+fn search_proceeding_filter_is_explained() {
+    let mut out = search_output(&[(Section::Regular, 2), (Section::Magistrate, 0)]);
+    out.proceeding = Some(Proceeding::Koap);
+    out.sections[0].total_found = Some(607);
+    out.sections[0].scanned = Some(40);
+    out.sections[0].rejected = [
+        ("Гражданское".to_string(), 30),
+        ("Административное".to_string(), 8),
+    ]
+    .into_iter()
+    .collect();
+    out.sections[1].status = SectionStatus::Empty;
+    out.sections[1].total_found = Some(27);
+    out.sections[1].scanned = Some(27);
+    out.sections[1].rejected = [("Гражданское".to_string(), 27)].into_iter().collect();
+    out.next_steps = vec!["без proceeding".into(), "без area".into()];
+    let text = out.render();
+    assert!(text.contains(
+        "Вид производства: дела об административных правонарушениях (КоАП) (proceeding = koap)"
+    ));
+    assert!(
+        text.contains(
+            "## Суды общей юрисдикции (regular): найдено 607; просмотрено 40; показано 2"
+        )
+    );
+    assert!(text.contains("Отсеяно по виду производства: Административное — 8, Гражданское — 30."));
+    assert!(text.contains(
+        "## Мировые судьи (magistrate): найдено 27; просмотрено 27; среди просмотренных нет дел этого вида (koap)"
+    ));
+    assert!(
+        text.contains(
+            "Что попробовать — тот же вызов с одной правкой:\n- без proceeding\n- без area"
+        )
+    );
+}
+
+#[test]
+fn search_series_and_relaxed_preview() {
+    let mut out = search_output(&[(Section::Regular, 3), (Section::Magistrate, 0)]);
+    let lead = out.sections[0].results[1].doc_id.clone();
+    out.sections[0].series = vec![Series {
+        doc_id: lead.clone(),
+        twins: vec![
+            Twin {
+                doc_id: doc_id(71),
+                case_number: Some("2-71/2025".into()),
+            },
+            Twin {
+                doc_id: doc_id(72),
+                case_number: None,
+            },
+        ],
+    }];
+    out.sections[1].status = SectionStatus::Empty;
+    out.sections[1].total_found = Some(0);
+    out.sections[1].relaxed_fallback = true;
+    out.sections[1].relaxed_preview = vec![card(Section::Magistrate, 90)];
+    let text = out.render();
+    assert!(
+        text.contains(&format!(
+            "   Ещё 2 акта того же суда с почти тем же фрагментом: 2-71/2025 (doc_id: {}); doc_id: {}",
+            doc_id(71),
+            doc_id(72)
+        )),
+        "{text}"
+    );
+    // Образец ослабленной выдачи помечен и не нумеруется как результат.
+    assert!(text.contains("Ниже не результат"));
+    assert!(text.contains("~ Решение от 12 марта 2025 г.\n"));
+    assert!(text.contains("## Мировые судьи (magistrate): в sudact не найдено"));
+
+    // Усечение убирает серию вместе с её карточкой.
+    let mut big = search_output(&[(Section::Regular, 50), (Section::Arbitral, 50)]);
+    let last = big.sections[0].results[49].doc_id.clone();
+    big.sections[0].series = vec![Series {
+        doc_id: last,
+        twins: vec![Twin {
+            doc_id: doc_id(99),
+            case_number: None,
+        }],
+    }];
+    let (text, value) = respond(big, 20_000).unwrap();
+    assert_eq!(value["truncated"], true);
+    assert!(value["sections"][0].get("series").is_none(), "{text}");
+    assert!(!text.contains("с почти тем же фрагментом"));
 }
 
 #[test]

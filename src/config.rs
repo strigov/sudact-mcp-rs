@@ -388,6 +388,9 @@ pub struct SearchArgs {
     pub query: Option<String>,
     #[arg(long)]
     pub article: Option<String>,
+    /// Вид производства: civil, criminal, kas, koap.
+    #[arg(long)]
+    pub proceeding: Option<String>,
     #[arg(long)]
     pub case_number: Option<String>,
     #[arg(long)]

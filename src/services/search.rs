@@ -2,9 +2,16 @@
 //!
 //! Разделы опрашиваются одновременно, страницы одного раздела — по порядку.
 //! Раздел, не поддерживающий заданный фильтр, не опрашивается. Статья
-//! приводится к виду сайта одним вызовом автодополнения. Выдача по
-//! ослабленному запросу не показывается. Курсор — непрозрачная строка с
-//! отпечатком параметров и позициями разделов.
+//! приводится к виду сайта одним вызовом автодополнения. Курсор —
+//! непрозрачная строка с отпечатком параметров и позициями разделов.
+//!
+//! Правило длины запроса исполняет сервер ([`refine_query`]): из запроса
+//! длиннее четырёх значимых слов убираются слова названия статьи, заданной в
+//! `article`; запрос, в котором после этого шесть слов и больше, не
+//! выполняется. Вид производства (`proceeding`) отбирается по категории
+//! карточки, серии однотипных актов сводятся в одну карточку. Выдача по
+//! ослабленному запросу результатом не считается: из неё показываются первые
+//! карточки с пометкой.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
@@ -19,18 +26,20 @@ use super::Inner;
 use super::common::{
     Article, Clock, CollectSpec, Collected, Listing, MAX_PAGE, PAGE_SIZE, Pos, brief, call_timeout,
     canonical_article, clean, collect_pages, date_suspect, params, resolve_sections,
-    scope_sections, search_companion, strict_sections, trim_card, with_cancel,
+    scope_sections, search_companion, shown, strict_sections, trim_card, with_cancel,
 };
 use crate::api::{
-    EVIDENCE_RAW_SNIPPET, SOURCE, Scope, SearchInput, SearchOutput, SectionResult, SectionStatus,
-    SkippedSection,
+    EVIDENCE_RAW_SNIPPET, Proceeding, SOURCE, Scope, SearchInput, SearchOutput, SectionResult,
+    SectionStatus, Series, SkippedSection, Twin,
 };
 use crate::domain::ids::parse_entity_url;
 use crate::domain::resolve::{DateRange, parse_date_range};
+use crate::domain::words::{significant_words, stem};
 use crate::domain::{
     Card, EntityKind, EntityRef, FilterKind, RawFilters, SearchPath, Section, ToolError,
     normalize_case_number,
 };
+use crate::parse::text::ellipsize;
 
 /// Карточек на раздел по умолчанию.
 pub(crate) const DEFAULT_LIMIT: u32 = 10;
@@ -170,18 +179,153 @@ static ARTICLE_REF: LazyLock<Regex> = LazyLock::new(|| {
     .expect("regex")
 });
 
-/// Подсказки при пустой выдаче всех разделов. Запрос сервер не переписывает.
-pub(crate) fn empty_hints(query: Option<&str>, article_set: bool) -> Vec<String> {
-    let mut hints = Vec::new();
-    let Some(q) = query else {
-        return hints;
-    };
-    if q.split_whitespace().count() > 5 {
-        hints.push(
-            "Запрос длиннее пяти слов: поиск sudact буквальный и ищет все слова сразу. Сократите query до 2–4 характерных слов.".to_string(),
-        );
+/// Наибольшее число значимых слов запроса по правилу инструмента.
+pub(crate) const QUERY_WORDS_RULE: usize = 4;
+
+/// С этого числа значимых слов запрос не выполняется.
+pub(crate) const QUERY_WORDS_REJECT: usize = 6;
+
+/// Страниц сверх обычного при отборе по виду производства: подходящих
+/// карточек в выдаче может быть мало.
+const PROCEEDING_EXTRA_PAGES: u32 = 5;
+
+/// Предел длины фрагмента в образце ослабленной выдачи.
+const RELAXED_SNIPPET_CHARS: usize = 160;
+
+/// Сколько правок предлагается при пустой выдаче.
+const MAX_NEXT_STEPS: usize = 4;
+
+/// Запрос после проверки правила длины.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Refined {
+    /// Текст для сайта; `None` — в запросе не осталось слов.
+    pub text: Option<String>,
+    /// Слова, убранные как повтор названия статьи.
+    pub dropped: Vec<String>,
+    /// Значимых слов в `text`.
+    pub words: usize,
+}
+
+/// Название статьи из канонического вида сайта: «Статья 7.9. Самовольное
+/// занятие лесных участков(КОАП)» → «Самовольное занятие лесных участков».
+fn article_title(canonical: &str) -> Option<&str> {
+    let s = canonical.trim();
+    let s = s.rfind('(').map_or(s, |i| &s[..i]);
+    let rest = s
+        .strip_prefix("Статья")
+        .or_else(|| s.strip_prefix("статья"))?;
+    let rest = rest.trim_start();
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-')))?;
+    let title = rest[end..].trim();
+    (!title.is_empty()).then_some(title)
+}
+
+/// Кодекс статьи из канонического вида сайта, в верхнем регистре: «КОАП», «УК РФ».
+fn article_code(canonical: &str) -> Option<String> {
+    let s = canonical.trim().strip_suffix(')')?;
+    let code = s[s.rfind('(')? + 1..].trim().to_uppercase();
+    (!code.is_empty()).then_some(code)
+}
+
+/// Вид производства, которому отвечает кодекс статьи: КоАП и УК. По статьям
+/// остальных кодексов дела идут в разных производствах.
+fn article_proceeding(canonical: &str) -> Option<Proceeding> {
+    let code = article_code(canonical)?;
+    if code.contains("КОАП") {
+        Some(Proceeding::Koap)
+    } else if code == "УК" || code.starts_with("УК ") {
+        Some(Proceeding::Criminal)
+    } else {
+        None
     }
-    if !article_set && ARTICLE_REF.is_match(q) {
+}
+
+/// Исполняет правило длины. Запрос в пределах правила не меняется. Из более
+/// длинного убираются слова названия статьи `article` (она уже задана
+/// фильтром): sudact ищет все слова сразу, и повтор названия только сужает
+/// выдачу. Если после этого значимых слов [`QUERY_WORDS_REJECT`] и больше —
+/// `invalid_argument` без обращения к сайту.
+pub(crate) fn refine_query(
+    query: Option<&str>,
+    article: Option<&str>,
+    article_in_query_hint: bool,
+) -> Result<Refined, ToolError> {
+    let Some(q) = query else {
+        return Ok(Refined::default());
+    };
+    let before = significant_words(q).len();
+    if before <= QUERY_WORDS_RULE {
+        return Ok(Refined {
+            text: Some(q.to_string()),
+            dropped: Vec::new(),
+            words: before,
+        });
+    }
+    let title_stems: Vec<String> = article
+        .and_then(article_title)
+        .map(|t| significant_words(t).into_iter().map(stem).collect())
+        .unwrap_or_default();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for w in q.split_whitespace() {
+        if !title_stems.is_empty() && title_stems.contains(&stem(w)) {
+            dropped.push(w.to_string());
+        } else {
+            kept.push(w);
+        }
+    }
+    let text = kept.join(" ");
+    let words = significant_words(&text).len();
+    if words >= QUERY_WORDS_REJECT {
+        let sig = significant_words(&text);
+        let head = sig[..3].join(" ");
+        let tail = sig[sig.len() - 3..].join(" ");
+        let after = if dropped.is_empty() {
+            String::new()
+        } else {
+            " (слова из названия статьи уже убраны)".to_string()
+        };
+        let article = if article_in_query_hint {
+            " Статью перенесите из query в article."
+        } else {
+            ""
+        };
+        return Err(ToolError::invalid(format!(
+            "query: значимых слов — {words}{after}, а sudact ищет акты, в которых есть все слова запроса сразу: такой запрос даёт пустую или случайную выдачу. Поиск не выполнялся."
+        ))
+        .with_action(format!(
+            "Оставьте в query 2–4 характерных слова, например «{}» или «{}»; остальное задайте фильтрами (article, area, court, proceeding) или вторым вызовом.{article}",
+            shown(&head),
+            shown(&tail)
+        )));
+    }
+    Ok(Refined {
+        text: (!text.is_empty()).then_some(text),
+        dropped,
+        words,
+    })
+}
+
+/// Предупреждения о запросе: что убрано и чем он нарушает правило длины.
+fn query_hints(refined: &Refined, article_ref_in_query: bool) -> Vec<String> {
+    let mut hints = Vec::new();
+    if !refined.dropped.is_empty() {
+        let searched = match &refined.text {
+            Some(t) => format!("искалось «{}»", shown(t)),
+            None => "поиск выполнен только по article".to_string(),
+        };
+        hints.push(format!(
+            "query сокращён: слова из названия статьи ({}) убраны — статья уже задана в article; {searched}.",
+            refined.dropped.join(", ")
+        ));
+    }
+    if refined.words > QUERY_WORDS_RULE {
+        hints.push(format!(
+            "В query {} значимых слов при правиле 2–4: sudact ищет акты со всеми словами сразу. Если выдача пуста или не по теме — оставьте 2–4 характерных слова.",
+            refined.words
+        ));
+    }
+    if article_ref_in_query {
         hints.push(
             "В query есть ссылка на статью закона: передайте её в параметр article (например, «333 ГК»), а в query оставьте 2–4 слова.".to_string(),
         );
@@ -189,12 +333,102 @@ pub(crate) fn empty_hints(query: Option<&str>, article_set: bool) -> Vec<String>
     hints
 }
 
-/// Выдача раздела для ответа; примечания — о подозрительных датах, ослабленном
-/// запросе и оборванном листании.
+/// Предупреждение: статья КоАП или УК задана, а дела в выдаче большей частью
+/// другого вида производства. `article` находит упоминание статьи в тексте.
+fn proceeding_hint(article: Option<&str>, sections: &[SectionResult]) -> Option<String> {
+    let p = article.and_then(article_proceeding)?;
+    let cards: Vec<&Card> = sections.iter().flat_map(|s| s.results.iter()).collect();
+    let fit = cards
+        .iter()
+        .filter(|c| p.matches(c.category.as_deref()))
+        .count();
+    if cards.len() < 3 || fit * 2 >= cards.len() {
+        return None;
+    }
+    Some(format!(
+        "article отбирает акты, где статья упомянута, а не дела по этой статье: из {} показанных актов {} — {fit}. Чтобы оставить только их — proceeding: \"{}\".",
+        cards.len(),
+        p.title_ru(),
+        p.as_str()
+    ))
+}
+
+/// Что попробовать при пустой выдаче: тот же вызов с одной правкой, от самой
+/// вероятной. Запросы к сайту для проверки правок не делаются.
+fn next_steps(
+    input: &SearchInput,
+    refined: &Refined,
+    sections: &[SectionResult],
+    has_more: bool,
+) -> Vec<String> {
+    let set = |o: &Option<String>| clean(o).is_some();
+    let mut steps: Vec<String> = Vec::new();
+    if let Some(p) = input.proceeding {
+        let scanned: u32 = sections.iter().filter_map(|s| s.scanned).sum();
+        if has_more {
+            steps.push(format!(
+                "продолжить просмотр: cursor (просмотрено {scanned}, подходящих по proceeding = {} пока нет)",
+                p.as_str()
+            ));
+        } else if scanned > 0 {
+            steps.push(format!(
+                "без proceeding: акты по запросу есть ({scanned}), но все другого вида производства"
+            ));
+        }
+    }
+    if refined.words >= 3
+        && let Some(t) = &refined.text
+    {
+        steps.push(format!(
+            "query короче: два самых характерных слова из «{}»",
+            shown(t)
+        ));
+    }
+    if set(&input.court) {
+        steps.push("без court".to_string());
+    }
+    if set(&input.judge) {
+        steps.push("без judge".to_string());
+    }
+    if set(&input.instance) {
+        steps.push("без instance".to_string());
+    }
+    if set(&input.area) {
+        steps.push("без area".to_string());
+    }
+    match (set(&input.date_from), set(&input.date_to)) {
+        (true, true) => steps.push("без date_from и date_to".to_string()),
+        (true, false) => steps.push("без date_from".to_string()),
+        (false, true) => steps.push("без date_to".to_string()),
+        (false, false) => {}
+    }
+    if set(&input.article) && refined.text.is_some() {
+        steps.push("без query: все акты с упоминанием статьи".to_string());
+    }
+    if let Some(s) = input.scope.and_then(Scope::section)
+        && s != Section::Law
+    {
+        steps.push(format!("scope: \"all\" (сейчас только {})", s.as_str()));
+    }
+    steps.truncate(MAX_NEXT_STEPS);
+    steps
+}
+
+/// Карточка образца ослабленной выдачи: фрагмент короче обычного.
+fn preview_card(mut c: Card) -> Card {
+    if c.snippet.chars().count() > RELAXED_SNIPPET_CHARS {
+        c.snippet = ellipsize(&c.snippet, RELAXED_SNIPPET_CHARS - 1);
+    }
+    c
+}
+
+/// Выдача раздела для ответа; примечания — о подозрительных датах и
+/// оборванном листании. `filtered` — задан отбор по виду производства.
 pub(crate) fn section_result(
     c: Collected,
     dates: &DateRange,
     default_path: SearchPath,
+    filtered: bool,
     notes: &mut Vec<String>,
 ) -> SectionResult {
     let s = c.section.as_str();
@@ -211,11 +445,6 @@ pub(crate) fn section_result(
             "раздел {s}: даты в заголовках большинства карточек лежат вне окна date_from–date_to (раньше больше чем на неделю или позже больше чем на полгода) — sudact мог проигнорировать фильтр дат; даты проверяйте по шапке акта."
         ));
     }
-    if c.relaxed {
-        notes.push(format!(
-            "раздел {s}: sudact не нашёл документов по точному запросу и предложил документы по ослабленному запросу; они не показаны."
-        ));
-    }
     let (status, error) = if !c.cards.is_empty() {
         if let Some(e) = &c.error {
             notes.push(format!(
@@ -230,6 +459,23 @@ pub(crate) fn section_result(
     } else {
         (SectionStatus::Empty, None)
     };
+    let mut series: Vec<Series> = Vec::new();
+    for (lead, twin) in c.twins {
+        let Some(lead) = c.cards.get(lead) else {
+            continue;
+        };
+        let twin = Twin {
+            doc_id: twin.doc_id,
+            case_number: twin.case_number,
+        };
+        match series.iter_mut().find(|s| s.doc_id == lead.doc_id) {
+            Some(s) => s.twins.push(twin),
+            None => series.push(Series {
+                doc_id: lead.doc_id.clone(),
+                twins: vec![twin],
+            }),
+        }
+    }
     SectionResult {
         section: c.section,
         status,
@@ -238,8 +484,12 @@ pub(crate) fn section_result(
         path,
         date_filter_suspect: suspect,
         relaxed_fallback: c.relaxed,
+        relaxed_preview: c.relaxed_cards.into_iter().map(preview_card).collect(),
+        scanned: filtered.then_some(c.scanned),
+        rejected: c.rejected,
         error,
         results: c.cards.into_iter().map(trim_card).collect(),
+        series,
     }
 }
 
@@ -254,10 +504,12 @@ fn output(
         evidence: EVIDENCE_RAW_SNIPPET.to_string(),
         article,
         article_variants: Vec::new(),
+        proceeding: None,
         sections,
         sections_skipped: skipped,
         notes,
         hints: Vec::new(),
+        next_steps: Vec::new(),
         companion_hint: None,
         next_cursor: None,
         truncated: false,
@@ -320,6 +572,11 @@ async fn search(
         _ => None,
     };
 
+    // Ссылка на статью в тексте запроса при пустом article.
+    let article_ref_in_query =
+        article_in.is_none() && query.as_deref().is_some_and(|q| ARTICLE_REF.is_match(q));
+    let mut refined = Refined::default();
+
     let (jobs, skipped, article, default_path) = match judge_ref {
         Some(jr) => {
             notes.push(format!(
@@ -337,6 +594,10 @@ async fn search(
             let candidates = scope_sections(input.scope, inner.cfg.profile);
             let mut plan = strict_sections(&candidates, &raw)?;
             let mut queries = resolve_sections(&mut plan, &raw, &inner.dicts)?;
+            // Без статьи правило длины проверяется до первого обращения к сайту.
+            if article_in.is_none() {
+                refined = refine_query(query.as_deref(), None, article_ref_in_query)?;
+            }
             let article = match (&article_in, plan.sections.first()) {
                 (Some(a), Some(first)) => {
                     let found = tokio::time::timeout_at(
@@ -359,8 +620,12 @@ async fn search(
                 }
                 _ => None,
             };
+            if article_in.is_some() {
+                refined = refine_query(query.as_deref(), article.as_deref(), false)?;
+            }
             for (_, q) in &mut queries {
                 q.article.clone_from(&article);
+                q.text.clone_from(&refined.text);
             }
             let jobs = queries
                 .into_iter()
@@ -384,12 +649,19 @@ async fn search(
                 }
             },
         };
+        let extra = if input.proceeding.is_some() {
+            PROCEEDING_EXTRA_PAGES
+        } else {
+            0
+        };
         specs.push(CollectSpec {
             section,
             listing,
             start,
             want: limit,
-            max_pages: max_pages(limit, start),
+            max_pages: max_pages(limit, start).saturating_add(extra).min(MAX_PAGE),
+            proceeding: input.proceeding,
+            collapse: true,
         });
     }
     if !exhausted.is_empty() {
@@ -399,10 +671,13 @@ async fn search(
         ));
     }
 
+    // С отбором по виду производства страниц больше: листание само
+    // останавливается перед сроком и отдаёт набранное.
+    let filtered = input.proceeding.is_some();
     let collected: Vec<Collected> = join_all(
         specs
             .into_iter()
-            .map(|spec| collect_pages(inner.upstream.clone(), spec, clock, false)),
+            .map(|spec| collect_pages(inner.upstream.clone(), spec, clock, filtered)),
     )
     .await;
 
@@ -412,7 +687,13 @@ async fn search(
         if let Some(p) = c.next {
             next.insert(c.section, p);
         }
-        sections.push(section_result(c, &dates, default_path, &mut notes));
+        sections.push(section_result(
+            c,
+            &dates,
+            default_path,
+            filtered,
+            &mut notes,
+        ));
     }
 
     if !sections.is_empty() && sections.iter().all(|s| s.status == SectionStatus::Error) {
@@ -421,19 +702,26 @@ async fn search(
     }
 
     let mut out = output(article, sections, skipped, notes);
-    if !out.sections.is_empty()
+    out.proceeding = input.proceeding;
+    let all_empty = !out.sections.is_empty()
         && out
             .sections
             .iter()
-            .all(|s| s.status == SectionStatus::Empty)
-    {
-        out.hints = empty_hints(query.as_deref(), article_in.is_some());
+            .all(|s| s.status == SectionStatus::Empty);
+    // Ссылка на статью в запросе — причина пустой выдачи; при найденном она не мешает.
+    out.hints = query_hints(&refined, article_ref_in_query && all_empty);
+    if input.proceeding.is_none() {
+        out.hints
+            .extend(proceeding_hint(out.article.as_deref(), &out.sections));
+    }
+    if all_empty {
+        out.next_steps = next_steps(&input, &refined, &out.sections, !next.is_empty());
     }
     let cards: Vec<&Card> = out.sections.iter().flat_map(|s| s.results.iter()).collect();
     out.companion_hint = search_companion(
         inner.cfg.profile,
         &cards,
-        query.as_deref().or(out.article.as_deref()),
+        refined.text.as_deref().or(out.article.as_deref()),
     );
     if !next.is_empty() {
         out.next_cursor = encode_cursor(&fp, next);
@@ -472,21 +760,155 @@ mod tests {
         assert_eq!(fingerprint(&with_cursor), fp);
     }
 
+    const ART_7_9: &str = "Статья 7.9. Самовольное занятие лесных участков(КОАП)";
+
     #[test]
-    fn hints_for_long_query_and_article_reference() {
+    fn article_title_and_code() {
         assert_eq!(
-            empty_hints(Some("один два три четыре пять шесть"), false).len(),
-            1
+            article_title(ART_7_9),
+            Some("Самовольное занятие лесных участков")
         );
-        assert_eq!(empty_hints(Some("неустойка ст. 333"), false).len(), 1);
-        assert_eq!(empty_hints(Some("неустойка 333 ГК"), false).len(), 1);
         assert_eq!(
-            empty_hints(Some("статья 159 мошенничество"), false).len(),
-            1
+            article_title("Статья 333. Уменьшение неустойки(ГК РФ)"),
+            Some("Уменьшение неустойки")
         );
-        assert!(empty_hints(Some("неустойка 333 ГК"), true).is_empty());
-        assert!(empty_hints(Some("снижение неустойки"), false).is_empty());
-        assert!(empty_hints(None, false).is_empty());
+        assert_eq!(article_title("333 ГК"), None);
+        assert_eq!(article_code(ART_7_9).as_deref(), Some("КОАП"));
+        assert_eq!(article_proceeding(ART_7_9), Some(Proceeding::Koap));
+        assert_eq!(
+            article_proceeding("Статья 159. Мошенничество(УК РФ)"),
+            Some(Proceeding::Criminal)
+        );
+        assert_eq!(
+            article_proceeding("Статья 125. Оставление в опасности (УПК РФ)"),
+            None
+        );
+        assert_eq!(
+            article_proceeding("Статья 333. Уменьшение неустойки(ГК РФ)"),
+            None
+        );
+    }
+
+    #[test]
+    fn query_within_the_rule_is_untouched() {
+        // слова названия статьи остаются: запрос правило не нарушает
+        let r = refine_query(Some("самовольное занятие давность"), Some(ART_7_9), false).unwrap();
+        assert_eq!(r.text.as_deref(), Some("самовольное занятие давность"));
+        assert!(r.dropped.is_empty());
+        assert_eq!(r.words, 3);
+        assert_eq!(refine_query(None, Some(ART_7_9), false).unwrap().text, None);
+    }
+
+    #[test]
+    fn article_title_words_are_dropped_from_a_long_query() {
+        // Оба запроса из разбора сессии 07.12.2026.
+        let r = refine_query(
+            Some("самовольное занятие лесного участка срок давности"),
+            Some(ART_7_9),
+            false,
+        )
+        .unwrap();
+        assert_eq!(r.text.as_deref(), Some("срок давности"));
+        assert_eq!(
+            r.dropped,
+            vec!["самовольное", "занятие", "лесного", "участка"]
+        );
+        assert_eq!(r.words, 2);
+
+        let r = refine_query(
+            Some("лесного участка контрольного надзорного мероприятия взаимодействием"),
+            Some(ART_7_9),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            r.text.as_deref(),
+            Some("контрольного надзорного мероприятия взаимодействием")
+        );
+        assert_eq!(r.words, 4);
+
+        // весь запрос — название статьи: остаётся поиск по статье
+        let r = refine_query(
+            Some("самовольное занятие лесных участков занятие"),
+            Some(ART_7_9),
+            false,
+        )
+        .unwrap();
+        assert_eq!(r.text, None);
+        assert_eq!(r.words, 0);
+    }
+
+    #[test]
+    fn long_query_is_rejected_with_shorter_examples() {
+        let e = refine_query(
+            Some("взыскание неустойки по договору поставки за просрочку оплаты товара"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, crate::domain::ErrorCode::InvalidArgument);
+        assert!(e.message.contains("значимых слов — 7"), "{}", e.message);
+        let action = e.action.unwrap();
+        assert!(
+            action.contains("«взыскание неустойки договору»"),
+            "{action}"
+        );
+        assert!(action.contains("«просрочку оплаты товара»"), "{action}");
+        assert!(!action.contains("перенесите"));
+
+        // предлоги в длину не входят: пять значимых слов выполняются
+        let r = refine_query(
+            Some("взыскание неустойки по договору поставки за просрочку"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r.words, 5);
+        assert!(r.dropped.is_empty());
+
+        // слова статьи убраны, но запрос всё ещё длинный
+        let e = refine_query(
+            Some("самовольное занятие лесного участка срок давности привлечения ответственности постановление отмена"),
+            Some(ART_7_9),
+            false,
+        )
+        .unwrap_err();
+        assert!(e.message.contains("значимых слов — 6"), "{}", e.message);
+        assert!(e.message.contains("уже убраны"));
+
+        let e = refine_query(
+            Some("взыскание неустойки договор поставки просрочка ст. 333 ГК"),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(e.action.unwrap().contains("перенесите из query в article"));
+    }
+
+    #[test]
+    fn hints_name_what_was_changed() {
+        let r = refine_query(
+            Some("самовольное занятие лесного участка срок давности"),
+            Some(ART_7_9),
+            false,
+        )
+        .unwrap();
+        let h = query_hints(&r, false);
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert!(h[0].contains("искалось «срок давности»"));
+        assert!(h[0].contains("самовольное, занятие, лесного, участка"));
+
+        let r = refine_query(Some("один два три четыре пять"), None, false).unwrap();
+        let h = query_hints(&r, false);
+        assert_eq!(h.len(), 1);
+        assert!(h[0].contains("5 значимых слов"));
+
+        let r = refine_query(Some("неустойка ст. 333"), None, true).unwrap();
+        assert_eq!(query_hints(&r, true).len(), 1);
+        assert!(query_hints(&r, false).is_empty());
+        assert!(ARTICLE_REF.is_match("неустойка 333 ГК"));
+        assert!(ARTICLE_REF.is_match("статья 159 мошенничество"));
+        assert!(!ARTICLE_REF.is_match("снижение неустойки"));
     }
 
     #[test]

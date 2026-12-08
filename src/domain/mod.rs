@@ -9,6 +9,7 @@ pub mod model;
 pub mod query;
 pub mod resolve;
 pub mod section;
+pub mod words;
 
 pub use case_number::{case_number_key, case_numbers_match, normalize_case_number};
 pub use dicts::{Dicts, Lookup};
