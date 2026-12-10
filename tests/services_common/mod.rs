@@ -1,7 +1,8 @@
 //! Общее для тестов сценариев: подделка источника и построители страниц.
 //!
 //! Подделка [`FakeUpstream`] отдаёт страницы, полученные разбором эталонов
-//! `tests/fixtures/sudact/2026-12-01/`, и синтетические страницы; считает
+//! `tests/fixtures/sudact/2026-12-01/` (законодательство —
+//! `tests/fixtures/sudact/2026-12-10/`), и синтетические страницы; считает
 //! вызовы; умеет отдавать ошибку по разделу, выдачу по ослабленному запросу,
 //! «нет такой страницы» для актов и задержку по разделу.
 
@@ -14,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use sudact_mcp::assets::Profile;
+use sudact_mcp::domain::ids::doc_url;
 use sudact_mcp::domain::{
     AjaxOutcome, Card, CourtPage, Decision, Dicts, DocId, DocRef, EntityRef, Header,
     PARSER_VERSION, PageLinks, Priority, Quoted, RelatedDoc, SearchPage, SearchPath, SearchRequest,
@@ -31,6 +33,37 @@ pub fn fixture(name: &str) -> String {
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(path).unwrap()
+}
+
+/// Эталон раздела законодательства (снят 10.12.2026).
+pub fn law_fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/sudact/2026-12-10/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// Пути эталонных страниц законодательства.
+pub const STATIA_330: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330";
+pub const GLAVA_23: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23";
+pub const GK_RF: &str = "gk-rf-chast1";
+
+/// Страница законодательства из эталона.
+pub fn law_decision(path: &str, file: &str) -> Decision {
+    parse::parse_decision(Section::Law, &law_id(path), &law_fixture(file)).unwrap()
+}
+
+/// Страница выдачи законодательства из эталонного ответа `doc_ajax`.
+pub fn law_fixture_page(page: u32, name: &str) -> SearchPage {
+    match parse::interpret_ajax(Section::Law, page, &law_fixture(name)) {
+        AjaxOutcome::Page(p) => p,
+        other => panic!("эталон {name} не разобран как выдача: {other:?}"),
+    }
+}
+
+pub fn law_id(path: &str) -> DocId {
+    DocId::parse_law(path).unwrap()
 }
 
 pub fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -70,10 +103,13 @@ fn prefix(section: Section) -> &'static str {
     }
 }
 
-/// Карточка с заданными заголовком и фрагментом.
+/// Карточка с заданными заголовком и фрагментом; у законодательства `doc` —
+/// путь акта.
 pub fn card(section: Section, doc: &str, title: &str, snippet: &str) -> Card {
+    let doc_id = DocId::parse_in(section, doc).unwrap();
     Card {
-        doc_id: id(doc),
+        url: doc_url(section, &doc_id),
+        doc_id,
         section,
         sudact_title: title.to_string(),
         court: None,
@@ -81,8 +117,8 @@ pub fn card(section: Section, doc: &str, title: &str, snippet: &str) -> Card {
         category: None,
         dispute: None,
         case_number: None,
-        url: format!("https://sudact.ru/{}/doc/{doc}/", section.as_str()),
         snippet: snippet.to_string(),
+        law_part: None,
         title_date: parse_title_date(title),
     }
 }
@@ -91,10 +127,17 @@ fn parse_title_date(title: &str) -> Option<NaiveDate> {
     sudact_mcp::domain::dates::first_date(title)
 }
 
-/// Синтетическая страница: `n` карточек с идентификаторами вида `RegP02C07xx`.
+/// Синтетическая страница: `n` карточек с идентификаторами вида `RegP02C07xx`
+/// (у законодательства — путь `kodeks/statia-p02-c07`).
 pub fn page(section: Section, page: u32, n: usize, total: u64, has_next: bool) -> SearchPage {
     let cards = (0..n)
         .map(|i| {
+            if section == Section::Law {
+                let doc = format!("kodeks/statia-p{page:02}-c{i:02}");
+                let mut c = card(section, &doc, "Кодекс", "фрагмент");
+                c.law_part = Some(format!("Глава 1 › Статья {page}.{i}"));
+                return c;
+            }
             let doc = format!("{}P{page:02}C{i:02}xx", prefix(section));
             card(section, &doc, &format!("Решение по делу {doc}"), "фрагмент")
         })
@@ -166,6 +209,7 @@ pub fn decision(
         related,
         links: PageLinks::default(),
         parser_version: PARSER_VERSION,
+        law: None,
     }
 }
 
@@ -178,6 +222,9 @@ pub fn related(section: Section, doc: &str, title: &str) -> RelatedDoc {
     }
 }
 
+/// Ответы автодополнения судов по (раздел, ввод).
+type CourtMap = HashMap<(Section, String), Vec<String>>;
+
 type SearchFn = dyn Fn(&SearchRequest) -> Result<SearchPage, UpstreamError> + Send + Sync;
 
 /// Подделка источника.
@@ -187,6 +234,10 @@ pub struct FakeUpstream {
     pub decisions: Mutex<HashMap<(Section, String), Result<Decision, UpstreamError>>>,
     /// Ответ автодополнения статьи для любого ввода.
     pub articles: Mutex<Result<Vec<String>, UpstreamError>>,
+    /// Автодополнение судов по (раздел, ввод); `None` — у подделки его нет
+    /// (название уходит в фильтр как есть), незнакомый ввод — пустой список.
+    pub courts: Mutex<Option<CourtMap>>,
+    pub court_calls: Mutex<Vec<(Section, String)>>,
     /// Страницы судьи по номеру.
     pub judge_pages: Mutex<HashMap<u32, SearchPage>>,
     /// Задержка ответа поиска по разделу.
@@ -207,6 +258,8 @@ impl FakeUpstream {
             search: Box::new(search),
             decisions: Mutex::new(HashMap::new()),
             articles: Mutex::new(Ok(Vec::new())),
+            courts: Mutex::new(None),
+            court_calls: Mutex::new(Vec::new()),
             judge_pages: Mutex::new(HashMap::new()),
             delays: Mutex::new(HashMap::new()),
             decision_delay: Mutex::new(None),
@@ -238,6 +291,22 @@ impl FakeUpstream {
 
     pub fn with_articles(&self, v: &[&str]) {
         *self.articles.lock().unwrap() = Ok(v.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// Включает автодополнение судов и задаёт ответ на ввод `term` в разделе.
+    pub fn with_courts(&self, section: Section, term: &str, v: &[&str]) {
+        self.courts
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                (section, term.to_string()),
+                v.iter().map(|s| s.to_string()).collect(),
+            );
+    }
+
+    pub fn court_calls(&self) -> Vec<(Section, String)> {
+        self.court_calls.lock().unwrap().clone()
     }
 
     pub fn with_delay(&self, section: Section, d: Duration) {
@@ -311,6 +380,22 @@ impl Upstream for FakeUpstream {
             .unwrap()
             .push((section, term.to_string()));
         self.articles.lock().unwrap().clone()
+    }
+
+    async fn court_variants(
+        &self,
+        section: Section,
+        term: &str,
+    ) -> Result<Option<Vec<String>>, UpstreamError> {
+        self.court_calls
+            .lock()
+            .unwrap()
+            .push((section, term.to_string()));
+        Ok(self.courts.lock().unwrap().as_ref().map(|m| {
+            m.get(&(section, term.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        }))
     }
 
     async fn judge_variants(

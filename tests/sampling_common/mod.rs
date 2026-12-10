@@ -250,6 +250,7 @@ pub fn card_of(d: &Doc, section: Section) -> Card {
         case_number: None,
         url: doc_url(section, &id),
         snippet: "о взыскании неустойки".into(),
+        law_part: None,
         title_date: Some(d.date),
         doc_id: id,
         section,
@@ -404,6 +405,7 @@ impl Upstream for FakeUpstream {
             related: Vec::new(),
             links: PageLinks::default(),
             parser_version: PARSER_VERSION,
+            law: None,
         })
     }
 

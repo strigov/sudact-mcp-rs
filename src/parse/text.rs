@@ -170,10 +170,24 @@ struct TextBuf {
     pending_space: bool,
     /// Блочные элементы и `<br>` переводят строку; иначе — пробел.
     multiline: bool,
+    /// `<pre>` сохраняет строки и пробелы внутри строки (формы и псевдографика
+    /// в текстах законодательства); иначе его текст схлопывается, как любой.
+    keep_pre: bool,
+    /// Глубина открытых `<pre>` при `keep_pre`.
+    pre_depth: usize,
+    /// Отложенные внутри `<pre>` переводы строк и пробелы: выводятся перед
+    /// следующим знаком, в конце `<pre>` отбрасываются (пустой или пробельный
+    /// `<pre>` строк не даёт, хвостовых пробелов нет).
+    pre_breaks: usize,
+    pre_spaces: String,
 }
 
 impl TextBuf {
     fn push_text(&mut self, s: &str) {
+        if self.pre_depth > 0 {
+            self.push_pre(s);
+            return;
+        }
         for c in s.chars() {
             if c.is_whitespace() {
                 self.pending_space = true;
@@ -187,8 +201,38 @@ impl TextBuf {
         }
     }
 
+    /// Текст внутри `<pre>`: перевод строки — новая строка, пробелы внутри
+    /// строки сохраняются.
+    fn push_pre(&mut self, s: &str) {
+        for c in s.chars() {
+            match c {
+                '\n' => {
+                    self.pre_breaks += 1;
+                    self.pre_spaces.clear();
+                }
+                '\r' => {}
+                '\t' => self.pre_spaces.push('\t'),
+                c if c.is_whitespace() => self.pre_spaces.push(' '),
+                c => {
+                    for _ in 0..self.pre_breaks {
+                        self.out.push('\n');
+                    }
+                    self.pre_breaks = 0;
+                    self.out.push_str(&self.pre_spaces);
+                    self.pre_spaces.clear();
+                    self.out.push(c);
+                }
+            }
+        }
+    }
+
     /// `<br>`: перевод строки.
     fn line_break(&mut self) {
+        if self.pre_depth > 0 {
+            self.pre_breaks += 1;
+            self.pre_spaces.clear();
+            return;
+        }
         if self.multiline {
             self.out.push('\n');
             self.pending_space = false;
@@ -200,6 +244,13 @@ impl TextBuf {
     /// Граница блока: начать новую строку, если она ещё не начата (соседние блоки
     /// не дают пустых строк, как и в браузере).
     fn block_break(&mut self) {
+        if self.pre_depth > 0 {
+            if self.pre_breaks == 0 && !self.out.ends_with('\n') {
+                self.pre_breaks = 1;
+            }
+            self.pre_spaces.clear();
+            return;
+        }
         if self.multiline {
             if !self.out.is_empty() && !self.out.ends_with('\n') {
                 self.out.push('\n');
@@ -229,11 +280,21 @@ impl<'a> Visitor<'a> for TextBuf {
         if is_block(name) {
             self.block_break();
         }
+        if name == "pre" && self.keep_pre {
+            self.pre_depth += 1;
+        }
         Visit::Descend
     }
 
     fn close(&mut self, el: ElementRef<'a>) {
         let name = el.value().name();
+        if name == "pre" && self.pre_depth > 0 {
+            self.pre_depth -= 1;
+            if self.pre_depth == 0 {
+                self.pre_breaks = 0;
+                self.pre_spaces.clear();
+            }
+        }
         if is_block(name) {
             self.block_break();
         } else if matches!(name, "td" | "th") {
@@ -255,11 +316,43 @@ pub(crate) fn nodes_to_text_until<'a>(
     nodes: impl IntoIterator<Item = NodeRef<'a>>,
     stop: Option<NodeRef<'a>>,
 ) -> String {
-    struct Until<'a> {
+    nodes_to_text_filtered(nodes, stop, |_| false)
+}
+
+/// То же, что [`nodes_to_text_until`], но элементы, для которых `skip` вернул
+/// `true`, пропускаются вместе с содержимым.
+pub(crate) fn nodes_to_text_filtered<'a>(
+    nodes: impl IntoIterator<Item = NodeRef<'a>>,
+    stop: Option<NodeRef<'a>>,
+    skip: impl Fn(ElementRef<'_>) -> bool,
+) -> String {
+    nodes_to_text_with(nodes, stop, skip, false)
+}
+
+/// То же, что [`nodes_to_text_filtered`], но `<pre>` сохраняет строки и
+/// пробелы внутри строки (формы и псевдографика в текстах законодательства):
+/// отступ строки остаётся, хвостовые пробелы срезаются, пустой `<pre>` строк
+/// не даёт. Тексты судебных актов так не разбираются.
+pub(crate) fn nodes_to_text_keeping_pre<'a>(
+    nodes: impl IntoIterator<Item = NodeRef<'a>>,
+    stop: Option<NodeRef<'a>>,
+    skip: impl Fn(ElementRef<'_>) -> bool,
+) -> String {
+    nodes_to_text_with(nodes, stop, skip, true)
+}
+
+fn nodes_to_text_with<'a>(
+    nodes: impl IntoIterator<Item = NodeRef<'a>>,
+    stop: Option<NodeRef<'a>>,
+    skip: impl Fn(ElementRef<'_>) -> bool,
+    keep_pre: bool,
+) -> String {
+    struct Until<'a, F> {
         buf: TextBuf,
         stop: Option<NodeRef<'a>>,
+        skip: F,
     }
-    impl<'a> Visitor<'a> for Until<'a> {
+    impl<'a, F: Fn(ElementRef<'_>) -> bool> Visitor<'a> for Until<'a, F> {
         fn halt(&mut self, node: NodeRef<'a>) -> bool {
             self.stop == Some(node)
         }
@@ -267,6 +360,9 @@ pub(crate) fn nodes_to_text_until<'a>(
             self.buf.text(text);
         }
         fn open(&mut self, el: ElementRef<'a>) -> Visit {
+            if (self.skip)(el) {
+                return Visit::Skip;
+            }
             self.buf.open(el)
         }
         fn close(&mut self, el: ElementRef<'a>) {
@@ -276,12 +372,15 @@ pub(crate) fn nodes_to_text_until<'a>(
     let mut v = Until {
         buf: TextBuf {
             multiline: true,
+            keep_pre,
             ..TextBuf::default()
         },
         stop,
+        skip,
     };
     walk(nodes, &mut v);
-    normalize_lines(&v.buf.out)
+    // Вне `<pre>` строки не начинаются с пробела: отступ — только у строк `<pre>`.
+    normalize_lines_with(&v.buf.out, keep_pre)
 }
 
 /// Текст элемента одной строкой: пробелы схлопнуты, скрипты и реклама отброшены.
@@ -375,10 +474,20 @@ pub fn collapse_ws(s: &str) -> String {
 /// Обрезает строки, оставляет подряд не больше одной пустой строки, убирает
 /// пустые строки в начале и в конце.
 pub fn normalize_lines(s: &str) -> String {
+    normalize_lines_with(s, false)
+}
+
+/// То же, что [`normalize_lines`]; `keep_indent` — у строк срезаются только
+/// хвостовые пробелы.
+fn normalize_lines_with(s: &str, keep_indent: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut blank = false;
     for line in s.split('\n') {
-        let line = line.trim();
+        let line = if keep_indent {
+            line.trim_end()
+        } else {
+            line.trim()
+        };
         if line.is_empty() {
             blank = !out.is_empty();
             continue;
@@ -446,6 +555,18 @@ mod tests {
         assert_eq!(
             html_to_text(html),
             "Дело № 1\n\nРЕШЕНИЕ\nИМЕНЕМ\nтекст с пробелами\nАбзац\n\nКонец текста"
+        );
+    }
+
+    #[test]
+    fn pre_is_kept_only_on_request() {
+        let html = "<p>До</p><pre>  а   б  \n\n в\n</pre><pre> </pre><pre></pre><p>После</p>";
+        // Тексты судебных актов: `<pre>` схлопывается, как раньше.
+        assert_eq!(html_to_text(html), "До\nа б в\nПосле");
+        let frag = Html::parse_fragment(html);
+        assert_eq!(
+            nodes_to_text_keeping_pre([*frag.root_element()], None, |_| false),
+            "До\n  а   б\n\n в\nПосле"
         );
     }
 

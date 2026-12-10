@@ -657,6 +657,24 @@ async fn long_query_is_rejected_before_any_request() {
     assert!(fake.searches().is_empty());
     assert_eq!(fake.article_count(), 0);
 
+    // С фильтром суда — тоже до автодополнения суда.
+    let fake = FakeUpstream::empty();
+    fake.with_courts(Section::Arbitral, "9 ААС", &[AAS9]);
+    let e = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                court: Some("9 ААС".into()),
+                ..q("взыскание неустойки по договору поставки за просрочку оплаты товара")
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    assert!(e.message.contains("Поиск не выполнялся"), "{}", e.message);
+    assert!(fake.court_calls().is_empty(), "{:?}", fake.court_calls());
+    assert!(fake.searches().is_empty());
+
     // Пять значимых слов выполняются, предупреждение — первым в ответе.
     let fake = FakeUpstream::new(|r| Ok(page(r.section, r.page, 1, 1, false)));
     let out = services(&fake, Profile::None)
@@ -1211,6 +1229,39 @@ async fn judge_page_path() {
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidArgument);
+
+    // Ссылка не на судью: в тексте ошибки — только страница судьи, без
+    // страниц акта и путей законодательства.
+    for (bad, tail) in [
+        ("https://sudact.ru/regular/court/I2RANpIcphUR/", ""),
+        ("https://sudact.ru/regular/doc/T13cdsfA411P/", ""),
+        ("https://sudact.ru/law/gk-rf-chast1/", ""),
+        ("https://sudact.ru/regular/judge/!!/", ""),
+        (
+            "https://evil.example/regular/judge/JrU1fRRNMwrt/",
+            ": ссылка ведёт не на sudact.ru",
+        ),
+    ] {
+        let e = svc
+            .search(
+                SearchInput {
+                    judge: Some(bad.into()),
+                    ..Default::default()
+                },
+                token(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument, "{bad}");
+        assert_eq!(
+            e.message,
+            format!(
+                "judge: ссылка не ведёт на страницу судьи sudact (/раздел/judge/идентификатор/){tail}."
+            ),
+            "{bad}"
+        );
+        assert!(!e.message.contains("/doc/") && !e.message.contains("/law/"));
+    }
     // Фамилия — обычный фильтр поиска.
     let out = svc
         .search(
@@ -1227,5 +1278,274 @@ async fn judge_page_path() {
         fake.searches()
             .iter()
             .all(|r| r.query.judge.as_deref() == Some("Козлоков В.В."))
+    );
+}
+
+// ---------- законодательство ----------
+
+/// scope=law: карточки законов со ссылкой на путь и местом в акте; в ответе
+/// нет текста запроса.
+#[tokio::test]
+async fn law_search_returns_paths_and_places() {
+    let fake = FakeUpstream::new(|r| Ok(law_fixture_page(r.page, "doc_ajax_law_neustoika.json")));
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                scope: Some(Scope::Law),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.searched_sections(), vec![Section::Law]);
+    assert_eq!(out.sections.len(), 1);
+    let s = &out.sections[0];
+    assert_eq!((s.section, s.status), (Section::Law, SectionStatus::Ok));
+    assert_eq!(s.total_found, Some(2504));
+    assert_eq!(s.results.len(), 10);
+    let c = &s.results[0];
+    assert_eq!(c.doc_id.as_str(), STATIA_330);
+    assert_eq!(c.url, format!("https://sudact.ru/law/{STATIA_330}/"));
+    assert!(
+        c.law_part
+            .as_deref()
+            .unwrap()
+            .ends_with("Статья 330. Понятие неустойки")
+    );
+    assert!(out.sections_skipped.is_empty() && out.hints.is_empty());
+    assert!(out.next_cursor.is_some());
+
+    let text = out.render();
+    assert!(
+        text.contains(&format!(
+            "   Место в акте: Раздел III. Общая часть обязательственного права › Подраздел 1. \
+             Общие положения об обязательствах › Глава 23. Обеспечение исполнения обязательств › \
+             § 2. Неустойка › Статья 330. Понятие неустойки\n   https://sudact.ru/law/{STATIA_330}/\n"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("doc_id:"), "{text}");
+    assert!(!text.contains("law-txt") && !text.contains('?'), "{text}");
+}
+
+/// proceeding у законодательства не поддерживается: раздел пропускается, а
+/// не отсеивает все карточки как «без категории».
+#[tokio::test]
+async fn law_search_skips_proceeding() {
+    let fake = FakeUpstream::new(|r| Ok(law_fixture_page(r.page, "doc_ajax_law_neustoika.json")));
+    let e = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                scope: Some(Scope::Law),
+                proceeding: Some(Proceeding::Civil),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    assert!(e.message.contains("(law)"), "{}", e.message);
+    assert!(e.message.contains("(proceeding)"), "{}", e.message);
+    assert!(fake.searches().is_empty());
+}
+
+/// Пустая выдача законодательства: без подсказок про article и без
+/// «scope: all»; длинный запрос — совет только о словах.
+#[tokio::test]
+async fn law_search_has_no_article_hints() {
+    let fake = FakeUpstream::new(|r| Ok(law_fixture_page(r.page, "doc_ajax_law_empty.json")));
+    let svc = services(&fake, Profile::None);
+    let out = svc
+        .search(
+            SearchInput {
+                scope: Some(Scope::Law),
+                ..q("неустойка ст. 333 ГК")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.sections[0].status, SectionStatus::Empty);
+    assert!(out.hints.is_empty(), "{:?}", out.hints);
+    assert!(
+        out.next_steps
+            .iter()
+            .all(|s| !s.contains("scope") && !s.contains("article")),
+        "{:?}",
+        out.next_steps
+    );
+
+    let e = svc
+        .search(
+            SearchInput {
+                scope: Some(Scope::Law),
+                ..q("об основах охраны здоровья граждан российской федерации")
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    let action = e.action.unwrap();
+    assert!(
+        !action.contains("article") && !action.contains("proceeding"),
+        "{action}"
+    );
+}
+
+const AAS9: &str = "9 ААС (Девятый арбитражный апелляционный суд)";
+const AAS19: &str = "19 ААС (Девятнадцатый арбитражный апелляционный суд)";
+
+/// Сокращённое название суда («9 ААС») сайт отклоняет: в фильтр уходит точное
+/// название из автодополнения, замена — в примечаниях (отзыв пользователя).
+#[tokio::test]
+async fn court_is_replaced_by_autocomplete_name() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 5)));
+    fake.with_courts(Section::Arbitral, "9 ААС", &[AAS9, AAS19]);
+    let svc = services(&fake, Profile::None);
+    let out = svc
+        .search(
+            SearchInput {
+                court: Some("9 ААС".into()),
+                scope: Some(Scope::Arbitral),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let sent: Vec<Option<String>> = fake
+        .searches()
+        .iter()
+        .map(|r| r.query.court.clone())
+        .collect();
+    assert!(!sent.is_empty());
+    assert!(sent.iter().all(|c| c.as_deref() == Some(AAS9)), "{sent:?}");
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("заменено точным названием") && n.contains(AAS9)),
+        "{:?}",
+        out.notes
+    );
+}
+
+/// «Арбитражный суд …» сайт не знает: вторая попытка — «АС …».
+#[tokio::test]
+async fn full_arbitration_court_name_falls_back_to_short_form() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 5)));
+    fake.with_courts(
+        Section::Arbitral,
+        "АС Свердловской области",
+        &["АС Свердловской области"],
+    );
+    let svc = services(&fake, Profile::None);
+    svc.search(
+        SearchInput {
+            court: Some("Арбитражный суд Свердловской области".into()),
+            scope: Some(Scope::Arbitral),
+            ..q("неустойка")
+        },
+        token(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fake.court_calls(),
+        vec![
+            (
+                Section::Arbitral,
+                "Арбитражный суд Свердловской области".to_string()
+            ),
+            (Section::Arbitral, "АС Свердловской области".to_string()),
+        ]
+    );
+    assert!(
+        fake.searches()
+            .iter()
+            .all(|r| r.query.court.as_deref() == Some("АС Свердловской области"))
+    );
+}
+
+/// Суд не найден или неоднозначен — `unknown_filter_value`, сайт не опрашивается.
+#[tokio::test]
+async fn unknown_or_ambiguous_court_is_unknown_filter_value() {
+    let fake = FakeUpstream::empty();
+    fake.with_courts(Section::Arbitral, "Несуществующий", &[]);
+    let svc = services(&fake, Profile::None);
+    let e = svc
+        .search(
+            SearchInput {
+                court: Some("Несуществующий".into()),
+                scope: Some(Scope::Arbitral),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnknownFilterValue);
+    assert!(
+        e.message.contains("не найден в автодополнении"),
+        "{}",
+        e.message
+    );
+    assert!(
+        e.action
+            .as_deref()
+            .unwrap_or_default()
+            .contains("sudact_find_court")
+    );
+    assert!(fake.searches().is_empty());
+
+    let fake = FakeUpstream::empty();
+    let lenin = [
+        "Ленинский районный суд г. Ульяновска (Ульяновская область)",
+        "Ленинский районный суд г. Астрахани (Астраханская область)",
+    ];
+    fake.with_courts(Section::Regular, "Ленинский районный суд", &lenin);
+    let svc = services(&fake, Profile::None);
+    let e = svc
+        .search(
+            SearchInput {
+                court: Some("Ленинский районный суд".into()),
+                scope: Some(Scope::Regular),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnknownFilterValue);
+    assert_eq!(e.suggestions, lenin.to_vec());
+    assert!(fake.searches().is_empty());
+}
+
+/// Без раздела суд ищется во всех разделах; где его нет — раздел пропущен.
+#[tokio::test]
+async fn court_found_in_one_section_skips_others() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 5)));
+    fake.with_courts(Section::Arbitral, "9 ААС", &[AAS9]);
+    let svc = services(&fake, Profile::None);
+    let out = svc
+        .search(
+            SearchInput {
+                court: Some("9 ААС".into()),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.searched_sections(), vec![Section::Arbitral]);
+    assert!(
+        out.sections_skipped
+            .iter()
+            .any(|s| s.section == Section::Regular
+                && s.reason.contains("суда «9 ААС» в разделе нет")),
+        "{:?}",
+        out.sections_skipped
     );
 }

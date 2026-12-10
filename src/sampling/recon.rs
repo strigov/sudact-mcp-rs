@@ -928,6 +928,7 @@ mod tests {
                         case_number: None,
                         url: String::new(),
                         snippet: String::new(),
+                        law_part: None,
                         title_date: date,
                     })
                     .collect(),

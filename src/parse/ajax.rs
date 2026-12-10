@@ -57,6 +57,9 @@ pub fn parse_total_found(text: &str) -> Option<TotalFound> {
 ///   по ослабленному запросу — `Page` с `relaxed_fallback = true`;
 /// - «Документы не найдены» без карточек при статусе `finished` → `Page` без
 ///   карточек с `total = 0`;
+/// - сообщение формы «Произошла ошибка: …» без карточек → `Rejected` с текстом
+///   сайта (так sudact отклоняет название суда не из своего списка), даже без
+///   статуса и рядом с «Документы не найдены»;
 /// - всё прочее (карточка без ссылки, ссылка в другой раздел, ответ без статуса
 ///   и без карточек, завершённый поиск без числа найденного и без карточек) → `Mismatch`.
 pub fn interpret_ajax(section: Section, page: u32, body: &str) -> AjaxOutcome {
@@ -98,6 +101,7 @@ pub fn interpret_ajax(section: Section, page: u32, body: &str) -> AjaxOutcome {
             not_found_notice: false,
             relaxed_notice: false,
             feed_only: false,
+            form_error: None,
         };
         return classify(section, page, SearchPath::Ajax, total, empty, status);
     }
@@ -218,6 +222,13 @@ fn classify(
     };
     if results.feed_only {
         return AjaxOutcome::Landing;
+    }
+    // Сайт отклонил параметры и не искал: «Документы не найдены» рядом — не
+    // пустая выдача (doc_ajax_arbitral_court_rejected.json).
+    if results.cards.is_empty()
+        && let Some(msg) = results.form_error
+    {
+        return AjaxOutcome::Rejected(msg);
     }
     let says_nothing_found =
         results.not_found_notice || total.is_some_and(|t| t.count == 0 && !t.lower_bound);

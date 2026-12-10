@@ -9,7 +9,7 @@ use super::section::Section;
 
 /// Версия разбора. Увеличивается при любом изменении функций `parse::*`,
 /// влияющем на результат: акты из кэша после этого перечитываются (architecture.md, 6).
-pub const PARSER_VERSION: u32 = 3;
+pub const PARSER_VERSION: u32 = 4;
 
 /// Число найденного по запросу. «Более 100 000» — нижняя граница, а не точное число.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -63,10 +63,16 @@ pub struct Card {
     pub dispute: Option<String>,
     /// Номер дела, нормализованный (`А60-5533/2025`), если удалось извлечь из заголовка или фрагмента.
     pub case_number: Option<String>,
-    /// Открытая ссылка `https://sudact.ru/раздел/doc/ID/`.
+    /// Открытая ссылка `https://sudact.ru/раздел/doc/ID/`, у законодательства —
+    /// `https://sudact.ru/law/<путь>/`.
     pub url: String,
     /// Сырой фрагмент текста вокруг найденных слов, без разметки.
     pub snippet: String,
+    /// Раздел законодательства: где в акте найдены слова запроса — строки пути
+    /// через « › » («Раздел III. … › Глава 23. … › Статья 330. …»). Не обязательно
+    /// узел, на который ведёт ссылка.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub law_part: Option<String>,
     /// Дата из заголовка сайта. Служебное поле: только для признака сбоя фильтра дат
     /// и для выборок; в ответы инструментов как реквизит не выводится.
     #[serde(skip)]
@@ -166,6 +172,84 @@ pub struct PageLinks {
     pub participants: Vec<(String, EntityLink)>,
 }
 
+/// Узел раздела законодательства: путь, заголовок, ссылка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LawLink {
+    pub doc_id: DocId,
+    pub title: String,
+    pub url: String,
+}
+
+/// Пункт оглавления: узел, его уровень относительно текущего (1 — прямой
+/// потомок) и есть ли у него вложенные пункты.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LawTocEntry {
+    #[serde(flatten)]
+    pub link: LawLink,
+    pub level: u8,
+    #[serde(default)]
+    pub has_children: bool,
+}
+
+/// Навигация страницы законодательства.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LawNav {
+    /// Узлы над текущим: от корня акта вниз, без текущего узла.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breadcrumbs: Vec<LawLink>,
+    /// Предыдущий узел того же уровня (статья, глава).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<LawLink>,
+    /// Следующий узел того же уровня.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<LawLink>,
+    /// Оглавление вложенных узлов (может быть урезано сервисом).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contents: Vec<LawTocEntry>,
+    /// Сколько пунктов оглавления было на странице.
+    #[serde(default)]
+    pub contents_total: usize,
+    /// Статья, по которой на странице есть судебная практика: «330 ГК РФ» из
+    /// заголовка «Судебная практика по статье 330 ГК РФ.», у федерального
+    /// закона — «48 ФЗ от 13.07.2015 № 218-ФЗ».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub practice_article: Option<String>,
+}
+
+/// Кодексы, статью которых фильтр `article` поиска принимает в виде
+/// «<номер> <кодекс> РФ»: так её знает автодополнение sudact («330 ГК РФ»,
+/// «81 ТК РФ», «143 НК РФ»).
+const PRACTICE_CODES: &[&str] = &[
+    "ГК", "НК", "УК", "ТК", "ЖК", "ЗК", "АПК", "ГПК", "КАС", "УПК", "СК", "БК", "УИК", "ВК", "ЛК",
+    "ГрК", "ВЗК",
+];
+
+/// Ссылка на статью кодекса, которую примет фильтр `article` поиска:
+/// «330 ГК РФ», «61.2 НК РФ» и «12.8 КОАП» (так КоАП пишет сайт; «12.8 КоАП
+/// РФ» автодополнение не знает). Статью федерального закона («48 ФЗ от
+/// 13.07.2015 № 218-ФЗ», «48 218-ФЗ») автодополнение тоже не знает.
+pub fn is_code_article(s: &str) -> bool {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let num = match words.as_slice() {
+        [num, "КОАП"] => num,
+        [num, code, "РФ"] if PRACTICE_CODES.contains(code) => num,
+        _ => return false,
+    };
+    num.split('.')
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl LawNav {
+    /// Статья для готового вызова `sudact_search article`: только ссылка на
+    /// статью кодекса ([`is_code_article`]); иначе `None` — практика есть
+    /// только на странице sudact.
+    pub fn practice_search_article(&self) -> Option<&str> {
+        self.practice_article
+            .as_deref()
+            .filter(|a| is_code_article(a))
+    }
+}
+
 /// Разобранная страница акта.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
@@ -184,6 +268,9 @@ pub struct Decision {
     pub related: Vec<RelatedDoc>,
     pub links: PageLinks,
     pub parser_version: u32,
+    /// Навигация страницы законодательства (только `section = law`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub law: Option<LawNav>,
 }
 
 impl Decision {
@@ -234,4 +321,8 @@ pub enum AjaxOutcome {
     Landing,
     /// Структура не совпала с ожидаемой. Класс `mismatch`.
     Mismatch(String),
+    /// Сайт отказался искать: в выдаче сообщение формы «Произошла ошибка: …»
+    /// (так sudact отвечает на название суда не из своего списка). Текст —
+    /// сообщение сайта. Класс `rejected`: сайт исправен, ошибка во вводе.
+    Rejected(String),
 }

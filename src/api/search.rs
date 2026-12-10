@@ -38,7 +38,9 @@ pub struct SearchInput {
     /// Регион (у арбитража — судебный округ) по названию из `sudact_list_filters`.
     #[serde(default)]
     pub area: Option<String>,
-    /// Точное название суда (см. `sudact_find_court`).
+    /// Название суда. Сервер приводит его к точному виду сайта через автодополнение
+    /// судов («9 ААС» → «9 ААС (Девятый арбитражный апелляционный суд)»); не найден
+    /// или неоднозначен — `unknown_filter_value` (см. `sudact_find_court`).
     #[serde(default)]
     pub court: Option<String>,
     /// Фамилия судьи либо ссылка на страницу судьи sudact.

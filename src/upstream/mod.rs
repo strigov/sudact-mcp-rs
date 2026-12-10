@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 pub use breaker::{BreakerReason, BreakerState, BreakerStatus};
 pub use client::{Interpreters, SudactClient};
 pub use config::{DEFAULT_BASE_URL, DEFAULT_USER_AGENT, UpstreamConfig};
-pub use source::{AjaxInterpreter, Upstream};
+pub use source::{AjaxInterpreter, Upstream, exact_court};
 pub use status::{QueueStatus, RequestStats, UpstreamStatus};
 pub use tokio_util::sync::CancellationToken;
 pub use urls::{AutocompleteKind, PageTarget};

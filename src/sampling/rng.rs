@@ -47,10 +47,9 @@ impl Rng {
         h.update(purpose.as_bytes());
         let d = h.finalize();
         let mut s = [0u64; 4];
-        for (slot, chunk) in s.iter_mut().zip(d.chunks_exact(8)) {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(chunk);
-            *slot = u64::from_le_bytes(b);
+        let (chunks, _) = d.as_chunks::<8>();
+        for (slot, chunk) in s.iter_mut().zip(chunks) {
+            *slot = u64::from_le_bytes(*chunk);
         }
         Rng::from_state(s)
     }

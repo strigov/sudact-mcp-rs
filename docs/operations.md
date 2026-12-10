@@ -348,7 +348,7 @@ journalctl -u sudact-mcp-rs -o cat --since today | jq -c 'select(.level != "INFO
 ```
 
 - Формат JSON (`SUDACT_LOG_FORMAT=json`), пишется в journald.
-- В журнале: инструмент, раздел, класс ответа sudact (`ok`, `empty`, `incomplete`, `landing`, `blocked`, `mismatch`), путь поиска, время, попадание в кэш.
+- В журнале: инструмент, раздел, класс ответа sudact (`ok`, `empty`, `incomplete`, `landing`, `blocked`, `mismatch`, `rejected` — сайт отклонил ввод, например название суда не из его списка; сбоем не считается), путь поиска, время, попадание в кэш.
 - **Параметров запросов в журнале нет — намеренно**: ни текста поиска, ни его хэша, ни пути ссылки выгрузки `/x/<токен>/…` (`architecture.md`, 7 и 12.3). Поэтому `RUST_LOG` не поднимается выше `info` для чужих крейтов: отладочный журнал HTTP-клиента может содержать адреса запросов к sudact вместе с текстом поиска. Если нужна отладка — только для самого сервера и ненадолго: `RUST_LOG=info,sudact_mcp=debug`.
 - Капча и блокировки видны как класс `blocked`; о них — раздел 15.
 - Срок хранения журналов — настройкой journald (`SystemMaxUse=`, `MaxRetentionSec=` в `/etc/systemd/journald.conf`).

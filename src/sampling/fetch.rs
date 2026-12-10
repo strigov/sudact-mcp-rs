@@ -615,6 +615,7 @@ mod tests {
             case_number: None,
             url: "https://sudact.ru/regular/doc/AbCdEf12/".into(),
             snippet: String::new(),
+            law_part: None,
             title_date: NaiveDate::from_ymd_opt(2025, 1, 1),
         };
         let sp = StoredPage {

@@ -6,6 +6,7 @@
 
 use async_trait::async_trait;
 
+use crate::domain::court_name::{CourtPick, court_terms, pick_court};
 use crate::domain::{
     AjaxOutcome, CourtPage, Decision, DocRef, EntityRef, Priority, SearchPage, SearchRequest,
     Section, UpstreamError,
@@ -46,6 +47,19 @@ pub trait Upstream: Send + Sync + 'static {
         court: Option<&str>,
     ) -> Result<Vec<String>, UpstreamError>;
 
+    /// Точные названия суда из автодополнения сайта (`/autocomplete/<раздел>/court/`):
+    /// «9 ААС» → «9 ААС (Девятый арбитражный апелляционный суд)». Фильтр суда сайт
+    /// принимает только в таком виде. `None` — у источника нет автодополнения
+    /// судов (так по умолчанию, например у подделок в тестах): название уходит
+    /// в фильтр как есть.
+    async fn court_variants(
+        &self,
+        _section: Section,
+        _term: &str,
+    ) -> Result<Option<Vec<String>>, UpstreamError> {
+        Ok(None)
+    }
+
     /// Страница списка актов судьи (`/раздел/judge/<id>/?page=N`) — открытый адрес.
     async fn judge_page(
         &self,
@@ -60,4 +74,26 @@ pub trait Upstream: Send + Sync + 'static {
         court: &EntityRef,
         prio: Priority,
     ) -> Result<CourtPage, UpstreamError>;
+}
+
+/// Точное название суда в разделе через автодополнение сайта: сайт принимает
+/// в фильтре только его, на остальное отвечает «Вы выбрали несуществующий суд».
+/// Пробует формы ввода из [`court_terms`] по очереди, пока что-то не найдётся.
+/// Источник без автодополнения судов — название как есть.
+pub async fn exact_court(
+    upstream: &dyn Upstream,
+    section: Section,
+    court: &str,
+) -> Result<CourtPick, UpstreamError> {
+    let mut pick = CourtPick::NotFound;
+    for term in court_terms(court) {
+        let Some(variants) = upstream.court_variants(section, &term).await? else {
+            return Ok(CourtPick::Found(court.trim().to_string()));
+        };
+        pick = pick_court(&term, &variants);
+        if pick != CourtPick::NotFound {
+            break;
+        }
+    }
+    Ok(pick)
 }

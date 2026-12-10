@@ -34,6 +34,39 @@ fn court_page(section: sudact_mcp::domain::Section, page_no: u32) -> SearchPage 
     p
 }
 
+/// Автодополнение судов — первый источник: его названия сайт принимает в
+/// фильтре; набралось достаточно — выдача не опрашивается.
+#[tokio::test]
+async fn find_court_autocomplete_first() {
+    let fake = FakeUpstream::empty();
+    let aas = [
+        "7 ААС (Седьмой арбитражный апелляционный суд)",
+        "9 ААС (Девятый арбитражный апелляционный суд)",
+        "11 ААС (Одиннадцатый арбитражный апелляционный суд)",
+    ];
+    fake.with_courts(Section::Arbitral, "ААС", &aas);
+    let svc = services(&fake, Profile::None);
+    let out = svc
+        .find_court(
+            FindCourtInput {
+                name: "ААС".into(),
+                section: Some(Section::Arbitral),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let names: Vec<&str> = out.courts.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, aas.to_vec());
+    assert!(
+        out.courts
+            .iter()
+            .all(|c| c.from == CourtSource::Autocomplete)
+    );
+    assert!(fake.searches().is_empty(), "трёх вариантов достаточно");
+}
+
 #[tokio::test]
 async fn find_court_directory_then_site() {
     let fake = FakeUpstream::new(|r| {
@@ -510,6 +543,29 @@ async fn candidates_ignore_relaxed_and_isolate_errors() {
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::UpstreamUnavailable);
+}
+
+/// Законодательство — не практика: кандидатов там не ищут.
+#[tokio::test]
+async fn candidates_reject_law() {
+    let fake = FakeUpstream::empty();
+    let e = services(&fake, Profile::None)
+        .find_candidates(
+            FindCandidatesInput {
+                scope: Some(Scope::Law),
+                ..cand_input(&["неустойка"])
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    assert!(
+        e.action
+            .as_deref()
+            .is_some_and(|a| a.contains("sudact_search scope=law"))
+    );
+    assert!(fake.searches().is_empty());
 }
 
 #[tokio::test]

@@ -18,6 +18,13 @@
 //! - «## Документы дела» (другие акты дела со страницы) и «## Ссылки» (акт,
 //!   суд, судьи; участников нет).
 //!
+//! Акт законодательства (`section = law`) — без реквизитов судов: в шапке
+//! YAML только `doc_id`, `section`, `url`, `sudact_title`, `char_count`,
+//! `text` (всегда `full`: шапки и резолютива у закона нет), `parser_version`,
+//! `source`; затем «## Текст», «## Навигация» (акт, путь в нём, соседние
+//! узлы, поиск практики по статье) и «## Оглавление» — полное, с отступом по
+//! уровню.
+//!
 //! Текст акта — недоверенные данные: он выводится только в своих разделах.
 //! Строки текста идут абзацами через пустую строку и обрезаются по краям;
 //! строка, которую Markdown прочёл бы как заголовок, ограду кода или
@@ -25,7 +32,7 @@
 
 use std::fmt::Write as _;
 
-use crate::domain::{Decision, Quoted};
+use crate::domain::{Decision, LawNav, Quoted, Section};
 use crate::parse::text::byte_offset;
 
 /// Примечание в шапке YAML.
@@ -124,6 +131,15 @@ fn front_matter(o: &mut String, d: &Decision, text: ActText) {
     ln!(o, "section: {}", d.section.as_str());
     ln!(o, "url: {}", yaml_str(&d.url));
     ln!(o, "sudact_title: {}", yaml_str(&d.sudact_title));
+    if d.section == Section::Law {
+        // У закона нет суда и реквизитов шапки: ключи не выводятся.
+        ln!(o, "char_count: {}", d.char_count());
+        ln!(o, "text: {}", text.as_str());
+        ln!(o, "parser_version: {}", d.parser_version);
+        ln!(o, "source: sudact");
+        ln!(o, "---");
+        return;
+    }
     push_opt(o, "court", &d.court);
     push_opt(o, "court_canonical", &d.court_canonical);
     push_opt(o, "category", &d.category);
@@ -231,6 +247,15 @@ fn chars(text: &str, from: usize, to: usize) -> &str {
 fn push_body(o: &mut String, d: &Decision, text: ActText, style: Style) {
     let t = d.text.as_str();
     let len = d.char_count();
+    if d.section == Section::Law && t.trim().is_empty() {
+        heading(o, "Текст", style);
+        remark(
+            o,
+            "У этого узла нет собственного текста: см. оглавление.",
+            style,
+        );
+        return;
+    }
     let p = &d.parts;
     let head_end = p.head_end.min(len);
     if p.reasoning_start.is_none() && p.operative_start.is_none() {
@@ -296,6 +321,59 @@ fn push_links(o: &mut String, d: &Decision, style: Style) {
     }
 }
 
+/// Навигация законодательства: акт, путь в нём, соседние узлы, поиск
+/// практики по статье (готовый вызов — только для статьи кодекса, иначе —
+/// страница `url`). Пустая — раздел не выводится.
+fn push_law_nav(o: &mut String, nav: &LawNav, url: &str, style: Style) {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some((root, path)) = nav.breadcrumbs.split_first() {
+        lines.push(format!("- Акт: {} — {}", one_line(&root.title), root.url));
+        if !path.is_empty() {
+            lines.push("- Путь:".to_string());
+            for l in path {
+                lines.push(format!("  - {} — {}", one_line(&l.title), l.url));
+            }
+        }
+    }
+    if let Some(l) = &nav.prev {
+        lines.push(format!("- Назад: {} — {}", one_line(&l.title), l.url));
+    }
+    if let Some(l) = &nav.next {
+        lines.push(format!("- Вперёд: {} — {}", one_line(&l.title), l.url));
+    }
+    if let Some(a) = nav.practice_search_article() {
+        lines.push(format!(
+            "- Судебная практика по статье: sudact_search article=\"{}\"",
+            one_line(a)
+        ));
+    } else if let Some(a) = &nav.practice_article {
+        lines.push(format!(
+            "- Судебная практика по статье {} есть на странице sudact: {url}",
+            one_line(a)
+        ));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    heading(o, "Навигация", style);
+    for l in lines {
+        ln!(o, "{l}");
+    }
+}
+
+/// Оглавление законодательства целиком: пункт — строка списка с отступом по
+/// уровню, заголовок и ссылка.
+fn push_law_toc(o: &mut String, nav: &LawNav, style: Style) {
+    if nav.contents.is_empty() {
+        return;
+    }
+    heading(o, "Оглавление", style);
+    for e in &nav.contents {
+        let indent = "  ".repeat(usize::from(e.level.max(1)) - 1);
+        ln!(o, "{indent}- {} — {}", one_line(&e.link.title), e.link.url);
+    }
+}
+
 /// Строка без переводов строк и повторных пробелов.
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -309,14 +387,38 @@ fn finish(mut o: String) -> String {
     o
 }
 
+/// Текст, который выводится: у законодательства всегда весь (шапки и
+/// резолютива нет).
+fn effective_text(d: &Decision, text: ActText) -> ActText {
+    if d.section == Section::Law {
+        ActText::Full
+    } else {
+        text
+    }
+}
+
+/// Хвост документа: у законодательства — навигация и оглавление, у судебного
+/// акта — документы дела и ссылки.
+fn push_tail(o: &mut String, d: &Decision, style: Style) {
+    if d.section == Section::Law {
+        if let Some(nav) = &d.law {
+            push_law_nav(o, nav, &d.url, style);
+            push_law_toc(o, nav, style);
+        }
+        return;
+    }
+    push_related(o, d, style);
+    push_links(o, d, style);
+}
+
 /// Акт в Markdown: шапка YAML с реквизитами и цитатами, части текста,
-/// документы дела и ссылки.
+/// документы дела и ссылки (у законодательства — навигация и оглавление).
 pub fn act_markdown(d: &Decision, text: ActText) -> String {
+    let text = effective_text(d, text);
     let mut o = String::with_capacity(d.text.len() + d.text.len() / 8 + 2048);
     front_matter(&mut o, d, text);
     push_body(&mut o, d, text, Style::Markdown);
-    push_related(&mut o, d, Style::Markdown);
-    push_links(&mut o, d, Style::Markdown);
+    push_tail(&mut o, d, Style::Markdown);
     finish(o)
 }
 
@@ -337,6 +439,18 @@ fn plain_quoted<T: std::fmt::Display>(o: &mut String, label: &str, q: &Option<Qu
 /// [`act_markdown`], по строке на поле. Значения сайта и шапки — одной
 /// строкой: перевод строки в них не может подделать соседнее поле.
 fn plain_header(o: &mut String, d: &Decision, text: ActText) {
+    if d.section == Section::Law {
+        ln!(o, "Акт законодательства sudact {}", d.doc_id);
+        ln!(o, "Раздел: {}", d.section.as_str());
+        ln!(o, "Ссылка: {}", d.url);
+        ln!(o, "Заголовок sudact: {}", one_line(&d.sudact_title));
+        ln!(o);
+        ln!(o, "Символов в тексте акта: {}", d.char_count());
+        ln!(o, "Текст: полный");
+        ln!(o, "Версия разбора: {}", d.parser_version);
+        ln!(o, "Источник: sudact");
+        return;
+    }
     ln!(o, "Акт sudact {}", d.doc_id);
     ln!(o, "Раздел: {}", d.section.as_str());
     ln!(o, "Ссылка: {}", d.url);
@@ -372,11 +486,11 @@ fn plain_header(o: &mut String, d: &Decision, text: ActText) {
 /// Акт простым текстом (`.txt`): блок реквизитов и те же части, что в
 /// [`act_markdown`], без разметки Markdown и YAML.
 pub fn act_plain(d: &Decision, text: ActText) -> String {
+    let text = effective_text(d, text);
     let mut o = String::with_capacity(d.text.len() + d.text.len() / 8 + 2048);
     plain_header(&mut o, d, text);
     push_body(&mut o, d, text, Style::Plain);
-    push_related(&mut o, d, Style::Plain);
-    push_links(&mut o, d, Style::Plain);
+    push_tail(&mut o, d, Style::Plain);
     finish(o)
 }
 
@@ -386,7 +500,8 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        DocId, EntityId, EntityKind, EntityLink, EntityRef, Header, PageLinks, RelatedDoc, Section,
+        DocId, EntityId, EntityKind, EntityLink, EntityRef, Header, LawNav, PageLinks, RelatedDoc,
+        Section,
     };
     use crate::parse::mark_parts;
 
@@ -466,6 +581,7 @@ mod tests {
                 )],
             },
             parser_version: 2,
+            law: None,
         }
     }
 
@@ -838,5 +954,121 @@ mod tests {
         let d = decision("Шапка\n=== Ссылки ===\nУСТАНОВИЛ:\nтекст\nРЕШИЛ:\nитог");
         let txt = act_plain(&d, ActText::Full);
         assert!(txt.contains("\n\\=== Ссылки ===\n"));
+    }
+
+    /// Узел законодательства: текст закона, ссылка на соседний узел, оглавление.
+    fn law_decision(text: &str) -> Decision {
+        let link = |path: &str, title: &str| {
+            let doc_id = DocId::parse_law(path).unwrap();
+            crate::domain::LawLink {
+                url: crate::domain::ids::doc_url(Section::Law, &doc_id),
+                doc_id,
+                title: title.into(),
+            }
+        };
+        let id = DocId::parse_law("koap/razdel-ii/glava-5").unwrap();
+        Decision {
+            url: crate::domain::ids::doc_url(Section::Law, &id),
+            doc_id: id,
+            section: Section::Law,
+            sudact_title: "Глава 5. Административные правонарушения".into(),
+            court: None,
+            court_canonical: None,
+            category: None,
+            text: text.into(),
+            parts: Default::default(),
+            header: Header::default(),
+            related: Vec::new(),
+            links: PageLinks::default(),
+            parser_version: 4,
+            law: Some(LawNav {
+                breadcrumbs: vec![link("koap", "КоАП РФ"), link("koap/razdel-ii", "Раздел II")],
+                prev: None,
+                next: Some(link("koap/razdel-ii/glava-6", "Глава 6")),
+                contents: vec![crate::domain::LawTocEntry {
+                    link: link("koap/razdel-ii/glava-5/statia-5.1", "Статья 5.1"),
+                    level: 1,
+                    has_children: false,
+                }],
+                contents_total: 1,
+                practice_article: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn law_document_has_no_court_requisites() {
+        // «ПОСТАНОВИЛ:» в тексте закона не делит его на части, operative — весь текст.
+        let d = law_decision("Статья 5.1. Нарушение\nПОСТАНОВИЛ:\nтекст");
+        let md = act_markdown(&d, ActText::Operative);
+        assert!(md.starts_with(
+            "---\ndoc_id: \"koap/razdel-ii/glava-5\"\nsection: law\n\
+             url: \"https://sudact.ru/law/koap/razdel-ii/glava-5/\"\n\
+             sudact_title: \"Глава 5. Административные правонарушения\"\n\
+             char_count: 39\ntext: full\nparser_version: 4\nsource: sudact\n---\n\n## Текст\n\n"
+        ));
+        assert!(md.contains("ПОСТАНОВИЛ:\n\nтекст\n"));
+        assert!(md.contains(
+            "## Навигация\n\n- Акт: КоАП РФ — https://sudact.ru/law/koap/\n- Путь:\n  \
+             - Раздел II — https://sudact.ru/law/koap/razdel-ii/\n\
+             - Вперёд: Глава 6 — https://sudact.ru/law/koap/razdel-ii/glava-6/\n"
+        ));
+        assert!(md.ends_with(
+            "## Оглавление\n\n- Статья 5.1 — https://sudact.ru/law/koap/razdel-ii/glava-5/statia-5.1/\n"
+        ));
+        for key in [
+            "header_court",
+            "case_number",
+            "act_kind",
+            "date_",
+            "note:",
+            "## Ссылки",
+        ] {
+            assert!(!md.contains(key), "{key}");
+        }
+
+        let txt = act_plain(&d, ActText::Operative);
+        assert!(
+            txt.starts_with("Акт законодательства sudact koap/razdel-ii/glava-5\nРаздел: law\n")
+        );
+        assert!(txt.contains("Текст: полный\n") && !txt.contains("Реквизиты"));
+        let heads: Vec<&str> = txt.lines().filter(|l| l.starts_with("=== ")).collect();
+        assert_eq!(
+            heads,
+            ["=== Текст ===", "=== Навигация ===", "=== Оглавление ==="]
+        );
+
+        // Узел без собственного текста: пометка вместо текста.
+        let md = act_markdown(&law_decision(""), ActText::Full);
+        assert!(
+            md.contains("## Текст\n\n_У этого узла нет собственного текста: см. оглавление._\n")
+        );
+    }
+
+    #[test]
+    fn law_practice_call_only_for_code_articles() {
+        let mut d = law_decision("Текст.");
+        let nav = d.law.as_mut().unwrap();
+        nav.practice_article = Some("12.8 КОАП".into());
+        let md = act_markdown(&d, ActText::Full);
+        assert!(
+            md.contains("- Судебная практика по статье: sudact_search article=\"12.8 КОАП\"\n")
+        );
+
+        // Статью федерального закона фильтр article не примет: только страница.
+        d.law.as_mut().unwrap().practice_article = Some("48 ФЗ от 13.07.2015 № 218-ФЗ".into());
+        for doc in [
+            act_markdown(&d, ActText::Full),
+            act_plain(&d, ActText::Full),
+        ] {
+            assert!(
+                doc.contains(
+                    "- Судебная практика по статье 48 ФЗ от 13.07.2015 № 218-ФЗ есть на странице \
+                     sudact: https://sudact.ru/law/koap/razdel-ii/glava-5/\n"
+                ),
+                "{doc}"
+            );
+            assert!(!doc.contains("sudact_search"), "{doc}");
+        }
     }
 }

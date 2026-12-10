@@ -55,6 +55,7 @@ fn act(section: Section, doc: &str, case: &str) -> Decision {
         related: Vec::new(),
         links: PageLinks::default(),
         parser_version: PARSER_VERSION,
+        law: None,
     }
 }
 
@@ -518,6 +519,115 @@ async fn failed_items_text_never_reaches_bundle_files() {
     let out = svc.export(input(&items), token()).await.unwrap();
     raw_in_response(&out);
     check(tmp.path());
+}
+
+/// Акты законодательства: имя файла без косых, всегда полный текст с
+/// навигацией и оглавлением, опознаваемая строка index.md, без текста запроса
+/// из ссылки; section=law с идентификатором суда — отказ по элементу.
+#[tokio::test]
+async fn law_acts_are_exported_in_full() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeUpstream::empty();
+    fake.with_decision(law_decision(STATIA_330, "law_statia-330.html"));
+    fake.with_decision(law_decision(GLAVA_23, "law_glava-23.html"));
+    let svc = services_with(&fake, files_cfg(tmp.path()), memory_store());
+    let mut i = input(&[
+        &format!("https://sudact.ru/law/{STATIA_330}/?law-txt=неустойка+секрет&_=1#a"),
+        GLAVA_23,
+        "T13cdsfA411P",
+    ]);
+    i.section = Some(Section::Law);
+    i.text = Some(ExportText::Operative);
+    i.name = Some("law".into());
+    let out = svc.export(i, token()).await.unwrap();
+    let files: Vec<&str> = out.files.iter().map(|f| f.file.as_str()).collect();
+    assert_eq!(
+        files,
+        [
+            "acts/law_gk-rf-chast1__razdel-iii__podrazdel-1_1__glava-23__ss-2_3__statia-330.md",
+            "acts/law_gk-rf-chast1__razdel-iii__podrazdel-1_1__glava-23.md",
+        ]
+    );
+    assert_eq!(
+        out.files[0].url,
+        format!("https://sudact.ru/law/{STATIA_330}/")
+    );
+    assert_eq!(
+        out.files[0].resource_uri,
+        format!("sudact://act/law/{STATIA_330}")
+    );
+    assert!(out.files[0].court.is_none() && out.files[0].case_number.is_none());
+    // Идентификатор суда при section=law — отказ без запроса к сайту.
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].item, "T13cdsfA411P");
+    assert_eq!(out.failed[0].error.code, ErrorCode::InvalidArgument);
+    assert!(
+        fake.decision_refs()
+            .iter()
+            .all(|r| r.section == Section::Law),
+        "{:?}",
+        fake.decision_refs()
+    );
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.starts_with("text=operative к актам законодательства не применяется")),
+        "{:?}",
+        out.notes
+    );
+
+    let dir = PathBuf::from(out.dir.as_deref().unwrap());
+    let md = read(dir.join(&out.files[0].file));
+    assert!(md.contains("\ntext: full\n"), "{md}");
+    assert!(md.contains("2. Кредитор не вправе требовать уплаты неустойки"));
+    assert!(md.contains("## Навигация"));
+    let glava = read(dir.join(&out.files[1].file));
+    let toc = &glava[glava.find("## Оглавление").unwrap()..];
+    assert_eq!(
+        toc.lines()
+            .filter(|l| l.trim_start().starts_with("- "))
+            .count(),
+        90
+    );
+
+    // index.md: название акта на месте суда, ссылки экранированы.
+    let index = read(dir.join("index.md"));
+    assert!(
+        index.contains(
+            "| 1 | [acts/law\\_gk-rf-chast1\\_\\_razdel-iii\\_\\_podrazdel-1\\_1\\_\\_glava-23\\_\\_ss-2\\_3\\_\\_statia-330.md]\
+             (acts/law_gk-rf-chast1__razdel-iii__podrazdel-1_1__glava-23__ss-2_3__statia-330.md) \
+             | Статья 330 ГК РФ. Понятие неустойки. | — |"
+        ),
+        "{index}"
+    );
+    // index.csv: колонки прежние, суда нет.
+    let csv = read(dir.join("index.csv"));
+    assert!(csv.contains(
+        "\r\nacts/law_gk-rf-chast1__razdel-iii__podrazdel-1_1__glava-23.md;gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23;law;https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/;;;;;;"
+    ), "{csv}");
+    let readme = read(dir.join("README.md"));
+    assert!(
+        readme.contains("Акты законодательства (`law_<путь>.md`"),
+        "{readme}"
+    );
+    assert!(
+        readme.contains("- T13cdsfA411P — invalid_argument:"),
+        "{readme}"
+    );
+    for (name, text) in all_written(tmp.path()) {
+        for secret in ["law-txt", "секрет"] {
+            assert!(!text.contains(secret), "{secret} в {name}");
+        }
+    }
+    // Ответ: строка файла без «даты не извлечены».
+    let text = out.render();
+    assert!(
+        text.contains(
+            "2. acts/law_gk-rf-chast1__razdel-iii__podrazdel-1_1__glava-23.md — законодательство; "
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("даты не извлечены"), "{text}");
 }
 
 #[tokio::test]

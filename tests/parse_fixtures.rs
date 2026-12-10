@@ -1,11 +1,12 @@
-//! Разбор эталонных страниц sudact (`tests/fixtures/sudact/2026-12-01/`) и
-//! синтетических страниц для случаев, которых в эталонах нет (капча, блок
-//! «документы по делу», лента вместо выдачи, нарушенные инварианты).
+//! Разбор эталонных страниц sudact (`tests/fixtures/sudact/2026-12-01/`, раздел
+//! законодательства — `2026-12-10/`) и синтетических страниц для случаев,
+//! которых в эталонах нет (капча, блок «документы по делу», лента вместо
+//! выдачи, нарушенные инварианты).
 
 use chrono::NaiveDate;
 use sudact_mcp::domain::{
-    AjaxOutcome, Dicts, DocId, EntityKind, PARSER_VERSION, ResponseClass, SearchPage, SearchPath,
-    Section, TotalFound, UpstreamError,
+    AjaxOutcome, Decision, Dicts, DocId, EntityKind, PARSER_VERSION, ResponseClass, SearchPage,
+    SearchPath, Section, TotalFound, UpstreamError,
 };
 use sudact_mcp::parse::{self, text};
 use sudact_mcp::upstream::AjaxInterpreter;
@@ -17,6 +18,14 @@ const _SYNC: AjaxInterpreter = parse::interpret_sync;
 fn fixture(name: &str) -> String {
     let path = format!(
         "{}/tests/fixtures/sudact/2026-12-01/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn law_fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/sudact/2026-12-10/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
@@ -775,4 +784,432 @@ fn utf8_char_offsets() {
     assert_eq!(text::truncate_chars(t, 10), "№ 1 ёжик 😀");
     assert_eq!(text::byte_offset(t, 10), "№ 1 ёжик 😀".len());
     assert_eq!(text::char_offset(t, "№ 1 ёжик 😀".len()), 10);
+}
+
+// ---------- законодательство ----------
+
+const STATIA_330: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330";
+const GLAVA_23: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23";
+const POSTANOVLENIE_479: &str = "postanovlenie-pravitelstva-rf-ot-26032022-n-479";
+
+fn law_page(path: &str, file: &str) -> Decision {
+    let id = DocId::parse_law(path).unwrap();
+    parse::parse_decision(Section::Law, &id, &law_fixture(file)).expect("страница разбирается")
+}
+
+#[test]
+fn law_search_neustoika() {
+    let p = page(parse::interpret_ajax(
+        Section::Law,
+        1,
+        &law_fixture("doc_ajax_law_neustoika.json"),
+    ));
+    assert_eq!(p.cards.len(), 10);
+    assert_eq!(p.total, Some(TotalFound::exact(2504)));
+    assert!(p.has_next && !p.relaxed_fallback);
+    assert_eq!(p.class(), ResponseClass::Ok);
+
+    let c = &p.cards[0];
+    assert_eq!(c.doc_id.as_str(), STATIA_330);
+    assert_eq!(c.section, Section::Law);
+    assert_eq!(c.url, format!("https://sudact.ru/law/{STATIA_330}/"));
+    assert!(
+        c.sudact_title
+            .starts_with("\"Гражданский кодекс Российской Федерации (часть первая)\"")
+    );
+    assert_eq!(
+        c.law_part.as_deref(),
+        Some(
+            "Раздел III. Общая часть обязательственного права › Подраздел 1. Общие положения \
+             об обязательствах › Глава 23. Обеспечение исполнения обязательств › § 2. Неустойка \
+             › Статья 330. Понятие неустойки"
+        )
+    );
+    assert_eq!(c.snippet, "");
+
+    let c = &p.cards[1];
+    assert!(
+        c.snippet
+            .starts_with("Статья 521. Неустойка за недопоставку или просрочку поставки"),
+        "{}",
+        c.snippet
+    );
+    // Заголовок с <br> — одной строкой; место в акте пусто у акта целиком.
+    let c = &p.cards[4];
+    assert!(
+        c.sudact_title
+            .contains("N 326 (редакция от 30.12.2025) \"Об установлении")
+    );
+    assert_eq!(c.law_part, None);
+    // Ссылка с якорем ведёт на весь акт, место совпадения — глубже.
+    let c = &p.cards[9];
+    assert_eq!(
+        c.doc_id.as_str(),
+        "postanovlenie-pravleniia-pf-rf-ot-24082016-n"
+    );
+    assert!(
+        c.law_part
+            .as_deref()
+            .unwrap()
+            .starts_with("Приложение. Положение")
+    );
+
+    for c in &p.cards {
+        assert!(
+            !c.url.contains('?') && !c.url.contains("law-txt"),
+            "{}",
+            c.url
+        );
+        assert!(
+            !c.doc_id.as_str().contains("Jqlk9EXMNfm1"),
+            "bookmark_law_ — не путь"
+        );
+        assert_eq!(c.case_number, None);
+        assert_eq!((&c.court, &c.category, &c.dispute), (&None, &None, &None));
+        assert_eq!(c.title_date, None);
+        assert!(!c.snippet.contains('<'));
+    }
+}
+
+#[test]
+fn law_search_codes() {
+    let p = page(parse::interpret_ajax(
+        Section::Law,
+        1,
+        &law_fixture("doc_ajax_law_gk_rf.json"),
+    ));
+    assert_eq!(p.cards.len(), 10);
+    assert_eq!(p.total, Some(TotalFound::exact(26911)));
+    assert!(p.has_next);
+    let ids: Vec<&str> = p.cards.iter().map(|c| c.doc_id.as_str()).collect();
+    assert_eq!(
+        ids[..5],
+        [
+            "gk-rf-chast1",
+            "gk-rf-chast2",
+            "gk-rf-chast3",
+            "gk-rf-chast4",
+            "koap/razdel-ii/glava-5"
+        ]
+    );
+    assert_eq!(ids[6], "nk-rf-chast1/razdel-vi/glava-16/statia-126.2_2");
+    assert_eq!(p.cards[0].url, "https://sudact.ru/law/gk-rf-chast1/");
+    // Кодекс целиком: `<p></p>` в subtitle и пустой фрагмент.
+    assert_eq!(
+        (p.cards[0].law_part.as_deref(), p.cards[0].snippet.as_str()),
+        (None, "")
+    );
+    assert_eq!(
+        p.cards[4].law_part.as_deref(),
+        Some(
+            "Раздел II. Особенная часть › Глава 5. Административные правонарушения, \
+             посягающие на права граждан"
+        )
+    );
+    assert!(
+        p.cards[9].snippet.starts_with("на землю граждан"),
+        "{}",
+        p.cards[9].snippet
+    );
+    for c in &p.cards {
+        assert!(!c.url.contains('?'), "{}", c.url);
+        assert_eq!(c.case_number, None);
+    }
+}
+
+#[test]
+fn law_search_empty() {
+    let p = page(parse::interpret_ajax(
+        Section::Law,
+        1,
+        &law_fixture("doc_ajax_law_empty.json"),
+    ));
+    assert!(p.cards.is_empty() && !p.has_next && !p.relaxed_fallback);
+    assert_eq!(p.total, Some(TotalFound::ZERO));
+    assert_eq!(p.class(), ResponseClass::Empty);
+}
+
+#[test]
+fn law_article_page() {
+    let d = law_page(STATIA_330, "law_statia-330.html");
+    assert_eq!(d.section, Section::Law);
+    assert_eq!(d.doc_id.as_str(), STATIA_330);
+    assert_eq!(d.url, format!("https://sudact.ru/law/{STATIA_330}/"));
+    assert_eq!(d.sudact_title, "Статья 330 ГК РФ. Понятие неустойки.");
+    assert_eq!(
+        d.text,
+        "1. Неустойкой (штрафом, пеней) признается определенная законом или договором денежная \
+         сумма, которую должник обязан уплатить кредитору в случае неисполнения или ненадлежащего \
+         исполнения обязательства, в частности в случае просрочки исполнения. По требованию об \
+         уплате неустойки кредитор не обязан доказывать причинение ему убытков.\n\
+         2. Кредитор не вправе требовать уплаты неустойки, если должник не несет ответственности \
+         за неисполнение или ненадлежащее исполнение обязательства."
+    );
+    // Реквизиты судебного акта у закона не ищутся.
+    assert_eq!(d.header, Default::default());
+    assert_eq!(d.parts, Default::default());
+    assert_eq!((d.court.as_ref(), d.category.as_ref()), (None, None));
+    assert!(d.related.is_empty() && d.links == Default::default());
+    assert_eq!(d.parser_version, PARSER_VERSION);
+
+    let nav = d.law.expect("навигация");
+    let crumbs: Vec<&str> = nav.breadcrumbs.iter().map(|l| l.doc_id.as_str()).collect();
+    assert_eq!(
+        crumbs,
+        [
+            "gk-rf-chast1",
+            "gk-rf-chast1/razdel-iii",
+            "gk-rf-chast1/razdel-iii/podrazdel-1_1",
+            GLAVA_23,
+            "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3",
+        ]
+    );
+    assert!(
+        nav.breadcrumbs[0]
+            .title
+            .starts_with("Гражданский кодекс Российской Федерации (часть первая)")
+    );
+    assert_eq!(nav.breadcrumbs[4].title, "§ 2. Неустойка");
+    assert_eq!(
+        nav.breadcrumbs[0].url,
+        "https://sudact.ru/law/gk-rf-chast1/"
+    );
+    let prev = nav.prev.expect("предыдущая статья");
+    assert_eq!(
+        prev.doc_id.as_str(),
+        "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-1_3/statia-329"
+    );
+    assert_eq!(
+        prev.title,
+        "Статья 329. Способы обеспечения исполнения обязательств"
+    );
+    let next = nav.next.expect("следующая статья");
+    assert_eq!(next.title, "Статья 331. Форма соглашения о неустойке");
+    assert_eq!(nav.practice_article.as_deref(), Some("330 ГК РФ"));
+    assert!(nav.contents.is_empty());
+    assert_eq!(nav.contents_total, 0);
+}
+
+#[test]
+fn law_chapter_page() {
+    let d = law_page(GLAVA_23, "law_glava-23.html");
+    assert_eq!(
+        d.sudact_title,
+        "Глава 23. Обеспечение исполнения обязательств"
+    );
+    assert_eq!(d.text, "Глава 23. ОБЕСПЕЧЕНИЕ ИСПОЛНЕНИЯ ОБЯЗАТЕЛЬСТВ");
+    let nav = d.law.unwrap();
+    assert_eq!(nav.breadcrumbs.len(), 3);
+    assert_eq!(
+        (nav.prev, nav.next, nav.practice_article),
+        (None, None, None)
+    );
+    assert_eq!(nav.contents.len(), 90);
+    assert_eq!(nav.contents_total, 90);
+    let first = &nav.contents[0];
+    assert_eq!(first.link.doc_id.as_str(), format!("{GLAVA_23}/ss-1_3"));
+    assert_eq!(first.link.title, "§ 1. Общие положения");
+    assert_eq!(
+        first.link.url,
+        format!("https://sudact.ru/law/{GLAVA_23}/ss-1_3/")
+    );
+    assert_eq!((first.level, first.has_children), (1, true));
+    let art = &nav.contents[1];
+    assert_eq!(
+        art.link.title,
+        "Статья 329. Способы обеспечения исполнения обязательств"
+    );
+    assert_eq!((art.level, art.has_children), (2, false));
+    let last = nav.contents.last().unwrap();
+    assert_eq!(
+        last.link.doc_id.as_str(),
+        format!("{GLAVA_23}/ss-8/statia-381.2")
+    );
+    let count = |level| nav.contents.iter().filter(|e| e.level == level).count();
+    assert_eq!((count(1), count(2), count(3)), (8, 33, 49));
+    assert_eq!(nav.contents.iter().filter(|e| e.has_children).count(), 10);
+    // Пункт оглавления лежит под главой; меню-гармошка в оглавление не попадает.
+    assert!(
+        nav.contents
+            .iter()
+            .all(|e| e.link.doc_id.as_str().starts_with(&format!("{GLAVA_23}/")))
+    );
+}
+
+#[test]
+fn law_part_page() {
+    let path = "gk-rf-chast1/razdel-iii";
+    let d = law_page(path, "law_razdel-iii.html");
+    assert_eq!(
+        d.sudact_title,
+        "Раздел III. Общая часть обязательственного права"
+    );
+    assert_eq!(d.text, "Раздел III. ОБЩАЯ ЧАСТЬ ОБЯЗАТЕЛЬСТВЕННОГО ПРАВА");
+    let nav = d.law.unwrap();
+    assert_eq!(nav.breadcrumbs.len(), 1);
+    assert_eq!(nav.contents.len(), 226);
+    assert_eq!(nav.contents[0].level, 1);
+    assert_eq!(nav.contents.iter().map(|e| e.level).max(), Some(5));
+}
+
+#[test]
+fn law_code_page() {
+    let d = law_page("gk-rf-chast1", "law_gk-rf-chast1.html");
+    assert!(d.sudact_title.starts_with(
+        "Гражданский кодекс Российской Федерации (часть первая) от 30.11.1994 N 51-ФЗ"
+    ));
+    assert_eq!(
+        d.text,
+        "ГРАЖДАНСКИЙ КОДЕКС РОССИЙСКОЙ ФЕДЕРАЦИИ\nЧАСТЬ ПЕРВАЯ\nПринят\nГосударственной Думой\n\
+         21 октября 1994 года"
+    );
+    assert_eq!(d.header, Default::default());
+    let nav = d.law.unwrap();
+    assert!(nav.breadcrumbs.is_empty());
+    assert_eq!(nav.practice_article, None);
+    assert_eq!(nav.contents.len(), 688);
+    assert_eq!(nav.contents_total, 688);
+    assert_eq!(nav.contents[0].link.title, "Раздел I. Общие положения");
+    assert_eq!(
+        (nav.contents[0].level, nav.contents[0].has_children),
+        (1, true)
+    );
+    let count = |level| nav.contents.iter().filter(|e| e.level == level).count();
+    assert_eq!(
+        (1..=6).map(count).collect::<Vec<_>>(),
+        [3, 16, 116, 258, 146, 149]
+    );
+    assert_eq!(nav.contents.iter().filter(|e| e.has_children).count(), 92);
+}
+
+#[test]
+fn law_act_without_structure() {
+    let d = law_page(POSTANOVLENIE_479, "law_postanovlenie-479.html");
+    assert!(
+        d.sudact_title
+            .starts_with("Постановление Правительства РФ от 26.03.2022 N 479")
+    );
+    assert!(
+        d.text.starts_with(
+            "ПРАВИТЕЛЬСТВО РОССИЙСКОЙ ФЕДЕРАЦИИ\nПОСТАНОВЛЕНИЕ\nот 26 марта 2022 г. N 479\nОБ УСТАНОВЛЕНИИ\n"
+        ),
+        "{}",
+        &d.text[..200]
+    );
+    assert!(
+        d.text
+            .contains("Правительство Российской Федерации постановляет:")
+    );
+    assert!(
+        d.text
+            .ends_with("Председатель Правительства\nРоссийской Федерации\nМ.МИШУСТИН")
+    );
+    // Реквизиты судебного акта («ПОСТАНОВЛЕНИЕ», дата) не извлекаются.
+    assert_eq!(d.header, Default::default());
+    assert_eq!(d.parts, Default::default());
+    let nav = d.law.unwrap();
+    assert!(nav.contents.is_empty() && nav.breadcrumbs.is_empty());
+    assert_eq!((nav.prev, nav.next), (None, None));
+}
+
+#[test]
+fn law_pages_keep_chrome_out_of_text() {
+    for (path, file) in [
+        (STATIA_330, "law_statia-330.html"),
+        (GLAVA_23, "law_glava-23.html"),
+        ("gk-rf-chast1/razdel-iii", "law_razdel-iii.html"),
+        ("gk-rf-chast1", "law_gk-rf-chast1.html"),
+        (POSTANOVLENIE_479, "law_postanovlenie-479.html"),
+    ] {
+        let html = law_fixture(file);
+        assert!(!parse::is_captcha_page(&html), "{file}");
+        let d = law_page(path, file);
+        for junk in [
+            "Судебная практика",
+            "Решение №",
+            "КонсультантПлюс",
+            "Документ действующий",
+            "Прямая ссылка",
+            "Добавить избранное",
+            "AdFox",
+            "yaContextCb",
+            "Статья 453.",
+        ] {
+            assert!(!d.text.contains(junk), "{file}: {junk}");
+        }
+        assert!(!d.text.contains("\n\n"), "{file}: пустые строки от <pre>");
+    }
+}
+
+#[test]
+fn law_page_identity() {
+    // Страница главы под путём статьи: сайт переадресовал на предка — чужая страница.
+    let id = DocId::parse_law(STATIA_330).unwrap();
+    let e =
+        parse::parse_decision(Section::Law, &id, &law_fixture("law_glava-23.html")).unwrap_err();
+    assert!(e.foreign, "{e}");
+    // Страница закона под разделом суда — ошибка разбора, не чужой узел.
+    let regular = DocId::parse("T13cdsfA411P").unwrap();
+    let e = parse::parse_decision(
+        Section::Regular,
+        &regular,
+        &law_fixture("law_statia-330.html"),
+    )
+    .unwrap_err();
+    assert!(!e.foreign, "{e}");
+    // Акт суда под путём закона — тоже.
+    let e = parse::parse_decision(Section::Law, &id, &fixture("regular_doc_T13cdsfA411P.html"))
+        .unwrap_err();
+    assert!(!e.foreign, "{e}");
+    let mismatch: UpstreamError = e.into();
+    assert!(matches!(mismatch, UpstreamError::Mismatch { .. }));
+}
+
+/// «9 ААС» в фильтре суда: сайт отвечает HTTP 200 без статуса, с «Документы не
+/// найдены» и сообщением формы «Произошла ошибка: Вы выбрали несуществующий суд».
+/// Это отказ по вводу, а не пустая выдача и не сбой вёрстки.
+#[test]
+fn doc_ajax_court_rejected_is_rejected() {
+    let body = law_fixture("doc_ajax_arbitral_court_rejected.json");
+    match parse::interpret_ajax(Section::Arbitral, 1, &body) {
+        AjaxOutcome::Rejected(msg) => assert_eq!(msg, "Вы выбрали несуществующий суд"),
+        other => panic!("ожидался отказ сайта, получено {other:?}"),
+    }
+}
+
+/// Пустая выдача повторяет слова запроса в `div.prompting3`. Запрос со словами
+/// «произошла ошибка» (и с опечаткой «ошибкаа»), ничего не нашедший, — пустая
+/// выдача, а не отказ сайта: сообщение формы начинает блок, а не стоит внутри него.
+#[test]
+fn empty_search_echoing_error_phrase_is_empty() {
+    let base = law_fixture("doc_ajax_law_empty.json");
+    let needle = r#"<span class=\"alert\">qzxjvkwqpl</span>"#;
+    assert!(base.contains(needle), "шаблон эталона изменился");
+    for echoed in ["произошла ошибка", "Произошла ошибкаа"] {
+        let body = base.replace(
+            needle,
+            &format!(r#"{echoed} <span class=\"alert\">qzxjvkwqpl</span>"#),
+        );
+        for section in [Section::Law, Section::Regular, Section::Arbitral] {
+            let p = page(parse::interpret_ajax(section, 1, &body));
+            assert!(p.cards.is_empty() && !p.has_next, "{section:?} {echoed}");
+            assert_eq!(p.total, Some(TotalFound::ZERO), "{section:?} {echoed}");
+            assert_eq!(p.class(), ResponseClass::Empty, "{section:?} {echoed}");
+        }
+    }
+}
+
+/// Автодополнение судов — тот же JSON-массив строк, что у статей и судей.
+#[test]
+fn autocomplete_court_fixtures() {
+    assert_eq!(
+        parse::parse_autocomplete(&law_fixture("autocomplete_arbitral_court_9aas.json")).unwrap(),
+        vec!["9 ААС (Девятый арбитражный апелляционный суд)".to_string()]
+    );
+    assert_eq!(
+        parse::parse_autocomplete(&law_fixture("autocomplete_arbitral_court_17aas_words.json"))
+            .unwrap()
+            .len(),
+        2
+    );
 }

@@ -6,12 +6,13 @@ use anyhow::{Context, ensure};
 use url::Url;
 use url::form_urlencoded::Serializer;
 
+use crate::domain::ids::doc_url_at;
 use crate::domain::{DocRef, EntityRef, Section};
 
 /// Страница сайта, которую можно запросить как HTML.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageTarget {
-    /// Страница акта `/раздел/doc/<id>/`.
+    /// Страница акта `/раздел/doc/<id>/`, у законодательства — `/law/<путь>/`.
     Doc(DocRef),
     /// Список актов судьи `/раздел/judge/<id>/`, страница с 1.
     /// Сегмент адреса задаёт вариант, а не `judge.kind`.
@@ -29,6 +30,9 @@ pub enum AutocompleteKind {
     Article,
     /// Фамилия судьи: `/autocomplete/<раздел>/judge/`.
     Judge,
+    /// Название суда: `/autocomplete/<раздел>/court/`. Фильтр суда сайт принимает
+    /// только в этом виде («9 ААС (Девятый арбитражный апелляционный суд)»).
+    Court,
 }
 
 impl AutocompleteKind {
@@ -36,6 +40,7 @@ impl AutocompleteKind {
         match self {
             AutocompleteKind::Article => "lawchunkinfo",
             AutocompleteKind::Judge => "judge",
+            AutocompleteKind::Court => "court",
         }
     }
 }
@@ -162,11 +167,7 @@ impl Endpoints {
             PageTarget::Doc(doc) => (
                 RequestKind::Doc,
                 doc.section,
-                format!(
-                    "{base}/{}/doc/{}/",
-                    doc.section.as_str(),
-                    doc.doc_id.as_str()
-                ),
+                doc_url_at(base, doc.section, &doc.doc_id),
             ),
             PageTarget::Judge { judge, page } => {
                 let path = format!(
@@ -319,6 +320,22 @@ mod tests {
                 "https://sudact.ru/arbitral/doc/Xvp5mILFKRHb/".to_string()
             )
         );
+        // Законодательство: путь с одной косой в конце, без `/doc/`.
+        for path in [
+            "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330",
+            "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-3_2/1_3/statia-334.1",
+        ] {
+            let law = DocRef::new(Section::Law, DocId::parse_law(path).unwrap());
+            let local = Endpoints::new("http://127.0.0.1:8080").unwrap();
+            assert_eq!(
+                local.page(&PageTarget::Doc(law)),
+                (
+                    RequestKind::Doc,
+                    Section::Law,
+                    format!("http://127.0.0.1:8080/law/{path}/")
+                )
+            );
+        }
         let judge = entity(EntityKind::Judge, "JrU1fRRNMwrt");
         let first = PageTarget::Judge {
             judge: judge.clone(),
@@ -363,6 +380,10 @@ mod tests {
             ep().autocomplete(Section::Regular, AutocompleteKind::Judge, "Иванов", &extra),
             "https://sudact.ru/autocomplete/regular/judge/?term=%D0%98%D0%B2%D0%B0%D0%BD%D0%BE%D0%B2\
              &regular-area=1011&regular-court=%D0%A1%D1%83%D0%B4+%26+%D0%9A%D0%BE"
+        );
+        assert_eq!(
+            ep().autocomplete(Section::Arbitral, AutocompleteKind::Court, "9 ААС", &[]),
+            "https://sudact.ru/autocomplete/arbitral/court/?term=9+%D0%90%D0%90%D0%A1"
         );
     }
 

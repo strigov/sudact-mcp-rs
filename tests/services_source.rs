@@ -1,7 +1,8 @@
 //! `SudactSource` против подставного HTTP-сервера на 127.0.0.1: кэш страниц
 //! выдачи в памяти, кэш актов в SQLite с разбором текущей версией, капча,
 //! справочник судов, автодополнение. Разбор — настоящий (`parse`), ответы —
-//! эталонные страницы `tests/fixtures/sudact/2026-12-01/`.
+//! эталонные страницы `tests/fixtures/sudact/2026-12-01/` (законодательство —
+//! `2026-12-10/`).
 
 mod services_common;
 
@@ -30,6 +31,7 @@ struct Reply {
     status: u16,
     body: String,
     content_type: &'static str,
+    location: Option<String>,
 }
 
 impl Reply {
@@ -38,6 +40,7 @@ impl Reply {
             status: 200,
             body,
             content_type: "application/json",
+            location: None,
         }
     }
     fn html(body: String) -> Reply {
@@ -45,6 +48,7 @@ impl Reply {
             status: 200,
             body,
             content_type: "text/html; charset=utf-8",
+            location: None,
         }
     }
     fn not_found() -> Reply {
@@ -52,6 +56,14 @@ impl Reply {
             status: 404,
             body: "<html><body>нет</body></html>".into(),
             content_type: "text/html; charset=utf-8",
+            location: None,
+        }
+    }
+    fn redirect(to: String) -> Reply {
+        Reply {
+            status: 302,
+            location: Some(to),
+            ..Reply::not_found()
         }
     }
 }
@@ -82,6 +94,10 @@ impl Mock {
                     header::CONTENT_TYPE,
                     HeaderValue::from_static(r.content_type),
                 );
+                if let Some(to) = r.location {
+                    resp.headers_mut()
+                        .insert(header::LOCATION, HeaderValue::from_str(&to).unwrap());
+                }
                 resp
             }
         });
@@ -208,6 +224,7 @@ async fn errors_are_not_cached() {
                 status: 503,
                 body: "ошибка".into(),
                 content_type: "text/html",
+                location: None,
             }
         } else {
             site(path)
@@ -293,6 +310,81 @@ async fn cached_html_is_reparsed_with_current_parser() {
     assert!(src.decision_cached(&doc()).await.is_some());
 }
 
+fn law_html(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/sudact/2026-12-10/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(path).unwrap()
+}
+
+const STATIA_330: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330";
+const MISSING: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/statia-999";
+
+fn law(path: &str) -> DocRef {
+    DocRef::new(Section::Law, DocId::parse_law(path).unwrap())
+}
+
+#[tokio::test]
+async fn law_pages_are_cached_and_foreign_page_is_not_found() {
+    let mock = Mock::start(|path| {
+        if path == format!("/law/{STATIA_330}/") {
+            Reply::html(law_html("law_statia-330.html"))
+        } else if path == format!("/law/{MISSING}/") {
+            // Страница главы под чужим путём: канонический адрес — глава.
+            Reply::html(law_html("law_glava-23.html"))
+        } else {
+            Reply::not_found()
+        }
+    })
+    .await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    let statia_path = format!("/law/{STATIA_330}/");
+    let d = src
+        .decision(&law(STATIA_330), Priority::Interactive)
+        .await
+        .unwrap();
+    assert_eq!(d.section, Section::Law);
+    assert_eq!(
+        d.law.unwrap().practice_article.as_deref(),
+        Some("330 ГК РФ")
+    );
+    src.decision(&law(STATIA_330), Priority::Interactive)
+        .await
+        .unwrap();
+    assert_eq!(mock.count(&statia_path), 1, "второе чтение — из кэша");
+
+    // Чужая страница — «не найдено»: без сбоя выключателя и без записи в кэш.
+    for _ in 0..3 {
+        let e = src
+            .decision(&law(MISSING), Priority::Interactive)
+            .await
+            .unwrap_err();
+        assert_eq!(e, UpstreamError::NotFound);
+    }
+    assert_eq!(src.client().status().breaker.consecutive_failures, 0);
+    assert!(store.get_document(&law(MISSING)).await.unwrap().is_none());
+
+    // В кэше под путём статьи чужая страница — промах кэша, страница перечитывается.
+    store
+        .put_document(
+            &law(STATIA_330),
+            &law_html("law_glava-23.html"),
+            PARSER_VERSION,
+        )
+        .await
+        .unwrap();
+    assert!(src.decision_cached(&law(STATIA_330)).await.is_none());
+    let d = src
+        .decision(&law(STATIA_330), Priority::Interactive)
+        .await
+        .unwrap();
+    assert_eq!(d.doc_id.as_str(), STATIA_330);
+    assert_eq!(mock.count(&statia_path), 2);
+    assert!(src.decision_cached(&law(STATIA_330)).await.is_some());
+}
+
 const CAPTCHA: &str = "<html><head><title>Проверка</title></head><body>\
     <form action=\"/defence/check_captcha/\" method=\"post\">\
     <img src=\"/captcha/image.png\"><p>Введите код с картинки</p>\
@@ -322,6 +414,38 @@ async fn captcha_on_document_page_blocks() {
     }
     // Капча не сохранена в кэш, выключатель разомкнут: следующий вызов — без сайта.
     assert!(store.get_document(&doc()).await.unwrap().is_none());
+    let before = mock.total();
+    let e = src
+        .decision(&doc(), Priority::Interactive)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, UpstreamError::Blocked { .. }), "{e:?}");
+    assert_eq!(mock.total(), before);
+}
+
+/// Страница законодательства, переадресованная на капчу, — блокировка, как у
+/// судов, а не «пути нет».
+#[tokio::test]
+async fn captcha_redirect_on_law_page_blocks() {
+    let mock = Mock::start(|path| {
+        if path.starts_with("/law/") {
+            Reply::redirect(format!("/defence/check_captcha/?next={path}"))
+        } else if path == "/defence/check_captcha/" {
+            Reply::html(CAPTCHA.to_string())
+        } else {
+            site(path)
+        }
+    })
+    .await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    let e = src
+        .decision(&law(STATIA_330), Priority::Interactive)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, UpstreamError::Blocked { .. }), "{e:?}");
+    assert_eq!(mock.count("/defence/check_captcha/"), 1);
+    // Выключатель разомкнут: следующий вызов — без сайта.
     let before = mock.total();
     let e = src
         .decision(&doc(), Priority::Interactive)

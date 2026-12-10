@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{DocId, Header, PageLinks, RelatedDoc, Section};
+use crate::domain::{DocId, Header, LawNav, PageLinks, RelatedDoc, Section};
 
 /// Режим чтения акта.
 ///
@@ -106,6 +106,9 @@ pub struct DecisionOutput {
     pub related: Vec<RelatedDoc>,
     /// Страницы суда, судей и участников.
     pub links: PageLinks,
+    /// Навигация страницы законодательства (только `section = law`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub law: Option<LawNav>,
     /// Акт взят из кэша без обращения к сайту.
     pub from_cache: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

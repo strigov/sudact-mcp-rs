@@ -597,10 +597,546 @@ async fn foreign_links_are_rejected() {
     for bad in [
         "https://evil.example/regular/doc/T13cdsfA411P/",
         "https://sudact.ru/regular/judge/JrU1fRRNMwrt/",
-        "abc",
+        // Строчное слово — возможный путь законодательства (`koap`); номер дела
+        // и прописные буквы — нет.
+        "ABC",
+        "2-12729/2025",
     ] {
         let e = svc.get_decision(input(bad), token()).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidArgument, "{bad}");
     }
     assert!(fake.decision_refs().is_empty());
+}
+
+// ---------- законодательство ----------
+
+fn law_fake() -> std::sync::Arc<FakeUpstream> {
+    let fake = FakeUpstream::empty();
+    fake.with_decision(law_decision(STATIA_330, "law_statia-330.html"));
+    fake.with_decision(law_decision(GLAVA_23, "law_glava-23.html"));
+    fake.with_decision(law_decision(GK_RF, "law_gk-rf-chast1.html"));
+    fake
+}
+
+/// Статья закона по ссылке, по голому пути и по пути с section=law: текст с
+/// начала (view=full), навигация, без реквизитов судов.
+#[tokio::test]
+async fn law_article_by_link_or_path() {
+    let fake = law_fake();
+    let svc = services(&fake, Profile::None);
+    for (url_or_id, section) in [
+        (
+            format!("https://sudact.ru/law/{STATIA_330}/?law-txt=неустойка"),
+            None,
+        ),
+        (STATIA_330.to_string(), None),
+        (STATIA_330.to_string(), Some(Section::Law)),
+        (format!("law/{STATIA_330}/"), None),
+    ] {
+        let out = svc
+            .get_decision(
+                DecisionInput {
+                    url_or_id: url_or_id.clone(),
+                    section,
+                    ..Default::default()
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.section, Section::Law, "{url_or_id}");
+        assert_eq!(out.doc_id.as_str(), STATIA_330);
+        assert_eq!(out.url, format!("https://sudact.ru/law/{STATIA_330}/"));
+        assert_eq!(out.view, View::Full);
+        assert_eq!(out.char_count, 478);
+        assert!(
+            out.text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("1. Неустойкой") && t.chars().count() == 478)
+        );
+        assert!(out.notes.is_empty(), "{url_or_id}: {:?}", out.notes);
+        assert!(out.related.is_empty() && out.header == Default::default());
+        let nav = out.law.as_ref().expect("навигация");
+        assert_eq!(nav.breadcrumbs.len(), 5);
+        assert_eq!(nav.practice_article.as_deref(), Some("330 ГК РФ"));
+        assert!(nav.contents.is_empty() && nav.contents_total == 0);
+    }
+    let refs: Vec<Section> = fake.decision_refs().iter().map(|r| r.section).collect();
+    assert_eq!(refs, vec![Section::Law; 4]);
+
+    let out = svc.get_decision(input(STATIA_330), token()).await.unwrap();
+    let text = out.render();
+    for want in [
+        "Статья 330 ГК РФ. Понятие неустойки.\nЗаконодательство (law) — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330/\n",
+        "Акт: Гражданский кодекс Российской Федерации (часть первая) от 30.11.1994 N 51-ФЗ (ред. от 10.06.2026, с изм. от 22.10.2026) — https://sudact.ru/law/gk-rf-chast1/",
+        "Путь: Раздел III. Общая часть обязательственного права › Подраздел 1. Общие положения об обязательствах › Глава 23. Обеспечение исполнения обязательств › § 2. Неустойка\n",
+        "← Назад: Статья 329. Способы обеспечения исполнения обязательств — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-1_3/statia-329/",
+        "→ Вперёд: Статья 331. Форма соглашения о неустойке — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-331/",
+        "Судебная практика по статье: sudact_search article = \"330 ГК РФ\"",
+        "Текст (полный текст; символы 0–478 из 478):\n1. Неустойкой",
+    ] {
+        assert!(text.contains(want), "нет «{want}»:\n{text}");
+    }
+    assert!(!text.contains("Реквизиты из шапки"), "{text}");
+    assert!(!text.contains("doc_id:"), "{text}");
+    // Весь текст в ответе: ссылки на ресурс нет.
+    assert!(out.resource_links().is_empty());
+}
+
+/// section=law с идентификатором суда — ошибка без обращения к сайту; путь с
+/// чужим section — раздел из ссылки с примечанием.
+#[tokio::test]
+async fn law_section_needs_a_path() {
+    let fake = law_fake();
+    let svc = services(&fake, Profile::None);
+    let e = svc
+        .get_decision(
+            DecisionInput {
+                section: Some(Section::Law),
+                ..input("T13cdsfA411P")
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    assert!(e.message.starts_with("url_or_id: "), "{}", e.message);
+    assert!(
+        e.action
+            .as_deref()
+            .is_some_and(|a| a.contains("https://sudact.ru/law/")),
+        "{e:?}"
+    );
+    assert!(fake.decision_refs().is_empty());
+
+    let out = svc
+        .get_decision(
+            DecisionInput {
+                section: Some(Section::Regular),
+                ..input(STATIA_330)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.section, Section::Law);
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("не совпадает с разделом из ссылки (law)")),
+        "{:?}",
+        out.notes
+    );
+}
+
+/// У закона нет шапки и резолютива: head и operative дают полный текст с
+/// примечанием (с начала или с offset); offset и max_chars действуют; find —
+/// по тексту.
+#[tokio::test]
+async fn law_views_offset_and_find() {
+    let fake = law_fake();
+    let svc = services(&fake, Profile::None);
+    for view in [View::Operative, View::Head] {
+        let out = svc
+            .get_decision(
+                DecisionInput {
+                    view: Some(view),
+                    ..input(STATIA_330)
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.view, View::Full);
+        assert_eq!(out.text.as_deref().map(|t| t.chars().count()), Some(478));
+        assert_eq!(
+            out.notes,
+            vec![
+                "у текста закона нет шапки и резолютивной части: показан текст с начала (view=full)."
+                    .to_string()
+            ]
+        );
+        // С offset текст не с начала: примечание называет offset.
+        let out = svc
+            .get_decision(
+                DecisionInput {
+                    view: Some(view),
+                    offset: Some(10),
+                    ..input(STATIA_330)
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((out.view, out.offset), (View::Full, 10));
+        assert_eq!(
+            out.notes,
+            vec![
+                "у текста закона нет шапки и резолютивной части: показан текст (view=full) с offset = 10."
+                    .to_string()
+            ]
+        );
+    }
+
+    let out = svc
+        .get_decision(
+            DecisionInput {
+                offset: Some(100),
+                max_chars: Some(50),
+                ..input(STATIA_330)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (out.view, out.offset, out.next_offset),
+        (View::Full, 100, Some(150))
+    );
+    assert_eq!(out.text.as_deref().map(|t| t.chars().count()), Some(50));
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    assert!(!out.resource_links().is_empty());
+
+    let out = svc
+        .get_decision(
+            DecisionInput {
+                find: Some("убытков".into()),
+                view: Some(View::Operative),
+                ..input(STATIA_330)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(out.text.is_none());
+    assert_eq!(out.fragments.len(), 1);
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    // Навигация остаётся.
+    assert_eq!(out.law.as_ref().unwrap().breadcrumbs.len(), 5);
+}
+
+/// Оглавление: только с начала текста и без find; длинное — без статей, затем
+/// без глубоких уровней, с примечанием и ссылкой на ресурс.
+#[tokio::test]
+async fn law_contents_are_trimmed() {
+    let fake = law_fake();
+    let svc = services(&fake, Profile::None);
+    let out = svc.get_decision(input(GLAVA_23), token()).await.unwrap();
+    let nav = out.law.as_ref().unwrap();
+    assert_eq!(nav.contents_total, 90);
+    // 90 пунктов и ~12 500 знаков: статьи убраны, параграфы остались.
+    assert_eq!(nav.contents.len(), 10);
+    assert!(nav.contents.iter().all(|e| e.has_children));
+    assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+    // Глава сама — глава: совет открыть пункт оглавления, а не «главу или раздел».
+    assert_eq!(
+        out.notes[0],
+        format!(
+            "оглавление сокращено: показано 10 из 90 пунктов, без пунктов без вложений (статей); \
+             откройте пункт оглавления по ссылке, чтобы увидеть вложенные. Полное оглавление — в \
+             ресурсе sudact://act/law/{GLAVA_23}."
+        )
+    );
+    let text = out.render();
+    assert!(text.contains("Оглавление (10 из 90):\n  - § 1. Общие положения — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-1_3/\n"), "{text}");
+    assert!(
+        text.contains("\n    - 1. Общие положения о залоге — "),
+        "{text}"
+    );
+    // Весь текст главы в ответе, но оглавление урезано: ссылка на ресурс есть.
+    assert_eq!(out.next_offset, None);
+    let links = out.resource_links();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].uri, format!("sudact://act/law/{GLAVA_23}"));
+
+    // Кодекс: 688 пунктов, структурных 92 — остаются верхние уровни.
+    let out = svc.get_decision(input(GK_RF), token()).await.unwrap();
+    let nav = out.law.as_ref().unwrap();
+    assert_eq!(nav.contents_total, 688);
+    assert!(!nav.contents.is_empty() && nav.contents.len() <= 120);
+    let chars: usize = nav
+        .contents
+        .iter()
+        .map(|e| e.link.title.chars().count() + e.link.url.chars().count())
+        .sum();
+    assert!(chars <= 8000, "{chars}");
+    assert!(nav.contents.iter().all(|e| e.has_children));
+    // Среди листьев кодекса не только статьи.
+    assert_eq!(
+        out.notes,
+        vec![format!(
+            "оглавление сокращено: показано {} из 688 пунктов, без пунктов без вложений (статей \
+             и т. п.), до уровня 4; откройте пункт по ссылке, чтобы увидеть вложенные. Полное \
+             оглавление — в ресурсе sudact://act/law/gk-rf-chast1.",
+            nav.contents.len()
+        )]
+    );
+
+    // С offset оглавления нет; число пунктов остаётся.
+    let out = svc
+        .get_decision(
+            DecisionInput {
+                offset: Some(1),
+                ..input(GLAVA_23)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let nav = out.law.as_ref().unwrap();
+    assert!(nav.contents.is_empty());
+    assert_eq!(nav.contents_total, 90);
+    assert!(
+        !out.notes.iter().any(|n| n.contains("оглавление")),
+        "{:?}",
+        out.notes
+    );
+}
+
+/// find на главе и кодексе: их собственный текст — заголовок или вводные
+/// строки, поэтому find ищет и в заголовках оглавления; совпавшие пункты —
+/// в ответе, а не «совпадений нет».
+#[tokio::test]
+async fn law_find_searches_contents_titles() {
+    let fake = law_fake();
+    let svc = services(&fake, Profile::None);
+    let find = |id: &str, f: &str| DecisionInput {
+        find: Some(f.into()),
+        ..input(id)
+    };
+    let explain = "find ищет в собственном тексте узла (у главы и раздела это заголовок, у кодекса — вводные строки) и в заголовках оглавления; тексты статей — на их страницах.";
+
+    let out = svc
+        .get_decision(find(GLAVA_23, "залог"), token())
+        .await
+        .unwrap();
+    assert!(out.fragments.is_empty() && out.text.is_none());
+    let nav = out.law.as_ref().unwrap();
+    assert_eq!(nav.contents_total, 90);
+    let titles: Vec<&str> = nav.contents.iter().map(|e| e.link.title.as_str()).collect();
+    assert!(titles.contains(&"§ 3. Залог"), "{titles:?}");
+    assert!(titles.contains(&"Статья 334. Понятие залога"), "{titles:?}");
+    assert!(
+        titles.iter().all(|t| t.to_lowercase().contains("залог")),
+        "{titles:?}"
+    );
+    assert_eq!(
+        out.notes,
+        vec![
+            format!("совпадения в оглавлении: {}.", titles.len()),
+            explain.to_string()
+        ]
+    );
+    let text = out.render();
+    assert!(
+        text.contains(&format!("Оглавление ({} из 90):", titles.len())),
+        "{text}"
+    );
+    assert!(!text.contains("совпадений с find нет"), "{text}");
+
+    // Кодекс: «неустойк» — в заголовках статей и параграфа.
+    let out = svc
+        .get_decision(find(GK_RF, "неустойк"), token())
+        .await
+        .unwrap();
+    let nav = out.law.as_ref().unwrap();
+    assert_eq!(nav.contents_total, 688);
+    let titles: Vec<&str> = nav.contents.iter().map(|e| e.link.title.as_str()).collect();
+    assert!(titles.contains(&"§ 2. Неустойка"), "{titles:?}");
+    assert!(
+        titles.contains(&"Статья 330. Понятие неустойки"),
+        "{titles:?}"
+    );
+    assert_eq!(out.notes.len(), 2, "{:?}", out.notes);
+    assert_eq!(out.notes[1], explain);
+
+    // Нет нигде: оба примечания, оглавления нет.
+    let out = svc
+        .get_decision(find(GLAVA_23, "ипотека"), token())
+        .await
+        .unwrap();
+    assert!(out.law.as_ref().unwrap().contents.is_empty());
+    assert_eq!(
+        out.notes,
+        vec![
+            "в тексте узла и в заголовках оглавления совпадений с find нет.".to_string(),
+            explain.to_string()
+        ]
+    );
+
+    // Слово в тексте главы: фрагмент есть, примечания-объяснения нет.
+    let out = svc
+        .get_decision(find(GLAVA_23, "обеспечение"), token())
+        .await
+        .unwrap();
+    assert_eq!(out.fragments.len(), 1);
+    assert!(!out.notes.iter().any(|n| n == explain), "{:?}", out.notes);
+
+    // У статьи оглавления нет: прежнее примечание.
+    let out = svc
+        .get_decision(find(STATIA_330, "ипотека"), token())
+        .await
+        .unwrap();
+    assert_eq!(
+        out.notes,
+        vec!["в тексте акта совпадений с find нет.".to_string()]
+    );
+}
+
+/// Узел без собственного текста: пустой текст и примечание об оглавлении.
+#[tokio::test]
+async fn law_node_without_text() {
+    let mut d = law_decision(GLAVA_23, "law_glava-23.html");
+    d.text = String::new();
+    let fake = FakeUpstream::empty();
+    fake.with_decision(d);
+    let out = services(&fake, Profile::None)
+        .get_decision(input(GLAVA_23), token())
+        .await
+        .unwrap();
+    assert_eq!((out.char_count, out.text.as_deref()), (0, Some("")));
+    assert!(
+        out.notes
+            .contains(&"у этого узла нет собственного текста: см. оглавление.".to_string()),
+        "{:?}",
+        out.notes
+    );
+    let text = out.render();
+    assert!(!text.contains("Текст ("), "{text}");
+    assert!(text.contains("Оглавление (10 из 90):"), "{text}");
+}
+
+/// Нет такого пути — совет найти акт через выдачу или оглавление корня; у
+/// пути из одного сегмента (корня) — только через выдачу.
+#[tokio::test]
+async fn law_path_not_found() {
+    let fake = FakeUpstream::empty();
+    let e = services(&fake, Profile::None)
+        .get_decision(input("gk-rf-chast1/statia-330"), token())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert_eq!(
+        e.message,
+        "Узла с таким путём нет в разделе законодательства sudact: gk-rf-chast1/statia-330."
+    );
+    assert_eq!(
+        e.action.as_deref(),
+        Some(
+            "Если акт https://sudact.ru/law/gk-rf-chast1/ существует — откройте его и возьмите путь \
+             из оглавления; иначе найдите акт через sudact_search scope=law. Путь не строится из \
+             номера статьи: суффиксы вроде statia-330_1 — различители сайта."
+        )
+    );
+    assert!(!e.message.contains("переадрес"));
+    assert_eq!(
+        fake.decision_refs(),
+        vec![sudact_mcp::domain::DocRef::new(
+            Section::Law,
+            law_id("gk-rf-chast1/statia-330")
+        )]
+    );
+
+    // Ресурс: тот же совет, без общего «проверьте раздел».
+    let e = services(&fake, Profile::None)
+        .act_resource(Section::Law, law_id("gk-rf-chast1/statia-330"), token())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(e.action.unwrap().contains("sudact_search scope=law"));
+
+    // Корень: тот же адрес не советуется, и о переадресации ни слова.
+    for (url_or_id, section) in [
+        ("https://sudact.ru/law/nonexistent-root-xyz/", None),
+        ("konstitutsiia", Some(Section::Law)),
+    ] {
+        let e = services(&fake, Profile::None)
+            .get_decision(
+                DecisionInput {
+                    section,
+                    ..input(url_or_id)
+                },
+                token(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        assert!(
+            e.message
+                .starts_with("Акта с таким путём нет в разделе законодательства sudact: "),
+            "{}",
+            e.message
+        );
+        assert_eq!(
+            e.action.as_deref(),
+            Some("Найдите акт через sudact_search scope=law; проверьте адрес.")
+        );
+    }
+
+    // Строчный голый идентификатор без раздела: перебор судов и совет про law.
+    let e = services(&fake, Profile::None)
+        .get_decision(input("konstitutsiia"), token())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(
+        e.action.unwrap().contains("section=law"),
+        "голый строчный идентификатор"
+    );
+}
+
+/// Ресурс акта законодательства: без реквизитов судов, текст, навигация и
+/// полное оглавление.
+#[tokio::test]
+async fn law_act_resource_is_markdown() {
+    let fake = law_fake();
+    let svc = services(&fake, Profile::None);
+    let md = svc
+        .act_resource(Section::Law, law_id(GLAVA_23), token())
+        .await
+        .unwrap();
+    assert_eq!(
+        md.lines().take(9).collect::<Vec<_>>(),
+        [
+            "---",
+            &format!("doc_id: \"{GLAVA_23}\""),
+            "section: law",
+            &format!("url: \"https://sudact.ru/law/{GLAVA_23}/\""),
+            "sudact_title: \"Глава 23. Обеспечение исполнения обязательств\"",
+            "char_count: 45",
+            "text: full",
+            &format!("parser_version: {}", sudact_mcp::domain::PARSER_VERSION),
+            "source: sudact",
+        ]
+    );
+    for key in ["header_court", "case_number", "act_kind", "date_", "note:"] {
+        assert!(!md.contains(key), "ключ {key}:\n{md}");
+    }
+    let heads: Vec<&str> = md.lines().filter(|l| l.starts_with("## ")).collect();
+    assert_eq!(heads, ["## Текст", "## Навигация", "## Оглавление"]);
+    assert!(md.contains("## Текст\n\nГлава 23. ОБЕСПЕЧЕНИЕ ИСПОЛНЕНИЯ ОБЯЗАТЕЛЬСТВ\n"));
+    assert!(md.contains("- Акт: Гражданский кодекс Российской Федерации (часть первая)"));
+    assert!(md.contains("- Путь:\n  - Раздел III. Общая часть обязательственного права — https://sudact.ru/law/gk-rf-chast1/razdel-iii/\n"));
+    // Оглавление полное: все 90 пунктов, с отступом по уровню.
+    let toc = &md[md.find("## Оглавление").unwrap()..];
+    assert_eq!(
+        toc.lines()
+            .filter(|l| l.trim_start().starts_with("- "))
+            .count(),
+        90
+    );
+    assert!(toc.contains("\n- § 2. Неустойка — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/\n  - Статья 330. Понятие неустойки — "));
+    assert!(toc.contains("\n    - Статья 334. Понятие залога — "));
+    assert!(!md.contains("\n\n\n"));
+
+    // Статья: назад/вперёд и практика; оглавления нет.
+    let md = svc
+        .act_resource(Section::Law, law_id(STATIA_330), token())
+        .await
+        .unwrap();
+    let heads: Vec<&str> = md.lines().filter(|l| l.starts_with("## ")).collect();
+    assert_eq!(heads, ["## Текст", "## Навигация"]);
+    assert!(md.contains("- Назад: Статья 329. Способы обеспечения исполнения обязательств — "));
+    assert!(md.contains("- Вперёд: Статья 331. Форма соглашения о неустойке — "));
+    assert!(md.contains("- Судебная практика по статье: sudact_search article=\"330 ГК РФ\""));
 }

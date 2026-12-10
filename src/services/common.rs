@@ -14,13 +14,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{CompanionHint, Proceeding, Scope, SkippedSection};
 use crate::assets::Profile;
+use crate::domain::court_name::{COURT_NOT_FOUND_ACTION, CourtPick, MAX_COURT_VARIANTS};
 use crate::domain::resolve::DateRange;
 use crate::domain::{
     Card, Dicts, EntityRef, ErrorCode, FilterKind, Priority, RawFilters, SearchPage, SearchPath,
     SearchRequest, Section, SiteQuery, ToolError, TotalFound, UpstreamError, resolve_filters,
 };
 use crate::parse::text::ellipsize;
-use crate::upstream::Upstream;
+use crate::upstream::{Upstream, exact_court};
 
 /// Предел длины фрагмента в карточках ответов (casuslegal-synergy.md, 3.3).
 pub(crate) const SNIPPET_CHARS: usize = 300;
@@ -79,20 +80,26 @@ pub(crate) struct ScopePlan {
 
 /// Строгие фильтры (architecture.md, 8.3): раздел, не поддерживающий заданный
 /// фильтр, не опрашивается. Если не осталось ни одного раздела — `invalid_argument`.
+/// `proceeding` — задан вид производства: у законодательства его нет (иначе
+/// все карточки закона отсеялись бы как «без категории»).
 pub(crate) fn strict_sections(
     candidates: &[Section],
     raw: &RawFilters,
+    proceeding: bool,
 ) -> Result<ScopePlan, ToolError> {
     let mut plan = ScopePlan {
         sections: Vec::new(),
         skipped: Vec::new(),
     };
     for &s in candidates {
-        let unsupported: Vec<String> = raw
+        let mut unsupported: Vec<String> = raw
             .unsupported_in(s)
             .into_iter()
             .map(|f| f.tool_param().to_string())
             .collect();
+        if proceeding && s == Section::Law {
+            unsupported.push("proceeding".to_string());
+        }
         if unsupported.is_empty() {
             plan.sections.push(s);
         } else {
@@ -257,6 +264,101 @@ pub(crate) async fn canonical_article(
             Ok(Article::Ambiguous(variants))
         }
     }
+}
+
+/// Приводит `court` в запросах разделов к точному названию сайта. Раздел, где
+/// суда нет или он неоднозначен, не опрашивается, если суд нашёлся в другом
+/// разделе; если не нашёлся нигде — `unknown_filter_value` (с вариантами, если
+/// они есть). Замена названия — в `notes`.
+pub(crate) async fn resolve_courts(
+    upstream: &dyn Upstream,
+    queries: &mut Vec<(Section, SiteQuery)>,
+    plan: &mut ScopePlan,
+    notes: &mut Vec<String>,
+) -> Result<(), ToolError> {
+    let Some(court) = queries.iter().find_map(|(_, q)| q.court.clone()) else {
+        return Ok(());
+    };
+    let mut picks: Vec<(Section, CourtPick)> = Vec::with_capacity(queries.len());
+    for (s, q) in queries.iter() {
+        if q.court.is_some() {
+            picks.push((*s, exact_court(upstream, *s, &court).await?));
+        }
+    }
+    if !picks.iter().any(|(_, p)| matches!(p, CourtPick::Found(_))) {
+        let mut variants: Vec<String> = Vec::new();
+        let tag = picks.len() > 1;
+        for (s, p) in &picks {
+            if let CourtPick::Ambiguous(v) = p {
+                variants.extend(v.iter().map(
+                    |v| {
+                        if tag { format!("{v} [{s}]") } else { v.clone() }
+                    },
+                ));
+            }
+        }
+        if variants.is_empty() {
+            return Err(ToolError::new(
+                ErrorCode::UnknownFilterValue,
+                format!(
+                    "court: суд «{}» не найден в автодополнении sudact; поиск не выполнялся.",
+                    shown(&court)
+                ),
+            )
+            .with_action(COURT_NOT_FOUND_ACTION));
+        }
+        variants.truncate(MAX_COURT_VARIANTS);
+        return Err(ToolError::new(
+            ErrorCode::UnknownFilterValue,
+            format!(
+                "court: «{}» подходит к нескольким судам sudact; поиск не выполнялся.",
+                shown(&court)
+            ),
+        )
+        .with_action(if tag {
+            "Передайте в court один из вариантов без изменений, без пометки раздела в квадратных скобках."
+        } else {
+            "Передайте в court один из вариантов без изменений."
+        })
+        .with_suggestions(variants));
+    }
+    let mut dropped: Vec<Section> = Vec::new();
+    for (s, p) in picks {
+        match p {
+            CourtPick::Found(name) => {
+                if name != court {
+                    notes.push(format!(
+                        "court: «{}» заменено точным названием sudact «{name}» (раздел {s}).",
+                        shown(&court)
+                    ));
+                }
+                for (qs, q) in queries.iter_mut() {
+                    if *qs == s {
+                        q.court = Some(name.clone());
+                    }
+                }
+            }
+            CourtPick::NotFound | CourtPick::Ambiguous(_) => {
+                let reason = if matches!(p, CourtPick::NotFound) {
+                    format!("court: суда «{}» в разделе нет.", shown(&court))
+                } else {
+                    format!(
+                        "court: «{}» подходит к нескольким судам раздела.",
+                        shown(&court)
+                    )
+                };
+                plan.skipped.push(SkippedSection {
+                    section: s,
+                    reason: format!("{reason} Раздел не опрашивался."),
+                    unsupported_filters: Vec::new(),
+                });
+                dropped.push(s);
+            }
+        }
+    }
+    queries.retain(|(s, _)| !dropped.contains(s));
+    plan.sections.retain(|s| !dropped.contains(s));
+    Ok(())
 }
 
 /// Сроки вызова: `hard` — к этому моменту сценарий должен вернуть то, что
@@ -837,6 +939,7 @@ mod tests {
             case_number: None,
             url: String::new(),
             snippet: String::new(),
+            law_part: None,
             title_date: date,
         };
         let w = DateRange {

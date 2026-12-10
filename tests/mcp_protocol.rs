@@ -827,6 +827,46 @@ async fn act_resource_template_and_read() {
     assert_eq!(fake.act_calls.load(Ordering::SeqCst), 2);
 }
 
+/// Ресурс акта законодательства: `doc_id` — путь с косыми как есть или с
+/// `%2F` (так шаблон раскрывает клиент); косая в конце не мешает. Прежние
+/// ссылки `/law/doc/ID/` и прописные буквы — ошибка параметров.
+#[tokio::test]
+async fn law_act_resource_accepts_slashes() {
+    let fake = Fake::new();
+    let (c, _) = legacy(server(fake.clone(), McpConfig::default())).await;
+    let path = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330";
+    for uri in [
+        format!("sudact://act/law/{path}"),
+        format!("sudact://act/law/{}", path.replace('/', "%2F")),
+        format!("sudact://act/law/{path}/"),
+    ] {
+        let r = c.read_resource(read(&uri)).await.expect(&uri);
+        let ResourceContents::TextResourceContents { text, .. } = &r.contents[0] else {
+            panic!("ожидался текст");
+        };
+        assert!(
+            text.contains(&format!("doc_id: \"{path}\"\nsection: law\n")),
+            "{uri}: {text}"
+        );
+    }
+    assert_eq!(fake.act_calls.load(Ordering::SeqCst), 3);
+    for uri in [
+        "sudact://act/law/doc/Jqlk9EXMNfm1",
+        "sudact://act/law/GK-RF",
+        "sudact://act/law/gk-rf-chast1//statia-1",
+    ] {
+        let e = c.read_resource(read(uri)).await.expect_err(uri);
+        assert_eq!(error_code(e), RpcCode::INVALID_PARAMS, "{uri}");
+    }
+    let e = c
+        .read_resource(read("sudact://act/law/"))
+        .await
+        .expect_err("пустой путь");
+    assert_eq!(error_code(e), RpcCode::RESOURCE_NOT_FOUND);
+    assert_eq!(fake.act_calls.load(Ordering::SeqCst), 3);
+    c.cancel().await.unwrap();
+}
+
 /// Ошибки чтения акта — ошибки протокола: нет акта или чужой адрес —
 /// «ресурса нет», неверный `doc_id` — ошибка параметров, сбой источника —
 /// внутренняя ошибка с кодом, действием и объектом ошибки в `data`.
