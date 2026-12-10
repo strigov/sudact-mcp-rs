@@ -334,7 +334,7 @@ pub fn export_output(n: usize, link: bool) -> ExportOutput {
 
 pub fn status_output() -> StatusOutput {
     StatusOutput {
-        version: "0.2.1".into(),
+        version: "0.3.0".into(),
         parser_version: 1,
         dicts_built_at: "2026-12-01".into(),
         profile: "none".into(),
