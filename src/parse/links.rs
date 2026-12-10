@@ -7,6 +7,7 @@ use scraper::{ElementRef, Selector};
 
 use super::ParseError;
 use super::results::sel;
+use crate::domain::Section;
 use crate::domain::ids::{
     DocLocator, DocRef, EntityKind, EntityRef, parse_doc_locator, parse_entity_url,
 };
@@ -20,15 +21,55 @@ fn strip_scheme_relative(href: &str) -> &str {
     href.strip_prefix("//").unwrap_or(href)
 }
 
-/// Ссылка на акт `/раздел/doc/ID/…` (относительная или на sudact.ru).
+/// Ссылка на акт суда `/раздел/doc/ID/…` (относительная или на sudact.ru).
+/// Ссылки на законодательство (`/law/…`) — не акты: на страницах судебных
+/// актов это статьи закона, а не документы дела.
 pub(crate) fn doc_link(href: &str) -> Option<DocRef> {
     let href = strip_scheme_relative(href);
     if !href.contains("/doc/") {
         return None;
     }
     match parse_doc_locator(href) {
-        Ok(DocLocator::Ref(r)) => Some(r),
+        Ok(DocLocator::Ref(r)) if r.section != Section::Law => Some(r),
         _ => None,
+    }
+}
+
+/// Ссылка на страницу законодательства `/law/<путь>/…`: только явный путь от
+/// корня (`/law/…`) или адрес sudact.ru (`//sudact.ru/law/…`,
+/// `https://sudact.ru/law/…`). Голый относительный путь — не ссылка на акт.
+pub(crate) fn law_link(href: &str) -> Option<DocRef> {
+    let href = strip_scheme_relative(href);
+    let rest = href
+        .strip_prefix("https://")
+        .or_else(|| href.strip_prefix("http://"))
+        .unwrap_or(href);
+    let path = if rest.starts_with('/') {
+        rest
+    } else {
+        // Хост с точкой: иначе строка — голый путь, а не адрес.
+        let (host, path) = rest.split_at(rest.find('/')?);
+        if !host.contains('.') {
+            return None;
+        }
+        path
+    };
+    if !path.starts_with("/law/") {
+        return None;
+    }
+    match parse_doc_locator(href) {
+        Ok(DocLocator::Ref(r)) if r.section == Section::Law => Some(r),
+        _ => None,
+    }
+}
+
+/// Ссылка на акт раздела `section`: у законодательства — [`law_link`], у
+/// судов — [`doc_link`].
+pub(crate) fn card_link(section: Section, href: &str) -> Option<DocRef> {
+    if section == Section::Law {
+        law_link(href)
+    } else {
+        doc_link(href)
     }
 }
 
@@ -102,7 +143,6 @@ pub(crate) fn split_court(s: &str) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::Section;
 
     #[test]
     fn doc_links() {
@@ -118,6 +158,47 @@ mod tests {
         assert!(doc_link("?page=2").is_none());
         assert!(doc_link("//sudact.ru/regular/doc/T13cdsfA411P/").is_some());
         assert!(doc_link("//evil.example/regular/doc/T13cdsfA411P/").is_none());
+        // Законодательство — не акт суда, даже по адресу с /doc/.
+        assert!(doc_link("/law/doc/Jqlk9EXMNfm1/").is_none());
+        assert!(doc_link("/law/gk-rf-chast1/doc/x/").is_none());
+    }
+
+    #[test]
+    fn law_links() {
+        let path = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330";
+        for href in [
+            format!("/law/{path}?law-txt=%D0%BD&_=1"),
+            format!("/law/{path}/"),
+            format!("//sudact.ru/law/{path}/"),
+            format!("https://sudact.ru/law/{path}/#snippet"),
+            format!("/law/{path}?law-txt=x#uOJX0g5FXINP"),
+        ] {
+            let r = law_link(&href).unwrap_or_else(|| panic!("{href}"));
+            assert_eq!(r.section, Section::Law);
+            assert_eq!(r.doc_id.as_str(), path, "{href}");
+            assert_eq!(r.url(), format!("https://sudact.ru/law/{path}/"));
+        }
+        for href in [
+            "/law/",
+            "/law/doc/Jqlk9EXMNfm1/",
+            "/law/print/gk-rf-chast1/",
+            "//sudact.ru/law/",
+            "//evil.example/law/gk-rf-chast1/",
+            "https://evil.example/law/gk-rf-chast1/",
+            // Голый относительный путь — не ссылка на акт.
+            "gk-rf-chast1/razdel-iii/",
+            "law/gk-rf-chast1/",
+            "evil/law/gk-rf-chast1/",
+            "/regular/doc/T13cdsfA411P/",
+            "?page=2",
+            "#anchor",
+        ] {
+            assert!(law_link(href).is_none(), "{href}");
+        }
+        assert!(card_link(Section::Law, "/law/koap/").is_some());
+        assert!(card_link(Section::Regular, "/law/koap/").is_none());
+        assert!(card_link(Section::Law, "/regular/doc/T13cdsfA411P/").is_none());
+        assert!(card_link(Section::Regular, "/regular/doc/T13cdsfA411P/").is_some());
     }
 
     #[test]

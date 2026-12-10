@@ -1,14 +1,22 @@
 //! Разбор эталонных страниц с правками, которых в эталонах нет: изменённая вёрстка
 //! списка актов, незакрытые теги в тексте акта, строка «Документы по делу» внутри
-//! текста. Правило проекта: сбой разбора — ошибка (`mismatch`), а не пустой или
-//! урезанный результат.
+//! текста, страницы законодательства с изменённой вёрсткой. Правило проекта: сбой
+//! разбора — ошибка (`mismatch`), а не пустой или урезанный результат.
 
-use sudact_mcp::domain::{DocId, ResponseClass, Section};
+use sudact_mcp::domain::{AjaxOutcome, DocId, ResponseClass, Section};
 use sudact_mcp::parse;
 
 fn fixture(name: &str) -> String {
     let path = format!(
         "{}/tests/fixtures/sudact/2026-12-01/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn law_fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/sudact/2026-12-10/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
@@ -283,4 +291,144 @@ fn nested_related_blocks_collect_each_link_once() {
     let expected: Vec<String> = (0..50).map(|i| format!("AAAAAA{i:06}")).collect();
     assert_eq!(ids, expected);
     assert_eq!(d.related[7].title, "Акт 7");
+}
+
+// ---------- законодательство ----------
+
+const STATIA_330: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330";
+const GLAVA_23: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23";
+
+fn law(path: &str, html: &str) -> Result<sudact_mcp::domain::Decision, parse::ParseError> {
+    parse::parse_decision(Section::Law, &DocId::parse_law(path).unwrap(), html)
+}
+
+#[test]
+fn law_chunks_are_joined_in_order() {
+    // У большого акта сотни соседних `lawchunk_X`: текст — все части по порядку.
+    let html = law_fixture("law_postanovlenie-479.html");
+    let path = "postanovlenie-pravitelstva-rf-ot-26032022-n-479";
+    let whole = law(path, &html).unwrap();
+    let split = edit(
+        &html,
+        "<p class=\"pBoth\"><a name=\"100014\"></a>",
+        "</div></div><div id=\"lawchunk_B\"><div id=\"lawchunkbody_B\">\
+         <p class=\"pBoth\"><a name=\"100014\"></a>",
+    );
+    let split = edit(
+        &split,
+        "<p class=\"pCenter\"><a name=\"100002\"></a>",
+        "</div></div><div class=\"bookmarkBlock\">Добавить избранное</div>\
+         <div id=\"lawchunk_A\"><div id=\"lawchunkbody_A\"><p class=\"pCenter\"><a name=\"100002\"></a>",
+    );
+    let d = law(path, &split).unwrap();
+    assert_eq!(d.text, whole.text);
+    assert!(
+        d.text
+            .starts_with("ПРАВИТЕЛЬСТВО РОССИЙСКОЙ ФЕДЕРАЦИИ\nПОСТАНОВЛЕНИЕ\n")
+    );
+    assert!(
+        d.text
+            .contains("\n5. Настоящее постановление вступает в силу")
+    );
+}
+
+#[test]
+fn law_canonical_decides_identity() {
+    let html = law_fixture("law_statia-330.html");
+    let canonical = format!("//sudact.ru/law/{STATIA_330}/");
+    let og = format!("https://sudact.ru/law/{STATIA_330}/");
+    // Сайт отдал страницу другого узла: чужая страница, а не сбой вёрстки.
+    let other = edit(&html, &canonical, &format!("//sudact.ru/law/{GLAVA_23}/"));
+    let other = edit(&other, &og, &format!("https://sudact.ru/law/{GLAVA_23}/"));
+    let e = law(STATIA_330, &other).unwrap_err();
+    assert!(e.foreign, "{e}");
+    // Канонического адреса нет — сбой разбора (страницу нельзя положить в кэш).
+    let none = edit(&html, "<link rel=\"canonical\"", "<link rel=\"alternate\"");
+    let none = edit(&none, "property=\"og:url\"", "property=\"og:site\"");
+    let e = law(STATIA_330, &none).unwrap_err();
+    assert!(!e.foreign && e.detail.contains("канонический адрес"), "{e}");
+    // Корень раздела вместо пути — тоже сбой разбора.
+    let root = edit(&html, &canonical, "//sudact.ru/law/");
+    let root = edit(&root, &og, "https://sudact.ru/law/");
+    assert!(!law(STATIA_330, &root).unwrap_err().foreign);
+}
+
+#[test]
+fn law_page_without_text_and_contents_is_mismatch() {
+    let html = law_fixture("law_glava-23.html");
+    let no_text = edit(&html, "id=\"law_text_body\"", "id=\"law_text\"");
+    // Оглавление осталось: пустой текст допустим, заголовком он не подменяется.
+    let d = law(GLAVA_23, &no_text).unwrap();
+    assert_eq!(d.text, "");
+    assert_eq!(d.law.unwrap().contents.len(), 90);
+    // Сайт переименовал и оглавление: ни текста, ни пунктов — ошибка, не пустой ответ.
+    let neither = no_text.replace("m_level_", "toc_level_");
+    let e = law(GLAVA_23, &neither).unwrap_err();
+    assert!(e.detail.contains("ни текста"), "{e}");
+}
+
+#[test]
+fn law_text_with_captcha_words_is_not_captcha() {
+    // Приказы с инструкциями к формам: «введите код» в тексте закона — не капча,
+    // в том числе на странице главы без hr.hr-h1 и без списков.
+    for (file, at) in [
+        (
+            "law_glava-23.html",
+            "Глава 23. ОБЕСПЕЧЕНИЕ ИСПОЛНЕНИЯ ОБЯЗАТЕЛЬСТВ",
+        ),
+        (
+            "law_razdel-iii.html",
+            "Раздел III. ОБЩАЯ ЧАСТЬ ОБЯЗАТЕЛЬСТВЕННОГО ПРАВА",
+        ),
+    ] {
+        let html = law_fixture(file);
+        assert!(!html.contains("hr-h1"), "{file}");
+        let html = edit(
+            &html,
+            at,
+            &format!("{at}</p><p>Введите код формы. Проверочный код."),
+        );
+        assert!(!parse::is_captcha_page(&html), "{file}");
+    }
+}
+
+#[test]
+fn law_search_card_without_act_link_is_mismatch() {
+    let body = law_fixture("doc_ajax_law_neustoika.json");
+    // Ссылка карточки — прежний адрес `/law/doc/ID/`: не путь акта.
+    let old_link = body.replacen(
+        "/law/gk-rf-chast2/razdel-iv/glava-30/ss-3/statia-521?",
+        "/law/doc/F9WK9Y5c02rV/?",
+        2,
+    );
+    let AjaxOutcome::Mismatch(detail) = parse::interpret_ajax(Section::Law, 1, &old_link) else {
+        panic!("ожидался mismatch");
+    };
+    assert!(detail.contains("/law/путь/"), "{detail}");
+    // Заголовков `h4` нет вовсе — карточки без ссылки.
+    let renamed = body.replace("<h4>", "<h5>").replace("</h4>", "</h5>");
+    assert!(matches!(
+        parse::interpret_ajax(Section::Law, 1, &renamed),
+        AjaxOutcome::Mismatch(_)
+    ));
+}
+
+#[test]
+fn law_code_with_hundreds_of_contents_is_fast() {
+    let html = law_fixture("law_gk-rf-chast1.html");
+    let mut toc = String::new();
+    for i in 0..20_000 {
+        toc.push_str(&format!(
+            "<div class=\"m_level_3 \"><a href=\"/law/gk-rf-chast1/x/statia-{i}/\">Статья {i}</a></div>"
+        ));
+    }
+    let big = edit(
+        &html,
+        "<br/><div class=\"footer_adv",
+        &format!("{toc}<br/><div class=\"footer_adv"),
+    );
+    assert_fast("20000 пунктов оглавления", 10, || {
+        let d = law("gk-rf-chast1", &big).unwrap();
+        assert_eq!(d.law.unwrap().contents.len(), 688 + 20_000);
+    });
 }

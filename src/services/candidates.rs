@@ -17,13 +17,13 @@ use tokio_util::sync::CancellationToken;
 use super::Inner;
 use super::common::{
     Article, Clock, CollectSpec, Collected, Listing, PAGE_SIZE, Pos, brief, call_timeout,
-    canonical_article, clean, collect_pages, date_suspect, resolve_sections, scope_sections,
-    strict_sections, trim_card, with_cancel,
+    canonical_article, clean, collect_pages, date_suspect, resolve_courts, resolve_sections,
+    scope_sections, strict_sections, trim_card, with_cancel,
 };
 use super::search::effective_limit;
 use crate::api::{
     Candidate, EVIDENCE_RAW_SNIPPET, FindCandidatesInput, FindCandidatesOutput, QuerySectionStat,
-    QueryStat, SOURCE, SectionStatus,
+    QueryStat, SOURCE, Scope, SectionStatus,
 };
 use crate::domain::resolve::parse_date_range;
 use crate::domain::{DocId, ErrorCode, RawFilters, Section, SiteQuery, ToolError};
@@ -67,6 +67,12 @@ async fn find(
     clock: Clock,
 ) -> Result<FindCandidatesOutput, ToolError> {
     let mut notes: Vec<String> = Vec::new();
+    if input.scope.and_then(Scope::section) == Some(Section::Law) {
+        return Err(ToolError::invalid(
+            "scope: sudact_find_candidates ищет судебные акты; раздел законодательства (law) не поддерживается.",
+        )
+        .with_action("Акты законодательства ищите через sudact_search scope=law."));
+    }
     if input.queries.is_empty() || input.queries.len() > MAX_QUERIES {
         return Err(ToolError::invalid(format!(
             "queries: от 1 до {MAX_QUERIES} формулировок, передано {}.",
@@ -104,8 +110,14 @@ async fn find(
         instance: input.instance.clone(),
         ..Default::default()
     };
-    let mut plan = strict_sections(&scope_sections(input.scope, inner.cfg.profile), &raw)?;
+    let mut plan = strict_sections(&scope_sections(input.scope, inner.cfg.profile), &raw, false)?;
     let mut base: Vec<(Section, SiteQuery)> = resolve_sections(&mut plan, &raw, &inner.dicts)?;
+    tokio::time::timeout_at(
+        clock.hard,
+        resolve_courts(inner.upstream.as_ref(), &mut base, &mut plan, &mut notes),
+    )
+    .await
+    .map_err(|_| call_timeout("Автодополнение суда", &clock))??;
     if let (Some(a), Some(first)) = (&article_in, plan.sections.first()) {
         let found =
             tokio::time::timeout_at(clock.hard, canonical_article(&inner.upstream, *first, a))

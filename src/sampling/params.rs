@@ -6,11 +6,12 @@ use sha2::{Digest, Sha256};
 
 use super::SamplerConfig;
 use crate::api::{SampleMode, SampleQueryEcho, SampleStartInput};
+use crate::domain::court_name::{COURT_NOT_FOUND_ACTION, CourtPick};
 use crate::domain::dates::iso_date;
 use crate::domain::{
     Dicts, ErrorCode, FilterKind, RawFilters, Section, SiteQuery, ToolError, resolve_filters,
 };
-use crate::upstream::Upstream;
+use crate::upstream::{Upstream, exact_court};
 
 /// Параметры задания после проверки: всё, что нужно, чтобы собрать выборку
 /// и продолжить её после перезапуска. Хранятся в `jobs.params_json` и
@@ -123,6 +124,31 @@ async fn canonical_article(
     }
 }
 
+/// Точное название суда через автодополнение сайта: другое сайт отклонит.
+/// У задания один раздел, поэтому неоднозначность — ошибка со списком.
+async fn canonical_court(
+    upstream: &dyn Upstream,
+    section: Section,
+    court: &str,
+) -> Result<String, ToolError> {
+    match exact_court(upstream, section, court).await? {
+        CourtPick::Found(name) => Ok(name),
+        CourtPick::NotFound => Err(ToolError::new(
+            ErrorCode::UnknownFilterValue,
+            format!("court: суд «{court}» не найден в автодополнении sudact (раздел {section})."),
+        )
+        .with_action(COURT_NOT_FOUND_ACTION)),
+        CourtPick::Ambiguous(variants) => Err(ToolError::new(
+            ErrorCode::UnknownFilterValue,
+            format!(
+                "court: «{court}» подходит к нескольким судам sudact; выборка по неоднозначному суду не собирается."
+            ),
+        )
+        .with_action("Повторите с одним из вариантов в court без изменений.")
+        .with_suggestions(variants)),
+    }
+}
+
 fn area_name(dicts: &Dicts, section: Section, code: &str) -> String {
     dicts
         .section(section)
@@ -224,13 +250,23 @@ pub(crate) async fn validate(
     if let Some(a) = query.article.clone() {
         query.article = Some(canonical_article(upstream, section, &a).await?);
     }
+    let mut court_note = None;
+    if let Some(c) = query.court.clone() {
+        let exact = canonical_court(upstream, section, &c).await?;
+        if exact != c {
+            court_note = Some(format!(
+                "court: «{c}» заменено точным названием sudact «{exact}»."
+            ));
+        }
+        query.court = Some(exact);
+    }
     debug_assert!(query.unsupported_in(section).is_empty());
     debug_assert!(!query.filters_set().contains(&FilterKind::CaseNumber));
 
     let requested = input.max_requests.unwrap_or(u32::MAX);
     let owner = cfg.job_max_requests.min(requested);
     let budget = owner.min(daily_remaining);
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = court_note.into_iter().collect();
     let daily_limited = daily_remaining < owner;
     if daily_limited {
         notes.push(format!(

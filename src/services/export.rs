@@ -28,19 +28,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{Clock, brief, call_timeout, with_cancel};
-use super::decision::{PROBE, read};
+use super::decision::{locator_refs, read};
 use crate::api::{
     EXPORT_MAX_ITEMS, EXPORT_MAX_JOB_ROWS, ExportDelivery, ExportFailure, ExportFile, ExportInput,
-    ExportOutput, JobRows,
+    ExportOutput, ExportText, JobRows,
 };
 use crate::domain::ids::{DocLocator, parse_doc_locator};
-use crate::domain::{DocId, DocRef, ErrorCode, Section, ToolError};
+use crate::domain::{DocRef, ErrorCode, Section, ToolError};
 use crate::export::bundle::{self, ZIP_FILE};
 use crate::export::{ActEntry, BundleSpec, ExportConfig, JobBound, JobMeta, files};
 
 /// Совет при некорректном элементе `items`.
-const BAD_ITEM_ACTION: &str =
-    "Передайте ссылку на акт sudact.ru (https://sudact.ru/раздел/doc/ID/) или doc_id из выдачи.";
+const BAD_ITEM_ACTION: &str = "Передайте ссылку на акт sudact.ru (https://sudact.ru/раздел/doc/ID/ или https://sudact.ru/law/путь/) или doc_id из выдачи.";
 
 /// Акт, который нужно выгрузить.
 #[derive(Debug, Clone)]
@@ -179,6 +178,12 @@ async fn export(
         failed.into_iter().map(|f| (f.out, f.disk)).unzip();
     if acts.is_empty() {
         return Err(nothing_exported(&failed, total));
+    }
+    if text == ExportText::Operative && acts.iter().any(|a| a.decision.section == Section::Law) {
+        plan.notes.push(
+            "text=operative к актам законодательства не применяется: у них нет шапки и резолютивной части, выгружен весь текст."
+                .to_string(),
+        );
     }
 
     let delivered = deliver(
@@ -362,28 +367,28 @@ fn item_plan(items: &[String], section: Option<Section>) -> Result<Plan, ToolErr
         let item = raw.trim().to_string();
         // В файлы набора — только проверенное: ссылка без запроса и якоря или doc_id.
         let (refs, label) = match parse_doc_locator(&item) {
-            Ok(DocLocator::Ref(r)) => {
-                if let Some(s) = section
-                    && s != r.section
-                {
-                    notes.push(format!(
-                        "{item}: section = {s} не совпадает с разделом из ссылки ({}); взят раздел из ссылки.",
-                        r.section
-                    ));
-                }
-                let label = r.url();
-                (vec![r], label)
-            }
-            Ok(DocLocator::BareId(id)) => {
-                let label = id.to_string();
-                let refs = match section {
-                    Some(s) => vec![DocRef::new(s, id)],
-                    None => PROBE
-                        .iter()
-                        .map(|s| DocRef::new(*s, DocId::clone(&id)))
-                        .collect(),
+            Ok(locator) => {
+                let label = match &locator {
+                    DocLocator::Ref(r) => r.url(),
+                    DocLocator::BareId(id) => id.to_string(),
                 };
-                (refs, label)
+                let mut mismatch = Vec::new();
+                let refs = locator_refs(locator, section, &mut mismatch);
+                notes.extend(mismatch.into_iter().map(|n| format!("{item}: {n}")));
+                match refs {
+                    Ok(refs) => (refs, label),
+                    // Голый doc_id проверен по форме: в README он пишется как есть.
+                    Err(error) => {
+                        failed.push(Failed {
+                            out: ExportFailure {
+                                item,
+                                error: error.clone(),
+                            },
+                            disk: ExportFailure { item: label, error },
+                        });
+                        continue;
+                    }
+                }
             }
             Err(e) => {
                 failed.push(Failed {
@@ -429,7 +434,7 @@ fn item_plan(items: &[String], section: Option<Section>) -> Result<Plan, ToolErr
             "items: ни одной ссылки на акт или doc_id ({first})"
         ))
         .with_action(
-            "Передайте ссылки на акты sudact.ru (https://sudact.ru/раздел/doc/ID/) или doc_id из выдачи.",
+            "Передайте ссылки на акты sudact.ru (https://sudact.ru/раздел/doc/ID/ или https://sudact.ru/law/путь/) или doc_id из выдачи.",
         ));
     }
     Ok(Plan {

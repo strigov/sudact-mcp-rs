@@ -517,12 +517,15 @@ fn new_run_id(now: DateTime<Utc>) -> i64 {
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST: AtomicI64 = AtomicI64::new(0);
     let t = now.timestamp_micros();
-    let prev = LAST
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
-            Some(t.max(p.saturating_add(1)))
-        })
-        .unwrap_or(t);
-    t.max(prev.saturating_add(1))
+    // Цикл CAS вместо `fetch_update`: тот устарел, а `try_update` новее MSRV.
+    let mut prev = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = t.max(prev.saturating_add(1));
+        match LAST.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(p) => prev = p,
+        }
+    }
 }
 
 impl Sampler {

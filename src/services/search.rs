@@ -25,14 +25,15 @@ use tokio_util::sync::CancellationToken;
 use super::Inner;
 use super::common::{
     Article, Clock, CollectSpec, Collected, Listing, MAX_PAGE, PAGE_SIZE, Pos, brief, call_timeout,
-    canonical_article, clean, collect_pages, date_suspect, params, resolve_sections,
-    scope_sections, search_companion, shown, strict_sections, trim_card, with_cancel,
+    canonical_article, clean, collect_pages, date_suspect, params, resolve_courts,
+    resolve_sections, scope_sections, search_companion, shown, strict_sections, trim_card,
+    with_cancel,
 };
 use crate::api::{
     EVIDENCE_RAW_SNIPPET, Proceeding, SOURCE, Scope, SearchInput, SearchOutput, SectionResult,
     SectionStatus, Series, SkippedSection, Twin,
 };
-use crate::domain::ids::parse_entity_url;
+use crate::domain::ids::{LocatorError, parse_entity_url};
 use crate::domain::resolve::{DateRange, parse_date_range};
 use crate::domain::words::{significant_words, stem};
 use crate::domain::{
@@ -132,9 +133,14 @@ fn judge_page_ref(
     raw: &RawFilters,
     scope: Option<Scope>,
 ) -> Result<EntityRef, ToolError> {
+    // Текст ошибки — свой: подробности `LocatorError` говорят о ссылках на акт.
     let r = parse_entity_url(judge, EntityKind::Judge).map_err(|e| {
+        let detail = match e {
+            LocatorError::ForeignHost | LocatorError::UnknownSection(_) => format!(": {e}"),
+            LocatorError::NotADocument | LocatorError::BadId => String::new(),
+        };
         ToolError::invalid(format!(
-            "judge: ссылка не похожа на страницу судьи sudact (/раздел/judge/идентификатор/): {e}."
+            "judge: ссылка не ведёт на страницу судьи sudact (/раздел/judge/идентификатор/){detail}."
         ))
         .with_action("Передайте ссылку вида https://sudact.ru/regular/judge/…/ или фамилию судьи.")
     })?;
@@ -244,11 +250,13 @@ fn article_proceeding(canonical: &str) -> Option<Proceeding> {
 /// длинного убираются слова названия статьи `article` (она уже задана
 /// фильтром): sudact ищет все слова сразу, и повтор названия только сужает
 /// выдачу. Если после этого значимых слов [`QUERY_WORDS_REJECT`] и больше —
-/// `invalid_argument` без обращения к сайту.
+/// `invalid_argument` без обращения к сайту. `law` — поиск по
+/// законодательству: там нет фильтров, совет — только о словах запроса.
 pub(crate) fn refine_query(
     query: Option<&str>,
     article: Option<&str>,
     article_in_query_hint: bool,
+    law: bool,
 ) -> Result<Refined, ToolError> {
     let Some(q) = query else {
         return Ok(Refined::default());
@@ -290,14 +298,23 @@ pub(crate) fn refine_query(
         } else {
             ""
         };
+        let action = if law {
+            format!(
+                "Оставьте в query 2–4 характерных слова названия акта или термина, например «{}» или «{}».",
+                shown(&head),
+                shown(&tail)
+            )
+        } else {
+            format!(
+                "Оставьте в query 2–4 характерных слова, например «{}» или «{}»; остальное задайте фильтрами (article, area, court, proceeding) или вторым вызовом.{article}",
+                shown(&head),
+                shown(&tail)
+            )
+        };
         return Err(ToolError::invalid(format!(
             "query: значимых слов — {words}{after}, а sudact ищет акты, в которых есть все слова запроса сразу: такой запрос даёт пустую или случайную выдачу. Поиск не выполнялся."
         ))
-        .with_action(format!(
-            "Оставьте в query 2–4 характерных слова, например «{}» или «{}»; остальное задайте фильтрами (article, area, court, proceeding) или вторым вызовом.{article}",
-            shown(&head),
-            shown(&tail)
-        )));
+        .with_action(action));
     }
     Ok(Refined {
         text: (!text.is_empty()).then_some(text),
@@ -572,9 +589,12 @@ async fn search(
         _ => None,
     };
 
+    // Законодательство: только текст запроса; подсказок про article нет — там
+    // номер статьи в запросе уместен.
+    let law = input.scope.and_then(Scope::section) == Some(Section::Law);
     // Ссылка на статью в тексте запроса при пустом article.
     let article_ref_in_query =
-        article_in.is_none() && query.as_deref().is_some_and(|q| ARTICLE_REF.is_match(q));
+        !law && article_in.is_none() && query.as_deref().is_some_and(|q| ARTICLE_REF.is_match(q));
     let mut refined = Refined::default();
 
     let (jobs, skipped, article, default_path) = match judge_ref {
@@ -592,12 +612,19 @@ async fn search(
         }
         None => {
             let candidates = scope_sections(input.scope, inner.cfg.profile);
-            let mut plan = strict_sections(&candidates, &raw)?;
+            let mut plan = strict_sections(&candidates, &raw, input.proceeding.is_some())?;
             let mut queries = resolve_sections(&mut plan, &raw, &inner.dicts)?;
-            // Без статьи правило длины проверяется до первого обращения к сайту.
+            // Без статьи правило длины проверяется до первого обращения к сайту,
+            // в том числе до автодополнения суда.
             if article_in.is_none() {
-                refined = refine_query(query.as_deref(), None, article_ref_in_query)?;
+                refined = refine_query(query.as_deref(), None, article_ref_in_query, law)?;
             }
+            tokio::time::timeout_at(
+                clock.hard,
+                resolve_courts(inner.upstream.as_ref(), &mut queries, &mut plan, &mut notes),
+            )
+            .await
+            .map_err(|_| call_timeout("Автодополнение суда", &clock))??;
             let article = match (&article_in, plan.sections.first()) {
                 (Some(a), Some(first)) => {
                     let found = tokio::time::timeout_at(
@@ -621,7 +648,7 @@ async fn search(
                 _ => None,
             };
             if article_in.is_some() {
-                refined = refine_query(query.as_deref(), article.as_deref(), false)?;
+                refined = refine_query(query.as_deref(), article.as_deref(), false, law)?;
             }
             for (_, q) in &mut queries {
                 q.article.clone_from(&article);
@@ -792,11 +819,22 @@ mod tests {
     #[test]
     fn query_within_the_rule_is_untouched() {
         // слова названия статьи остаются: запрос правило не нарушает
-        let r = refine_query(Some("самовольное занятие давность"), Some(ART_7_9), false).unwrap();
+        let r = refine_query(
+            Some("самовольное занятие давность"),
+            Some(ART_7_9),
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(r.text.as_deref(), Some("самовольное занятие давность"));
         assert!(r.dropped.is_empty());
         assert_eq!(r.words, 3);
-        assert_eq!(refine_query(None, Some(ART_7_9), false).unwrap().text, None);
+        assert_eq!(
+            refine_query(None, Some(ART_7_9), false, false)
+                .unwrap()
+                .text,
+            None
+        );
     }
 
     #[test]
@@ -805,6 +843,7 @@ mod tests {
         let r = refine_query(
             Some("самовольное занятие лесного участка срок давности"),
             Some(ART_7_9),
+            false,
             false,
         )
         .unwrap();
@@ -819,6 +858,7 @@ mod tests {
             Some("лесного участка контрольного надзорного мероприятия взаимодействием"),
             Some(ART_7_9),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -832,6 +872,7 @@ mod tests {
             Some("самовольное занятие лесных участков занятие"),
             Some(ART_7_9),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(r.text, None);
@@ -843,6 +884,7 @@ mod tests {
         let e = refine_query(
             Some("взыскание неустойки по договору поставки за просрочку оплаты товара"),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -861,6 +903,7 @@ mod tests {
             Some("взыскание неустойки по договору поставки за просрочку"),
             None,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(r.words, 5);
@@ -871,6 +914,7 @@ mod tests {
             Some("самовольное занятие лесного участка срок давности привлечения ответственности постановление отмена"),
             Some(ART_7_9),
             false,
+            false,
         )
         .unwrap_err();
         assert!(e.message.contains("значимых слов — 6"), "{}", e.message);
@@ -880,9 +924,24 @@ mod tests {
             Some("взыскание неустойки договор поставки просрочка ст. 333 ГК"),
             None,
             true,
+            false,
         )
         .unwrap_err();
         assert!(e.action.unwrap().contains("перенесите из query в article"));
+    }
+
+    #[test]
+    fn long_law_query_advice_has_no_filters() {
+        let e = refine_query(
+            Some("об основах охраны здоровья граждан российской федерации"),
+            None,
+            false,
+            true,
+        )
+        .unwrap_err();
+        let action = e.action.unwrap();
+        assert!(action.contains("названия акта или термина"), "{action}");
+        assert!(!action.contains("article") && !action.contains("proceeding"));
     }
 
     #[test]
@@ -891,6 +950,7 @@ mod tests {
             Some("самовольное занятие лесного участка срок давности"),
             Some(ART_7_9),
             false,
+            false,
         )
         .unwrap();
         let h = query_hints(&r, false);
@@ -898,12 +958,12 @@ mod tests {
         assert!(h[0].contains("искалось «срок давности»"));
         assert!(h[0].contains("самовольное, занятие, лесного, участка"));
 
-        let r = refine_query(Some("один два три четыре пять"), None, false).unwrap();
+        let r = refine_query(Some("один два три четыре пять"), None, false, false).unwrap();
         let h = query_hints(&r, false);
         assert_eq!(h.len(), 1);
         assert!(h[0].contains("5 значимых слов"));
 
-        let r = refine_query(Some("неустойка ст. 333"), None, true).unwrap();
+        let r = refine_query(Some("неустойка ст. 333"), None, true, false).unwrap();
         assert_eq!(query_hints(&r, true).len(), 1);
         assert!(query_hints(&r, false).is_empty());
         assert!(ARTICLE_REF.is_match("неустойка 333 ГК"));

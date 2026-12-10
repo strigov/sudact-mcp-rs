@@ -204,6 +204,7 @@ fn card(section: Section, id: &DocId) -> Card {
         case_number: None,
         url: format!("https://sudact.ru/{section}/doc/{id}/"),
         snippet: String::new(),
+        law_part: None,
         title_date: None,
     }
 }
@@ -239,14 +240,20 @@ fn doc_ids(section: Section, html: &str) -> Vec<DocId> {
     ids
 }
 
-/// Подделка разбора `doc_ajax`: JSON с `status: new` — ждать; `finished` — выдача
-/// по ссылкам из `content`; `results2` в `content` — лента раздела; не JSON — капча.
+/// Подделка разбора `doc_ajax`: JSON с `status: new` — ждать; `ul.errorlist`
+/// в `content` — отказ сайта; `finished` — выдача по ссылкам из `content`; `results2` в `content` — лента раздела; не JSON — капча.
 fn fake_ajax(section: Section, page: u32, body: &str) -> AjaxOutcome {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return AjaxOutcome::NotJson;
     };
     if v["status"] == "new" {
         return AjaxOutcome::Pending;
+    }
+    if v["content"]
+        .as_str()
+        .is_some_and(|c| c.contains("errorlist"))
+    {
+        return AjaxOutcome::Rejected("Вы выбрали несуществующий суд".into());
     }
     if v["search_status"] != "finished" {
         return AjaxOutcome::Mismatch("нет search_status: regular-txt=секрет".into());
@@ -528,6 +535,38 @@ async fn landing_and_mismatch_are_failures() {
         !last.contains("секрет"),
         "подробности разбора не сохраняются"
     );
+}
+
+/// Отказ сайта по вводу («Вы выбрали несуществующий суд», HTTP 200) — не сбой
+/// источника: выключатель его не считает, запасной путь не пробуется.
+#[tokio::test]
+async fn rejected_input_is_not_a_failure() {
+    let body = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/sudact/2026-12-10/doc_ajax_arbitral_court_rejected.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mock = Mock::start(move |_, _| Reply::json(body.clone())).await;
+    let c = client(UpstreamConfig {
+        sync_fallback: true,
+        ..config(&mock)
+    });
+    let err = c
+        .search_page(&search("неустойка", 1), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, UpstreamError::Rejected(m) if m.contains("несуществующий суд")),
+        "{err:?}"
+    );
+    assert!(
+        mock.hits().iter().all(|h| h.path == AJAX),
+        "без запасного пути"
+    );
+    let s = c.status();
+    assert_eq!(s.last_class["doc_ajax"], "rejected");
+    assert_eq!(s.breaker.consecutive_failures, 0);
+    assert_eq!(s.breaker.state, BreakerState::Closed);
 }
 
 #[tokio::test]
@@ -1092,6 +1131,165 @@ async fn redirect_with_raw_utf8_location_is_followed() {
     let s = c.status();
     assert_eq!(s.requests.today, 2);
     assert_eq!(s.breaker.consecutive_failures, 0, "переход — не сбой");
+}
+
+fn law_doc(path: &str) -> PageTarget {
+    PageTarget::Doc(DocRef::new(Section::Law, DocId::parse_law(path).unwrap()))
+}
+
+#[tokio::test]
+async fn law_redirect_to_an_ancestor_is_not_found() {
+    // Несуществующий путь законодательства sudact переадресует на ближайший
+    // существующий узел (предка): это «нет такой страницы», а не сбой и не
+    // повод идти дальше.
+    let mock = Mock::start(|hit, _| match hit.path.as_str() {
+        "/law/gk-rf-chast1/statia-330/" => Reply::redirect("/law/gk-rf-chast1/"),
+        "/law/gk-rf-chast1/aaa/bbb/" => Reply {
+            status: 301,
+            ..Reply::redirect("http://localhost/law/gk-rf-chast1/")
+        },
+        "/law/2-12729/" => Reply::status(404),
+        "/law/koap/" => Reply::redirect("/law/koap"),
+        "/law/koap" => Reply::html("<html>koap</html>"),
+        "/regular/doc/CCCCCC/" => Reply::redirect("/regular/doc/DDDDDD/"),
+        _ => Reply::html("<html>ancestor</html>"),
+    })
+    .await;
+    let c = client(UpstreamConfig {
+        breaker_failures: 1,
+        base_url: format!("http://localhost:{}", mock.port),
+        ..config(&mock)
+    });
+    for path in ["gk-rf-chast1/statia-330", "gk-rf-chast1/aaa/bbb", "2-12729"] {
+        let err = c
+            .fetch_html(&law_doc(path), Priority::Interactive, &never())
+            .await
+            .unwrap_err();
+        assert_eq!(err, UpstreamError::NotFound, "{path}");
+    }
+    assert_eq!(
+        mock.count_path("/law/gk-rf-chast1/"),
+        0,
+        "за переадресацией не пошли"
+    );
+    let s = c.status();
+    assert_eq!(s.requests.today, 3);
+    assert_eq!(s.breaker.state, BreakerState::Closed);
+    assert_eq!(s.breaker.consecutive_failures, 0);
+    assert_eq!(s.last_class["doc"], "http_404");
+
+    // Переадресация, меняющая только косую в конце, выполняется.
+    let html = c
+        .fetch_html(&law_doc("koap"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!(html, "<html>koap</html>");
+    assert_eq!(mock.count_path("/law/koap/"), 1);
+    assert_eq!(c.status().breaker.consecutive_failures, 0);
+
+    // Адрес страницы законодательства — `/law/<путь>/`, без `/doc/`.
+    let hits = mock.hits();
+    assert_eq!(hits[0].path, "/law/gk-rf-chast1/statia-330/");
+    assert!(hits.iter().all(|h| !h.path.contains("/doc/")));
+
+    // У актов судов переадресация на другой адрес по-прежнему выполняется.
+    let html = c
+        .fetch_html(&doc("CCCCCC"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!(html, "<html>ancestor</html>");
+    assert_eq!(mock.count_path("/regular/doc/DDDDDD/"), 1);
+}
+
+#[tokio::test]
+async fn law_redirect_off_the_ancestors_is_followed_like_courts() {
+    // «Пути нет» — только переадресация на предка под /law/. Капча, главная,
+    // соседний путь — обычная обработка, как у судов: переход выполняется, а
+    // страницу капчи распознаёт источник (`upstream_blocked`).
+    const CAPTCHA: &str = "<html><form action=\"/defence/check_captcha/\"></form></html>";
+    let mock = Mock::start(|hit, _| match hit.path.as_str() {
+        "/law/gk-rf-chast1/" | "/regular/doc/CCCCCC/" => {
+            Reply::redirect(format!("/defence/check_captcha/?next={}", hit.path))
+        }
+        "/defence/check_captcha/" => Reply::html(CAPTCHA),
+        "/law/koap/" => Reply::redirect("/"),
+        "/" => Reply::html("<html>главная</html>"),
+        "/law/a/b/" => Reply::redirect("/law/a/c/"),
+        "/law/a/c/" => Reply::html("<html>сосед</html>"),
+        "/law/x/y/" => Reply::redirect("/law/x/"),
+        _ => Reply::status(404),
+    })
+    .await;
+    let c = client(UpstreamConfig {
+        base_url: mock.base(),
+        ..config(&mock)
+    });
+    let court = c
+        .fetch_html(&doc("CCCCCC"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    let law = c
+        .fetch_html(&law_doc("gk-rf-chast1"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!((court.as_str(), law.as_str()), (CAPTCHA, CAPTCHA));
+    assert_eq!(mock.count_path("/defence/check_captcha/"), 2);
+    let home = c
+        .fetch_html(&law_doc("koap"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!(home, "<html>главная</html>");
+    let sibling = c
+        .fetch_html(&law_doc("a/b"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!(sibling, "<html>сосед</html>");
+    // Предок — по-прежнему «пути нет», за переадресацией не идут.
+    let err = c
+        .fetch_html(&law_doc("x/y"), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert_eq!(err, UpstreamError::NotFound);
+    assert_eq!(mock.count_path("/law/x/"), 0);
+    assert_eq!(c.status().breaker.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn law_redirect_is_judged_against_the_requested_path() {
+    // Предок считается от исходного адреса запроса, а не от последнего
+    // перехода: возврат на исходный адрес — петля, как у судов. `/lawyer/` —
+    // не раздел законодательства, по нему идут.
+    let mock = Mock::start(|hit, _| match hit.path.as_str() {
+        "/law/k/l/" => Reply::redirect("/law/k/l/m/"),
+        "/law/k/l/m/" => Reply::redirect("/law/k/l/"),
+        "/law/q/" => Reply::redirect("/lawyer/x/"),
+        "/lawyer/x/" => Reply::html("<html>lawyer</html>"),
+        _ => Reply::status(404),
+    })
+    .await;
+    let c = client(UpstreamConfig {
+        base_url: mock.base(),
+        ..config(&mock)
+    });
+    let err = c
+        .fetch_html(&law_doc("k/l"), Priority::Interactive, &never())
+        .await
+        .unwrap_err();
+    assert_ne!(err, UpstreamError::NotFound);
+    assert!(
+        matches!(&err, UpstreamError::Unavailable { reason, .. } if reason.contains("по кругу")),
+        "{err:?}"
+    );
+    assert_eq!(mock.count_path("/law/k/l/"), 1);
+    assert_eq!(mock.count_path("/law/k/l/m/"), 1);
+    assert_eq!(c.status().breaker.consecutive_failures, 1, "петля — сбой");
+
+    let html = c
+        .fetch_html(&law_doc("q"), Priority::Interactive, &never())
+        .await
+        .unwrap();
+    assert_eq!(html, "<html>lawyer</html>");
+    assert_eq!(mock.count_path("/lawyer/x/"), 1);
 }
 
 #[tokio::test]

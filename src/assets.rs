@@ -10,7 +10,7 @@
 //! (Claude Code обрезает на 4 096, research.md, 5.2), описание инструмента —
 //! до 750, все 12 описаний вместе — до 7 000 (клиенты с полной загрузкой
 //! передают их модели при каждом запросе), описание скилла — до 1 024, тема
-//! `sudact_guide` — до 6 000. Описание называет границу применения и параметры;
+//! `sudact_guide` — до 7 000. Описание называет границу применения и параметры;
 //! поля ответа и редкие случаи объясняют примечания самих ответов.
 
 use std::fmt;
@@ -288,7 +288,7 @@ mod tests {
     /// Все описания инструментов вместе.
     const TOOL_DESCRIPTIONS_TOTAL_MAX: usize = 7000;
     const SKILL_DESCRIPTION_MAX: usize = 1024;
-    const GUIDE_TOPIC_MAX: usize = 6000;
+    const GUIDE_TOPIC_MAX: usize = 7000;
 
     /// Обязательная формулировка отчёта о выборке (architecture.md, 9.3).
     const MANDATORY_CAVEAT: &str = "оценочная статистика по доступной выборке, не генеральная";
@@ -900,5 +900,61 @@ mod tests {
             Lookup::Found(_)
         ));
         assert!(guide("source-limits").unwrap().contains("Город Москва"));
+    }
+
+    #[test]
+    fn law_claims_match_source() {
+        use crate::domain::Section;
+        // Законодательство названо там, где модель выбирает инструмент и раздел.
+        for p in Profile::ALL {
+            assert!(instructions(p).contains("scope=law"), "instructions/{p}");
+        }
+        let search = tool_description("sudact_search").unwrap();
+        assert!(search.contains("law — законодательство") && search.contains("только query"));
+        let get = tool_description("sudact_get_decision").unwrap();
+        assert!(get.contains("law (законодательство)") && get.contains("view=full"));
+        assert!(
+            tool_description("sudact_export")
+                .unwrap()
+                .contains("у law — весь текст")
+        );
+        assert!(
+            tool_description("sudact_find_candidates")
+                .unwrap()
+                .contains("без law")
+        );
+        assert!(guide("overview").unwrap().contains("sudact://act/law/"));
+
+        // Пример пути — настоящий путь акта: начало и конец из выдачи law.
+        let example = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330";
+        let id = crate::domain::DocId::parse_law(example).unwrap();
+        assert_eq!(
+            crate::mcp::acts::act_uri(Section::Law, &id),
+            format!("sudact://act/law/{example}")
+        );
+        for text in [get, guide("overview").unwrap()] {
+            assert!(text.contains("gk-rf-chast1/…/statia-330"));
+        }
+
+        // «doc_ajax закрыт в разделах судов, у law открыт» — по robots.txt.
+        let robots = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sudact/2026-12-01/robots.txt"),
+        )
+        .unwrap();
+        let disallowed: Vec<&str> = robots
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("Disallow:"))
+            .map(str::trim)
+            .collect();
+        for s in Section::ALL {
+            let ajax = format!("/{s}/doc_ajax/");
+            assert_eq!(
+                disallowed.contains(&ajax.as_str()),
+                s != Section::Law,
+                "{ajax}"
+            );
+        }
+        assert!(guide("source-limits").unwrap().contains("у `law` открыт"));
     }
 }

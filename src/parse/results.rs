@@ -7,6 +7,10 @@
 //!
 //! Списки `ul.results.d` и пункты `li.wos` — навигация страниц раздела и суда,
 //! а не карточки. Пункт «Документ снят с публикации» (без ссылки) пропускается.
+//!
+//! Карточка законодательства: заголовок — `h4 > b > a` со ссылкой
+//! `/law/<путь>?law-txt=…`, место совпадения в акте — `div.subtitle` (строки
+//! через `<br>`), фрагмент — `div.sub`; `div.b-justice` нет.
 
 use std::sync::LazyLock;
 
@@ -14,9 +18,10 @@ use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 
 use super::ParseError;
-use super::links::{doc_link, page_param, split_court};
+use super::links::{card_link, page_param, split_court};
 use super::text::{
     collapse_ws, ellipsize, fold, has_class, inline_text, inline_text_of, inline_text_skipping,
+    nodes_to_text,
 };
 use crate::domain::case_number::{find_case_numbers, normalize_case_number};
 use crate::domain::dates::first_date;
@@ -33,10 +38,14 @@ pub(crate) fn sel(css: &str) -> Selector {
 
 static CARD_ITEMS: LazyLock<Selector> = LazyLock::new(|| sel("ul.results:not(.d) > li:not(.wos)"));
 static CARD_LINK: LazyLock<Selector> = LazyLock::new(|| sel("h4 a[href]"));
+static LAW_CARD_LINK: LazyLock<Selector> = LazyLock::new(|| sel("h4 > b > a[href]"));
+static LAW_SUBTITLE: LazyLock<Selector> = LazyLock::new(|| sel("div.subtitle"));
+static LAW_SNIPPET: LazyLock<Selector> = LazyLock::new(|| sel("div.sub"));
 static JUSTICE: LazyLock<Selector> = LazyLock::new(|| sel("div.b-justice"));
 static ADDUTION: LazyLock<Selector> = LazyLock::new(|| sel("div.addution"));
 static H4: LazyLock<Selector> = LazyLock::new(|| sel("h4"));
 static PROMPTING: LazyLock<Selector> = LazyLock::new(|| sel("[class*=\"prompting\"]"));
+static ERRORLIST_ITEMS: LazyLock<Selector> = LazyLock::new(|| sel("ul.errorlist li"));
 static PAGE_NEXT_LINK: LazyLock<Selector> = LazyLock::new(|| sel(".page-next a[href]"));
 static PAGER_ACTIVE: LazyLock<Selector> = LazyLock::new(|| sel("ul.pager li.active"));
 static PAGER_LINKS: LazyLock<Selector> = LazyLock::new(|| sel("ul.pager a[href]"));
@@ -61,11 +70,14 @@ pub struct ResultsList {
     pub relaxed_notice: bool,
     /// Вместо выдачи — лента свежих актов раздела (`ul.results2`) без карточек выдачи.
     pub feed_only: bool,
+    /// Сообщение формы поиска «Произошла ошибка: …» (`div.prompting3` со списком
+    /// `ul.errorlist`): сайт отклонил параметры и не искал. Текст пунктов списка.
+    pub form_error: Option<String>,
 }
 
 /// Разбирает HTML с карточками выдачи (поле `content` ответа `doc_ajax` или страницу
 /// целиком). Инвариант: у каждой карточки есть ссылка `/раздел/doc/ID/` того же
-/// раздела, иначе [`ParseError`].
+/// раздела (у законодательства — `/law/<путь>/`), иначе [`ParseError`].
 pub fn parse_results_html(section: Section, html: &str) -> Result<ResultsList, ParseError> {
     let doc = Html::parse_document(html);
     results_from_doc(section, &doc)
@@ -86,7 +98,32 @@ pub(crate) fn results_from_doc(section: Section, doc: &Html) -> Result<ResultsLi
         not_found_notice: notice.contains("не найден"),
         relaxed_notice: notice.contains("возможно вы искали"),
         feed_only: landing_feed(root),
+        form_error: form_error(root),
         cards,
+    })
+}
+
+/// Сообщение формы поиска «Произошла ошибка: <ul class="errorlist"><li>…</li></ul>»
+/// (doc_ajax_arbitral_court_rejected.json): пункты списка через «; ».
+///
+/// Блок должен начинаться с этой фразы: пустая выдача повторяет слова запроса в том
+/// же `div.prompting3` (doc_ajax_law_empty.json), и запрос «произошла ошибка …» —
+/// не отказ сайта.
+pub(crate) fn form_error(scope: ElementRef<'_>) -> Option<String> {
+    scope.select(&PROMPTING).find_map(|p| {
+        if !fold(&inline_text(p)).starts_with("произошла ошибка") {
+            return None;
+        }
+        let items: Vec<String> = p
+            .select(&ERRORLIST_ITEMS)
+            .map(inline_text)
+            .filter(|t| !t.is_empty())
+            .collect();
+        Some(if items.is_empty() {
+            "сайт сообщил об ошибке без пояснения".to_string()
+        } else {
+            items.join("; ")
+        })
     })
 }
 
@@ -189,7 +226,13 @@ pub(crate) fn parse_justice(el: ElementRef<'_>) -> Justice {
 
 /// Карточка из `li`. `Ok(None)` — пункт «Документ снят с публикации».
 fn parse_card(section: Section, li: ElementRef<'_>, n: usize) -> Result<Option<Card>, ParseError> {
-    let Some(link) = li.select(&CARD_LINK).next() else {
+    let law = section == Section::Law;
+    // У законодательства ссылка есть и в `div.subtitle`: заголовок — из `h4 > b > a`.
+    let link = law
+        .then(|| li.select(&LAW_CARD_LINK).next())
+        .flatten()
+        .or_else(|| li.select(&CARD_LINK).next());
+    let Some(link) = link else {
         if fold(&inline_text(li)).contains("снят с публикации") {
             return Ok(None);
         }
@@ -198,9 +241,14 @@ fn parse_card(section: Section, li: ElementRef<'_>, n: usize) -> Result<Option<C
         )));
     };
     let href = link.value().attr("href").unwrap_or_default();
-    let doc = doc_link(href).ok_or_else(|| {
+    let doc = card_link(section, href).ok_or_else(|| {
+        let target = if law {
+            "/law/путь/"
+        } else {
+            "/раздел/doc/ID/"
+        };
         ParseError::new(format!(
-            "ссылка карточки выдачи № {n} не ведёт на страницу акта /раздел/doc/ID/"
+            "ссылка карточки выдачи № {n} не ведёт на страницу акта {target}"
         ))
     })?;
     if doc.section != section {
@@ -210,6 +258,27 @@ fn parse_card(section: Section, li: ElementRef<'_>, n: usize) -> Result<Option<C
         )));
     }
     let title = inline_text(link);
+    if law {
+        // Адрес — без `?law-txt=…`: текст запроса в ответ не попадает.
+        return Ok(Some(Card {
+            url: doc.url(),
+            doc_id: doc.doc_id,
+            section,
+            sudact_title: title,
+            court: None,
+            court_canonical: None,
+            category: None,
+            dispute: None,
+            case_number: None,
+            snippet: li
+                .select(&LAW_SNIPPET)
+                .next()
+                .map(|el| clean_snippet(&inline_text(el)))
+                .unwrap_or_default(),
+            law_part: li.select(&LAW_SUBTITLE).next().and_then(law_part),
+            title_date: None,
+        }));
+    }
     let justice_el = li.select(&JUSTICE).next();
     let justice = justice_el.map(parse_justice).unwrap_or_default();
     let anchor = justice_el.or_else(|| li.select(&H4).next());
@@ -227,15 +296,30 @@ fn parse_card(section: Section, li: ElementRef<'_>, n: usize) -> Result<Option<C
         dispute: justice.dispute,
         case_number,
         snippet,
+        law_part: None,
     }))
 }
 
 /// Фрагмент текста: всё, что в карточке после `div.b-justice`, без разметки.
 fn snippet_after(anchor: ElementRef<'_>) -> String {
-    let text = inline_text_of(anchor.next_siblings());
-    let text = collapse_ws(&text);
+    clean_snippet(&inline_text_of(anchor.next_siblings()))
+}
+
+/// Фрагмент без лишних пробелов и начального многоточия, не длиннее предела.
+fn clean_snippet(text: &str) -> String {
+    let text = collapse_ws(text);
     let text = text.trim_start_matches(['.', '…']).trim_start();
     ellipsize(text, SNIPPET_MAX_CHARS)
+}
+
+/// Место совпадения в акте законодательства: строки `div.subtitle` через « › ».
+fn law_part(subtitle: ElementRef<'_>) -> Option<String> {
+    let lines: Vec<String> = nodes_to_text([*subtitle])
+        .lines()
+        .map(collapse_ws)
+        .filter(|l| !l.is_empty())
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" › "))
 }
 
 /// Номер без хвоста прежних номеров: sudact дописывает их в скобках и после
@@ -415,6 +499,57 @@ mod tests {
         let feed = "<ul class=\"results2\"><li><h4><a href=\"/regular/doc/T13cdsfA411P/\">Решение</a></h4></li></ul>";
         let r = parse_results_html(Section::Regular, feed).unwrap();
         assert!(r.feed_only && r.cards.is_empty());
+    }
+
+    #[test]
+    fn law_cards() {
+        let html = li(
+            "<div class=\"bookmarkBlock\"><div id=\"bookmark_law_Jqlk9EXMNfm1\"></div></div>\
+             <span class=\"numb\">1.</span>\
+             <h4><b><a href=\"/law/postanovlenie-n-326?law-txt=%D0%BD\">Постановление N 326<br> \"Об установлении\"</a></b></h4>\
+             <div class=\"subtitle\"><h4><a href=\"/law/postanovlenie-n-326?law-txt=%D0%BD\"><p>Приложение. Положение<br>\
+             3. Создание комиссий<br> </p></a></h4></div>\
+             <div class=\"sub\">\n ...Статья 521.  <span class=\"snippet_equal\"> Неустойка </span>  за недопоставку № 2-1/2025 \n</div><br>",
+        );
+        let r = parse_results_html(Section::Law, &html).unwrap();
+        let c = &r.cards[0];
+        assert_eq!(c.doc_id.as_str(), "postanovlenie-n-326");
+        assert_eq!(c.url, "https://sudact.ru/law/postanovlenie-n-326/");
+        assert_eq!(c.sudact_title, "Постановление N 326 \"Об установлении\"");
+        assert_eq!(
+            c.law_part.as_deref(),
+            Some("Приложение. Положение › 3. Создание комиссий")
+        );
+        assert_eq!(
+            c.snippet,
+            "Статья 521. Неустойка за недопоставку № 2-1/2025"
+        );
+        assert_eq!((c.case_number.as_ref(), c.title_date), (None, None));
+        assert_eq!(c.court, None);
+
+        // Пустой `div.subtitle` и `div.sub` — нет места и фрагмента.
+        let html = li(
+            "<h4><b><a href=\"/law/gk-rf-chast1?law-txt=x\">ГК РФ</a></b></h4>\
+             <div class=\"subtitle\"><h4><a href=\"/law/gk-rf-chast1?law-txt=x\"><p></p></a></h4></div>\
+             <div class=\"sub\">\n\n</div>",
+        );
+        let c = &parse_results_html(Section::Law, &html).unwrap().cards[0];
+        assert_eq!((c.law_part.as_deref(), c.snippet.as_str()), (None, ""));
+
+        // Ссылка на акт суда или служебную страницу — не карточка законодательства.
+        for href in [
+            "/regular/doc/T13cdsfA411P/",
+            "/law/doc/Jqlk9EXMNfm1/",
+            "/law/",
+        ] {
+            let html = li(&format!("<h4><b><a href=\"{href}\">Акт</a></b></h4>"));
+            let e = parse_results_html(Section::Law, &html).unwrap_err();
+            assert!(e.detail.contains("/law/путь/"), "{href}: {e}");
+        }
+        // И наоборот: ссылка на законодательство в выдаче суда.
+        let html = li("<h4><a href=\"/law/gk-rf-chast1/\">ГК</a></h4>");
+        let e = parse_results_html(Section::Regular, &html).unwrap_err();
+        assert!(e.detail.contains("/раздел/doc/ID/"), "{e}");
     }
 
     #[test]

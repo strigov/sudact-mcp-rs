@@ -23,6 +23,8 @@ pub struct FindCourtInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CourtSource {
+    /// Автодополнение sudact: ровно то название, которое сайт принимает в фильтре.
+    Autocomplete,
     /// Накопленный справочник сервера.
     Directory,
     /// Выдача sudact по этому вызову.
@@ -32,7 +34,8 @@ pub enum CourtSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CourtCandidate {
     pub section: Section,
-    /// Точное название для фильтра `court` (без хвоста категории).
+    /// Название суда. У `from: autocomplete` — точный вид фильтра `court`; прочие
+    /// названия (из карточек) `sudact_search` сам приводит к нему автодополнением.
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub court_id: Option<EntityId>,

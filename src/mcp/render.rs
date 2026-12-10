@@ -33,7 +33,9 @@ use serde_json::Value;
 
 use super::acts;
 use crate::api::*;
-use crate::domain::{Card, Header, PageLinks, Quoted, Section, ToolError, case_numbers_match};
+use crate::domain::{
+    Card, Header, LawNav, PageLinks, Quoted, Section, ToolError, case_numbers_match,
+};
 use crate::parse::parts::GAP;
 
 /// Записать строку в буфер (ошибка записи в `String` невозможна).
@@ -278,7 +280,8 @@ pub fn short_title(title: &str, case_number: Option<&str>) -> String {
 
 /// Карточка выдачи: метка, заголовок сайта, суд, категория или суть спора,
 /// номер дела, ссылка, фрагмент. `short` — заголовок без цепочки номеров
-/// ([`short_title`]).
+/// ([`short_title`]). У законодательства — место в акте и только ссылка:
+/// `doc_id` — путь из неё.
 fn push_card(o: &mut String, mark: &str, c: &Card, show_section: bool, short: bool) {
     let title = if c.sudact_title.trim().is_empty() {
         "(без заголовка)".to_string()
@@ -308,7 +311,19 @@ fn push_card(o: &mut String, mark: &str, c: &Card, show_section: bool, short: bo
     if let Some(d) = &c.dispute {
         ln!(o, "   Суть спора: {}", one_line(d));
     }
-    ln!(o, "   {} (doc_id: {})", c.url, c.doc_id);
+    if c.section == Section::Law {
+        if let Some(p) = c
+            .law_part
+            .as_deref()
+            .map(one_line)
+            .filter(|p| !p.is_empty())
+        {
+            ln!(o, "   Место в акте: {p}");
+        }
+        ln!(o, "   {}", c.url);
+    } else {
+        ln!(o, "   {} (doc_id: {})", c.url, c.doc_id);
+    }
     if !c.snippet.trim().is_empty() {
         ln!(o, "   Фрагмент: «{}»", one_line(&c.snippet));
     }
@@ -738,22 +753,85 @@ fn shown_ranges(offset: usize, len: usize, gap: Option<TextGap>) -> Vec<(usize, 
     vec![(offset, g.start), (g.end, g.end + (after - marker))]
 }
 
+/// Навигация законодательства до текста: акт (первая крошка — в её
+/// названии редакция), путь в нём, соседние узлы, поиск практики по статье
+/// (готовый вызов — только для статьи кодекса, иначе — страница `url`).
+fn push_law_nav(o: &mut String, nav: &LawNav, url: &str) {
+    if let Some((root, path)) = nav.breadcrumbs.split_first() {
+        ln!(o, "Акт: {} — {}", one_line(&root.title), root.url);
+        if !path.is_empty() {
+            let titles: Vec<String> = path.iter().map(|l| one_line(&l.title)).collect();
+            ln!(o, "Путь: {}", titles.join(" › "));
+        }
+    }
+    if let Some(l) = &nav.prev {
+        ln!(o, "← Назад: {} — {}", one_line(&l.title), l.url);
+    }
+    if let Some(l) = &nav.next {
+        ln!(o, "→ Вперёд: {} — {}", one_line(&l.title), l.url);
+    }
+    if let Some(a) = nav.practice_search_article() {
+        ln!(
+            o,
+            "Судебная практика по статье: sudact_search article = \"{}\"",
+            one_line(a)
+        );
+    } else if let Some(a) = &nav.practice_article {
+        ln!(
+            o,
+            "Судебная практика по статье {} есть на странице sudact: {url}",
+            one_line(a)
+        );
+    }
+}
+
+/// Оглавление законодательства после текста: при усечении оно теряется первым.
+/// Отступ — от самого мелкого уровня в показанном списке: отобранный по
+/// `find` список не начинается с глубокого отступа, вложенность сохраняется.
+fn push_law_toc(o: &mut String, nav: &LawNav) {
+    if nav.contents.is_empty() {
+        return;
+    }
+    ln!(o);
+    if nav.contents.len() == nav.contents_total {
+        ln!(o, "Оглавление ({}):", nav.contents_total);
+    } else {
+        ln!(
+            o,
+            "Оглавление ({} из {}):",
+            nav.contents.len(),
+            nav.contents_total
+        );
+    }
+    let top = nav.contents.iter().map(|e| e.level).min().unwrap_or(1);
+    for e in &nav.contents {
+        let indent = "  ".repeat(1 + usize::from(e.level - top));
+        ln!(o, "{indent}- {} — {}", one_line(&e.link.title), e.link.url);
+    }
+}
+
 impl Render for DecisionOutput {
     fn render(&self) -> String {
         let mut o = String::new();
+        let law = self.section == Section::Law;
         ln!(o, "{}", one_line(&self.sudact_title));
         let cache = if self.from_cache {
             "; из кэша"
         } else {
             ""
         };
-        ln!(
-            o,
-            "{} — {} (doc_id: {}){cache}",
-            section_label(self.section),
-            self.url,
-            self.doc_id
-        );
+        if law {
+            // doc_id законодательства — путь из ссылки.
+            ln!(o, "{} — {}{cache}", section_label(self.section), self.url);
+        } else {
+            ln!(
+                o,
+                "{} — {} (doc_id: {}){cache}",
+                section_label(self.section),
+                self.url,
+                self.doc_id
+            );
+        }
         let mut facts = Vec::new();
         match (&self.court_canonical, &self.court) {
             (Some(c), _) | (None, Some(c)) => {
@@ -767,10 +845,19 @@ impl Render for DecisionOutput {
         if !facts.is_empty() {
             ln!(o, "{}", facts.join("; "));
         }
-        ln!(o);
-        push_header(&mut o, &self.header, "");
+        if let Some(nav) = &self.law {
+            push_law_nav(&mut o, nav, &self.url);
+        }
+        // У закона реквизитов шапки нет: пустой перечень не выводится.
+        if !law {
+            ln!(o);
+            push_header(&mut o, &self.header, "");
+        }
 
-        if let Some(t) = &self.text {
+        // Пустой текст узла законодательства (только оглавление) — без блока текста.
+        if let Some(t) = &self.text
+            && !(t.is_empty() && self.char_count == 0)
+        {
             let ranges = shown_ranges(self.offset, char_len(t), self.gap);
             let shown: Vec<String> = ranges
                 .iter()
@@ -809,6 +896,9 @@ impl Render for DecisionOutput {
                 ln!(o, "[offset {}] «{}»", f.offset, one_line(&f.text));
             }
         }
+        if let Some(nav) = &self.law {
+            push_law_toc(&mut o, nav);
+        }
         if !self.related.is_empty() {
             ln!(o);
             ln!(o, "Другие акты этого дела ({}):", self.related.len());
@@ -833,8 +923,34 @@ impl Render for DecisionOutput {
             return text;
         }
         self.truncated = true;
-        let note = self.notes.len();
+        let mut note = self.notes.len();
         self.notes.push(String::new());
+
+        // Оглавление законодательства уходит раньше текста: оно целиком в ресурсе акта.
+        if let Some(total) = self
+            .law
+            .as_ref()
+            .filter(|l| !l.contents.is_empty())
+            .map(|l| l.contents_total)
+        {
+            let uri = acts::act_uri(self.section, &self.doc_id);
+            loop {
+                let shown = self.law.as_ref().map_or(0, |l| l.contents.len());
+                self.notes[note] = format!(
+                    "ответ усечён: оглавление показано не полностью ({shown} из {total} пунктов); целиком — в ресурсе {uri}."
+                );
+                let text = self.render();
+                if char_len(&text) <= max {
+                    return text;
+                }
+                if self.law.as_mut().and_then(|l| l.contents.pop()).is_none() {
+                    break;
+                }
+            }
+            // Без оглавления всё ещё длинно: режется текст, примечание о нём — отдельное.
+            note = self.notes.len();
+            self.notes.push(String::new());
+        }
 
         if let Some(full) = self.text.take() {
             // Оценка места под текст: всё остальное плюс запас на примечание и строку продолжения.
@@ -919,7 +1035,8 @@ impl DecisionOutput {
     }
 }
 
-/// В ответе весь текст акта: с начала, до конца и без продолжения.
+/// В ответе весь текст акта: с начала, до конца и без продолжения; у
+/// законодательства — и всё оглавление.
 pub fn decision_is_complete(d: &DecisionOutput) -> bool {
     d.next_offset.is_none()
         && d.offset == 0
@@ -927,6 +1044,9 @@ pub fn decision_is_complete(d: &DecisionOutput) -> bool {
         && d.text
             .as_deref()
             .is_some_and(|t| char_len(t) == d.char_count)
+        && d.law
+            .as_ref()
+            .is_none_or(|l| l.contents.len() == l.contents_total)
 }
 
 // ---------------------------------------------------------------- sudact_find_case
@@ -1028,16 +1148,22 @@ impl Render for FindCourtOutput {
             ln!(o, "Суды ({}):", self.courts.len());
             for (i, c) in self.courts.iter().enumerate() {
                 let from = match c.from {
+                    CourtSource::Autocomplete => "автодополнение sudact, точное название для court",
                     CourtSource::Directory => "справочник сервера",
                     CourtSource::Site => "выдача sudact",
                 };
+                // У варианта автодополнения число встреч неизвестно, если суд не в справочнике.
+                let seen = if c.from == CourtSource::Autocomplete && c.seen == 0 {
+                    String::new()
+                } else {
+                    format!("; встречался: {}", group_digits(c.seen))
+                };
                 ln!(
                     o,
-                    "{}. {} — раздел {}; встречался: {}; источник: {from}",
+                    "{}. {} — раздел {}{seen}; источник: {from}",
                     i + 1,
                     one_line(&c.name),
                     c.section.as_str(),
-                    group_digits(c.seen)
                 );
                 if let Some(u) = &c.url {
                     ln!(o, "   {u}");
@@ -1598,6 +1724,8 @@ fn push_export_file(o: &mut String, num: usize, f: &ExportFile) {
         (Some(r), Some(full)) => format!("{r}, в полном объёме {full}"),
         (Some(r), None) => r.clone(),
         (None, Some(full)) => format!("в полном объёме {full}"),
+        // У законодательства дат судебного акта нет: извлекать было нечего.
+        (None, None) if f.section == Section::Law => "законодательство".into(),
         (None, None) => "даты не извлечены".into(),
     });
     facts.push(format!("{} симв.", group_digits(f.chars as u64)));

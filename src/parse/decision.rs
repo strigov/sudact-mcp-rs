@@ -21,7 +21,6 @@ use std::sync::LazyLock;
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 
-use super::ParseError;
 use super::header::extract_header;
 use super::links::{canonical_urls, doc_link, entity_link};
 use super::parts::mark_parts;
@@ -30,6 +29,7 @@ use super::text::{
     NodeRef, Visit, Visitor, collapse_ws, fold, has_class, inline_text, is_ad, is_block,
     is_heading, is_skipped, nodes_to_text_until, short_inline_text, walk,
 };
+use super::{ParseError, law};
 use crate::domain::ids::{DocRef, EntityKind, doc_url};
 use crate::domain::{Decision, DocId, EntityLink, PARSER_VERSION, PageLinks, RelatedDoc, Section};
 
@@ -44,7 +44,14 @@ static CAPTCHA_ATTRS: LazyLock<Selector> = LazyLock::new(|| {
          form[action*=\"captcha\" i], img[src*=\"captcha\" i]",
     )
 });
-static CONTENT: LazyLock<Selector> = LazyLock::new(|| sel("hr.hr-h1, ul.results, ul.results2"));
+/// Признаки страницы с содержанием: акт, выдача, лента и страница законодательства
+/// (на странице главы или раздела нет ни `hr.hr-h1`, ни списков).
+static CONTENT: LazyLock<Selector> = LazyLock::new(|| {
+    sel(
+        "hr.hr-h1, ul.results, ul.results2, #law_text_body, div[id^=\"lawchunkbody_\"], \
+         div.breadcrumbs, div[class*=\"m_level_\"]",
+    )
+});
 
 /// «Последние документы по делу», «Показать все документы по этому делу», «Документы дела».
 static RELATED_HEADING: LazyLock<Regex> = LazyLock::new(|| {
@@ -82,11 +89,15 @@ const CAPTCHA_PHRASES: &[&str] = &[
 ];
 
 /// Разбирает страницу акта. Инварианты: непустой заголовок и непустой текст.
+/// Страница законодательства разбирается по своим правилам ([`law`]).
 pub fn parse_decision(
     section: Section,
     doc_id: &DocId,
     html: &str,
 ) -> Result<Decision, ParseError> {
+    if section == Section::Law {
+        return law::parse_law_page(doc_id, html);
+    }
     let doc = Html::parse_document(html);
     let root = doc.root_element();
     check_doc_identity(root, section, doc_id)?;
@@ -134,6 +145,7 @@ pub fn parse_decision(
         related,
         links,
         parser_version: PARSER_VERSION,
+        law: None,
     })
 }
 
@@ -187,7 +199,8 @@ fn check_doc_identity(
     }
 }
 
-fn page_title(root: ElementRef<'_>) -> Option<String> {
+/// Заголовок страницы: `h1`, иначе `<title>` без « :: СудАкт.ру».
+pub(crate) fn page_title(root: ElementRef<'_>) -> Option<String> {
     let h1 = root
         .select(&H1)
         .next()

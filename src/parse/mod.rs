@@ -4,8 +4,10 @@
 //! - разбор страниц — на CSS-селекторах (`scraper`); регулярные выражения — только
 //!   для текста акта (шапка, части текста);
 //! - у каждой функции есть инварианты: у карточки выдачи — ссылка
-//!   `/раздел/doc/идентификатор/` того же раздела, у акта — заголовок и непустой
-//!   текст. Нарушение — [`ParseError`] (класс `mismatch`), а не пустой результат;
+//!   `/раздел/doc/идентификатор/` того же раздела (у законодательства —
+//!   `/law/<путь>/`), у акта — заголовок и непустой текст (у страницы
+//!   законодательства — текст или оглавление). Нарушение — [`ParseError`]
+//!   (класс `mismatch`), а не пустой результат;
 //! - текст со страниц сайта — недоверенные данные: в сообщения об ошибках разбора
 //!   он не переносится, только описание того, какой структуры не оказалось.
 
@@ -14,6 +16,7 @@ pub mod autocomplete;
 pub mod decision;
 pub mod forms;
 pub mod header;
+pub mod law;
 pub mod listing;
 pub mod parts;
 pub mod results;
@@ -41,12 +44,25 @@ use crate::domain::{PARSER_VERSION, UpstreamError};
 pub struct ParseError {
     /// Чего не оказалось на странице — по-русски, без текста со страницы.
     pub detail: String,
+    /// Пришла исправная страница, но другого узла: канонический адрес страницы
+    /// законодательства ведёт на другой путь. Значит, запрошенного пути на
+    /// сайте нет: слой доступа отвечает «не найдено», а не сбоем разбора.
+    pub foreign: bool,
 }
 
 impl ParseError {
     pub(crate) fn new(detail: impl Into<String>) -> Self {
         ParseError {
             detail: detail.into(),
+            foreign: false,
+        }
+    }
+
+    /// Чужая страница: другой узел законодательства (поле `foreign`).
+    pub(crate) fn foreign(detail: impl Into<String>) -> Self {
+        ParseError {
+            foreign: true,
+            ..ParseError::new(detail)
         }
     }
 }
@@ -75,5 +91,7 @@ mod tests {
             }
         );
         assert_eq!(ParseError::new("x").to_string(), "x");
+        assert!(!ParseError::new("x").foreign);
+        assert!(ParseError::foreign("x").foreign);
     }
 }

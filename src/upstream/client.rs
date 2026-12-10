@@ -122,7 +122,11 @@ impl Outcome {
 
     fn is_problem(&self) -> bool {
         match self {
-            Outcome::Class(c) => !matches!(c, ResponseClass::Ok | ResponseClass::Empty),
+            // Отказ сайта по вводу (`rejected`) — не сбой сайта.
+            Outcome::Class(c) => !matches!(
+                c,
+                ResponseClass::Ok | ResponseClass::Empty | ResponseClass::Rejected
+            ),
             Outcome::Pending | Outcome::Cancelled | Outcome::Redirect(_) => false,
             Outcome::Http(code) => !(200..300).contains(code),
             Outcome::Network | Outcome::Timeout | Outcome::TooLarge => true,
@@ -137,6 +141,7 @@ fn ajax_outcome(o: &AjaxOutcome) -> Outcome {
         AjaxOutcome::NotJson => Outcome::Class(ResponseClass::Blocked),
         AjaxOutcome::Landing => Outcome::Class(ResponseClass::Landing),
         AjaxOutcome::Mismatch(_) => Outcome::Class(ResponseClass::Mismatch),
+        AjaxOutcome::Rejected(_) => Outcome::Class(ResponseClass::Rejected),
     }
 }
 
@@ -203,6 +208,25 @@ struct Call {
     section: Section,
     addr: Addr,
     headers: HeaderMap,
+    /// Перенаправление на предка запрошенного пути — «страницы нет»
+    /// ([`moved_to_ancestor`]).
+    moved_is_not_found: bool,
+}
+
+/// Перенаправление ведёт на строгого предка запрошенного пути под `/law/`
+/// (или на сам `/law/`). Страницу законодательства с несуществующим путём
+/// sudact переадресует на ближайший существующий узел: это «нет такой
+/// страницы», а не сбой сайта. `from` — исходный адрес запроса (первый в
+/// цепочке), а не адрес последнего перехода: возврат на исходный адрес —
+/// петля, а не предок. `/law` сравнивается по границе сегмента: `/lawyer/` —
+/// не раздел законодательства. Смена только косой в конце, капча, главная и
+/// любой другой адрес — не предок: по ним идут, как у судов.
+fn moved_to_ancestor(from: &str, to: &Url) -> bool {
+    Url::parse(from).is_ok_and(|from| {
+        let t = to.path().trim_end_matches('/');
+        let f = from.path().trim_end_matches('/');
+        (t == "/law" || t.starts_with("/law/")) && f.starts_with(&format!("{t}/"))
+    })
 }
 
 fn html_headers() -> HeaderMap {
@@ -459,6 +483,7 @@ impl SudactClient {
             section,
             addr: Addr::Fixed(url),
             headers: html_headers(),
+            moved_is_not_found: matches!(target, PageTarget::Doc(d) if d.section == Section::Law),
         };
         inner
             .exchange(&call, prio, cancel, ticket.pass, |body| (body, None))
@@ -484,6 +509,7 @@ impl SudactClient {
             section,
             addr: Addr::Fixed(inner.urls.autocomplete(section, kind, term, extra)),
             headers: xhr_headers(None),
+            moved_is_not_found: false,
         };
         // Адрес автодополнения строит сервер: 404 здесь — смена схемы сайта,
         // а не «нет такой страницы» (как и у адреса поиска).
@@ -506,7 +532,7 @@ impl SudactClient {
     pub fn report_failure(&self, class: ResponseClass) {
         let inner = &*self.inner;
         match class {
-            ResponseClass::Ok | ResponseClass::Empty => {}
+            ResponseClass::Ok | ResponseClass::Empty | ResponseClass::Rejected => {}
             ResponseClass::Blocked => {
                 inner.block();
             }
@@ -653,12 +679,18 @@ impl Inner {
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or_default();
-        let next = |prev: u64| now.max(prev.saturating_add(1));
-        let prev = self
-            .stamp
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| Some(next(p)))
-            .unwrap_or_else(|p| p);
-        next(prev)
+        // Цикл CAS вместо `fetch_update`: тот устарел, а `try_update` новее MSRV.
+        let mut prev = self.stamp.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(prev.saturating_add(1));
+            match self
+                .stamp
+                .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return next,
+                Err(p) => prev = p,
+            }
+        }
     }
 
     fn retry_delay(&self, retry: usize) -> Duration {
@@ -842,7 +874,9 @@ impl Inner {
     ///
     /// Перенаправления (3xx) проходятся здесь, каждый переход — отдельным
     /// запросом через очередь, ограничитель частоты, выключатель и суточный
-    /// потолок; повтор после сбоя идёт по последнему адресу цепочки.
+    /// потолок; повтор после сбоя идёт по последнему адресу цепочки. Страница
+    /// законодательства, переадресованная на предка исходного пути запроса, —
+    /// `NotFound` без перехода и без сбоя выключателя.
     /// Блокировка и сбой фиксируются, пока место в очереди ещё занято: следующий
     /// ожидающий уже видит разомкнутый выключатель.
     async fn exchange<T>(
@@ -884,6 +918,16 @@ impl Inner {
                     return Ok(value);
                 }
                 Reply::Redirect { status, to } => {
+                    if call.moved_is_not_found
+                        && let Some(target) = &to
+                        && redirect_allowed(self.urls.host(), self.urls.is_https(), target)
+                        && visited
+                            .first()
+                            .is_some_and(|from| moved_to_ancestor(from, target))
+                    {
+                        record(Outcome::Redirect(status), Some(status));
+                        return Err(UpstreamError::NotFound);
+                    }
                     let next = self.redirect_target(to, hops, &visited);
                     // Допустимый переход — обычная запись, недопустимый — предупреждение.
                     record(
@@ -1020,6 +1064,7 @@ impl Inner {
                 query: query.to_string(),
             },
             headers: xhr_headers(Some(&self.urls.search_referer(section, query))),
+            moved_is_not_found: false,
         };
         let interp = self.interp.ajax;
         // Первая пауза опроса — она же наименьшая.
@@ -1067,6 +1112,11 @@ impl Inner {
                 AjaxOutcome::NotJson => return Err(self.block()),
                 AjaxOutcome::Landing => return Err(self.fail(landing_error())),
                 AjaxOutcome::Mismatch(detail) => return Err(self.fail(mismatch(detail))),
+                // Сайт ответил исправно, но отклонил ввод: сбоем не считается.
+                AjaxOutcome::Rejected(msg) => {
+                    self.success();
+                    return Err(UpstreamError::Rejected(msg));
+                }
             }
         }
     }
@@ -1087,6 +1137,7 @@ impl Inner {
             section,
             addr: Addr::Fixed(self.urls.sync(section, query)),
             headers: html_headers(),
+            moved_is_not_found: false,
         };
         let interp = self.interp.sync;
         let outcome = self
@@ -1110,6 +1161,10 @@ impl Inner {
             AjaxOutcome::NotJson => Err(self.block()),
             AjaxOutcome::Landing => Err(self.fail(landing_error())),
             AjaxOutcome::Mismatch(detail) => Err(self.fail(mismatch(detail))),
+            AjaxOutcome::Rejected(msg) => {
+                self.success();
+                Err(UpstreamError::Rejected(msg))
+            }
             AjaxOutcome::Pending => {
                 Err(self.fail(mismatch("запасной путь ответил «поиск принят»".to_string())))
             }
@@ -1171,6 +1226,54 @@ mod tests {
         assert!(Outcome::Class(ResponseClass::Blocked).is_problem());
         assert!(!Outcome::Class(ResponseClass::Ok).is_problem());
         assert!(!Outcome::Pending.is_problem());
+    }
+
+    #[test]
+    fn moved_redirects() {
+        let to = |u: &str| Url::parse(u).unwrap();
+        let from = "https://sudact.ru/law/gk-rf-chast1/statia-330/";
+        // Предок под /law/ и сам /law/ — «пути нет».
+        for t in [
+            "https://sudact.ru/law/gk-rf-chast1/",
+            "https://sudact.ru/law/gk-rf-chast1",
+            "https://sudact.ru/law/",
+        ] {
+            assert!(moved_to_ancestor(from, &to(t)), "{t}");
+        }
+        // Только косая в конце, капча, главная, чужой путь, потомок, сосед — нет.
+        for t in [
+            "https://sudact.ru/law/gk-rf-chast1/statia-330",
+            "https://sudact.ru/defence/check_captcha/?next=/law/gk-rf-chast1/statia-330/",
+            "https://sudact.ru/",
+            "https://sudact.ru/regular/doc/T13cdsfA411P/",
+            "https://sudact.ru/law/gk-rf-chast1/statia-330/x/",
+            "https://sudact.ru/law/gk-rf-chast1/statia-33/",
+            "https://sudact.ru/law/gk-rf/",
+            "https://sudact.ru/lawyer/",
+        ] {
+            assert!(!moved_to_ancestor(from, &to(t)), "{t}");
+        }
+        // `/law` — по границе сегмента: соседний раздел с тем же началом не в счёт.
+        for (f, t) in [
+            ("https://sudact.ru/lawx/a/b/", "https://sudact.ru/lawx/a/"),
+            ("https://sudact.ru/lawx/a/b/", "https://sudact.ru/lawx/"),
+            ("https://sudact.ru/law/q/", "https://sudact.ru/lawyer/x/"),
+        ] {
+            assert!(!moved_to_ancestor(f, &to(t)), "{f} -> {t}");
+        }
+        // Возврат на сам исходный адрес — не предок (петля).
+        assert!(!moved_to_ancestor(
+            "https://sudact.ru/law/k/l/",
+            &to("https://sudact.ru/law/k/l/")
+        ));
+        assert!(!moved_to_ancestor(
+            "https://sudact.ru/law/koap",
+            &to("https://www.sudact.ru/law/koap/")
+        ));
+        assert!(!moved_to_ancestor(
+            "не адрес",
+            &to("https://sudact.ru/law/")
+        ));
     }
 
     #[test]

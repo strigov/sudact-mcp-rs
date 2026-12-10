@@ -1,6 +1,7 @@
 //! Типы предметной области. Чистая логика: не зависит от `rmcp`, `axum`, `reqwest`.
 
 pub mod case_number;
+pub mod court_name;
 pub mod dates;
 pub mod dicts;
 pub mod error;

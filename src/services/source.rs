@@ -53,6 +53,8 @@ pub struct SudactSource {
     articles: Cache<(Section, String), Vec<String>>,
     /// Варианты фамилий судей: ключ — раздел, ввод, регион и суд.
     judges: Cache<(Section, String, String, String), Vec<String>>,
+    /// Варианты названий судов: ключ — раздел и нормализованный ввод.
+    courts: Cache<(Section, String), Vec<String>>,
 }
 
 impl std::fmt::Debug for SudactSource {
@@ -89,6 +91,10 @@ impl SudactSource {
                 .max_capacity(AUTOCOMPLETE_CAPACITY)
                 .time_to_live(AUTOCOMPLETE_TTL)
                 .build(),
+            courts: Cache::builder()
+                .max_capacity(AUTOCOMPLETE_CAPACITY)
+                .time_to_live(AUTOCOMPLETE_TTL)
+                .build(),
         }
     }
 
@@ -99,7 +105,8 @@ impl SudactSource {
 
     /// Акт только из кэша документов, без обращения к сайту. Сохранённая
     /// страница разбирается текущей версией разбора; если она больше не
-    /// разбирается — `None` (акт будет перечитан с сайта).
+    /// разбирается (в том числе оказалась чужой страницей законодательства) —
+    /// `None` (акт будет перечитан с сайта).
     pub async fn decision_cached(&self, doc: &DocRef) -> Option<Decision> {
         let cached = match self.store.get_document(doc).await {
             Ok(Some(c)) => c,
@@ -189,14 +196,26 @@ impl SudactSource {
         }
     }
 
-    /// Разбор полученной страницы акта: капча, разбор, кэш, суд.
+    /// Разбор полученной страницы акта: капча, разбор, кэш, суд. Чужая страница
+    /// законодательства (канонический адрес — другой путь: сайт переадресовал
+    /// несуществующий путь на другой узел) — «не найдено», а не сбой
+    /// выключателя: сайт ответил исправно.
     async fn decision_from_html(
         &self,
         doc: &DocRef,
         html: String,
     ) -> Result<Decision, UpstreamError> {
-        let d =
-            parse::parse_decision(doc.section, &doc.doc_id, &html).map_err(|e| self.mismatch(e))?;
+        let d = match parse::parse_decision(doc.section, &doc.doc_id, &html) {
+            Ok(d) => d,
+            Err(e) if e.foreign && doc.section == Section::Law => {
+                tracing::info!(
+                    section = doc.section.as_str(),
+                    "страница законодательства другого пути: путь не найден"
+                );
+                return Err(UpstreamError::NotFound);
+            }
+            Err(e) => return Err(self.mismatch(e)),
+        };
         self.client.report_success();
         if let Err(e) = self.store.put_document(doc, &html, PARSER_VERSION).await {
             tracing::warn!(error = %e, section = doc.section.as_str(), "акт не сохранён в кэш");
@@ -340,6 +359,36 @@ impl Upstream for SudactSource {
         let v = self.autocomplete_variants(&body)?;
         self.judges.insert(key, v.clone()).await;
         Ok(v)
+    }
+
+    async fn court_variants(
+        &self,
+        section: Section,
+        term: &str,
+    ) -> Result<Option<Vec<String>>, UpstreamError> {
+        let key = (section, term_key(term));
+        if let Some(v) = self.courts.get(&key).await {
+            tracing::debug!(
+                section = section.as_str(),
+                cache = "hit",
+                "автодополнение суда из памяти"
+            );
+            return Ok(Some(v));
+        }
+        let body = self
+            .client
+            .autocomplete(
+                section,
+                AutocompleteKind::Court,
+                term,
+                &[],
+                Priority::Interactive,
+                &CancellationToken::new(),
+            )
+            .await?;
+        let v = self.autocomplete_variants(&body)?;
+        self.courts.insert(key, v.clone()).await;
+        Ok(Some(v))
     }
 
     async fn judge_page(

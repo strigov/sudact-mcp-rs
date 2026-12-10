@@ -21,6 +21,8 @@ pub enum ResponseClass {
     Blocked,
     /// Ответ 200, но ожидаемой структуры нет.
     Mismatch,
+    /// Сайт отклонил параметры поиска сообщением формы («Произошла ошибка: …»).
+    Rejected,
 }
 
 impl ResponseClass {
@@ -32,6 +34,7 @@ impl ResponseClass {
             ResponseClass::Landing => "landing",
             ResponseClass::Blocked => "blocked",
             ResponseClass::Mismatch => "mismatch",
+            ResponseClass::Rejected => "rejected",
         }
     }
 }
@@ -74,6 +77,10 @@ pub enum UpstreamError {
     /// Вызов отменён клиентом.
     #[error("запрос отменён")]
     Cancelled,
+    /// Сайт отклонил параметры поиска сообщением формы (текст сайта). Сбоем
+    /// источника не считается: ошибка во вводе.
+    #[error("sudact отклонил параметры поиска: {0}")]
+    Rejected(String),
 }
 
 impl UpstreamError {
@@ -83,6 +90,7 @@ impl UpstreamError {
             UpstreamError::Timeout(_) => Some(ResponseClass::Incomplete),
             UpstreamError::Blocked { .. } => Some(ResponseClass::Blocked),
             UpstreamError::Mismatch { .. } => Some(ResponseClass::Mismatch),
+            UpstreamError::Rejected(_) => Some(ResponseClass::Rejected),
             _ => None,
         }
     }
@@ -217,13 +225,39 @@ impl From<UpstreamError> for ToolError {
             )
             .with_action("Повторите завтра или уменьшите объём работы."),
             UpstreamError::Cancelled => ToolError::new(ErrorCode::Internal, "Вызов отменён."),
+            // Единственный известный отказ — название суда не из списка сайта.
+            UpstreamError::Rejected(msg) if fold_lower(&msg).contains("суд") => ToolError::new(
+                ErrorCode::UnknownFilterValue,
+                format!("court: sudact отклонил название суда («{msg}»). Это не пустой результат."),
+            )
+            .with_action(
+                "Возьмите точное название из sudact_find_court и передайте его в court без изменений.",
+            ),
+            UpstreamError::Rejected(msg) => ToolError::new(
+                ErrorCode::InvalidArgument,
+                format!("sudact отклонил параметры поиска: «{msg}». Это не пустой результат."),
+            )
+            .with_action("Проверьте значения фильтров и повторите."),
         }
     }
+}
+
+fn fold_lower(s: &str) -> String {
+    s.to_lowercase().replace('ё', "е")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_court_is_unknown_filter_value() {
+        let e: ToolError = UpstreamError::Rejected("Вы выбрали несуществующий суд".into()).into();
+        assert_eq!(e.code, ErrorCode::UnknownFilterValue);
+        assert!(e.message.contains("несуществующий суд"));
+        let e: ToolError = UpstreamError::Rejected("Неверная дата".into()).into();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+    }
 
     #[test]
     fn upstream_errors_never_look_empty() {

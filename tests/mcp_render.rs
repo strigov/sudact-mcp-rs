@@ -526,6 +526,180 @@ fn decision_links_the_whole_act_when_text_is_partial() {
     assert!(link_of(&out).is_some());
 }
 
+// ---------- законодательство ----------
+
+/// Карточка закона: место в акте, только ссылка (doc_id — путь из неё).
+#[test]
+fn law_cards_show_the_place_in_the_act() {
+    let mut out = search_output(&[]);
+    out.article = None;
+    let mut s = section_result(Section::Law, 0);
+    s.results = vec![
+        law_card(
+            LAW_ARTICLE,
+            Some(
+                "Раздел III. Общая часть обязательственного права › Глава 23. Обеспечение исполнения обязательств › Статья 330. Понятие неустойки",
+            ),
+        ),
+        law_card("gk-rf-chast1", None),
+    ];
+    out.sections = vec![s];
+    let text = out.render();
+    assert!(
+        text.contains(&format!(
+            "1. \"Гражданский кодекс Российской Федерации (часть первая)\" от 30.11.1994 N 51-ФЗ\n   \
+             Место в акте: Раздел III. Общая часть обязательственного права › Глава 23. Обеспечение \
+             исполнения обязательств › Статья 330. Понятие неустойки\n   https://sudact.ru/law/{LAW_ARTICLE}/\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n   https://sudact.ru/law/gk-rf-chast1/"),
+        "{text}"
+    );
+    assert!(!text.contains("doc_id"), "{text}");
+    assert_eq!(text.matches("Место в акте").count(), 1);
+}
+
+/// Ответ по главе закона: без реквизитов судов, навигация до текста,
+/// оглавление после него с отступом по уровню.
+#[test]
+fn law_decision_shows_navigation_and_contents() {
+    let out = law_decision_output("Глава 23. ОБЕСПЕЧЕНИЕ ИСПОЛНЕНИЯ ОБЯЗАТЕЛЬСТВ".into(), 3, 3);
+    let text = out.render();
+    let want = "Глава 23. Обеспечение исполнения обязательств\n\
+         Законодательство (law) — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/\n\
+         Акт: Гражданский кодекс Российской Федерации (часть первая) от 30.11.1994 N 51-ФЗ (ред. от 10.06.2026) — https://sudact.ru/law/gk-rf-chast1/\n\
+         Путь: Раздел III. Общая часть обязательственного права › Подраздел 1. Общие положения об обязательствах\n\
+         ← Назад: Глава 22. Исполнение обязательств — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-22/\n\
+         \n\
+         Текст (полный текст; символы 0–45 из 45):\n\
+         Глава 23. ОБЕСПЕЧЕНИЕ ИСПОЛНЕНИЯ ОБЯЗАТЕЛЬСТВ\n\
+         \n\
+         Оглавление (3):\n  \
+         - Статья 329. Положение об обеспечении исполнения обязательств — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/statia-329/\n  \
+         - Статья 330. Положение об обеспечении исполнения обязательств — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/statia-330/\n    \
+         - Статья 331. Положение об обеспечении исполнения обязательств — https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/statia-331/";
+    assert_eq!(text, want);
+    // Всё на месте: ссылки на ресурс нет; урезанное оглавление — есть.
+    assert!(out.resource_links().is_empty());
+    let out = law_decision_output("Текст.".into(), 3, 90);
+    assert!(out.render().contains("Оглавление (3 из 90):"));
+    let links = out.resource_links();
+    assert_eq!(links.len(), 1);
+    assert_eq!(
+        links[0].uri,
+        "sudact://act/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23"
+    );
+    assert!(links[0].name.contains("законодательства"));
+    // Ресурс — узел с оглавлением, а не текст главы или кодекса целиком.
+    assert_eq!(
+        links[0].name,
+        "Узел законодательства gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23: текст, навигация, полное оглавление"
+    );
+    assert!(!links[0].name.contains("целиком"));
+    let about = links[0].description.as_deref().unwrap();
+    assert!(about.contains("тексты статей — на их страницах"), "{about}");
+}
+
+/// Отступ оглавления — от самого мелкого уровня в показанном списке: список,
+/// отобранный по `find` из глубины кодекса, начинается с одного отступа, а
+/// вложенность внутри него сохраняется.
+#[test]
+fn law_contents_indent_from_the_shallowest_shown_level() {
+    let mut out = law_decision_output("Текст.".into(), 4, 4);
+    let nav = out.law.as_mut().unwrap();
+    for (e, level) in nav.contents.iter_mut().zip([3, 4, 5, 3]) {
+        e.level = level;
+    }
+    let text = out.render();
+    let toc = text.split_once("Оглавление (4):\n").unwrap().1;
+    let indents: Vec<usize> = toc
+        .lines()
+        .map(|l| l.len() - l.trim_start().len())
+        .collect();
+    assert_eq!(indents, [2, 4, 6, 2], "{toc}");
+    assert!(toc.starts_with("  - Статья 329."), "{toc}");
+}
+
+/// Практика по статье: готовый вызов `article` — только для статьи кодекса,
+/// который знает автодополнение; у статьи федерального закона — ссылка на
+/// страницу sudact без вызова.
+#[test]
+fn law_practice_hint_only_for_code_articles() {
+    let mut out = law_decision_output("Текст.".into(), 0, 0);
+    let nav = out.law.as_mut().unwrap();
+    for (article, call) in [
+        ("330 ГК РФ", true),
+        ("61.2 НК РФ", true),
+        ("12.8 КОАП", true),
+        ("12.8 КоАП РФ", false),
+        ("48 ФЗ от 13.07.2015 № 218-ФЗ", false),
+        ("330 ГК", false),
+    ] {
+        nav.practice_article = Some(article.into());
+        assert_eq!(nav.practice_search_article().is_some(), call, "{article}");
+    }
+    nav.practice_article = Some("48 ФЗ от 13.07.2015 № 218-ФЗ".into());
+    let text = out.render();
+    assert!(
+        text.contains(
+            "Судебная практика по статье 48 ФЗ от 13.07.2015 № 218-ФЗ есть на странице sudact: \
+             https://sudact.ru/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("sudact_search article"), "{text}");
+
+    out.law.as_mut().unwrap().practice_article = Some("12.8 КОАП".into());
+    assert!(
+        out.render()
+            .contains("Судебная практика по статье: sudact_search article = \"12.8 КОАП\"\n")
+    );
+}
+
+/// Потолок ответа: сначала уходят пункты оглавления, текст цел; если и без
+/// оглавления длинно — режется текст.
+#[test]
+fn law_decision_fit_drops_contents_before_text() {
+    let body = "Пункт статьи закона.\n".repeat(1500); // 31 500 символов
+    let len = char_len(&body);
+    let out = law_decision_output(body.clone(), 120, 120);
+    assert!(char_len(&out.render()) > MAX_RESPONSE_CHARS);
+    let (text, value) = respond(out.clone(), MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS);
+    assert_eq!(value["truncated"], true);
+    assert_eq!(char_len(value["text"].as_str().unwrap()), len);
+    assert!(value.get("next_offset").is_none());
+    let shown = value["law"]["contents"].as_array().unwrap().len();
+    assert!(0 < shown && shown < 120, "{shown}");
+    assert_eq!(value["law"]["contents_total"], 120);
+    assert!(text.contains(&format!(
+        "ответ усечён: оглавление показано не полностью ({shown} из 120 пунктов); целиком — в ресурсе sudact://act/law/gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23."
+    )), "{text}");
+    assert!(text.contains(&format!("Оглавление ({shown} из 120):")));
+    let mut fitted = out;
+    let _ = fitted.fit(MAX_RESPONSE_CHARS);
+    assert_eq!(fitted.resource_links().len(), 1);
+
+    // Текст длиннее потолка: оглавления нет, текст режется с продолжением.
+    let body = "Пункт статьи закона.\n".repeat(2500);
+    let out = law_decision_output(body, 120, 120);
+    let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(char_len(&text) <= MAX_RESPONSE_CHARS);
+    assert!(value["law"].get("contents").is_none());
+    let next = value["next_offset"].as_u64().unwrap();
+    assert!(next > 30_000, "{next}");
+    assert!(
+        text.contains("оглавление показано не полностью (0 из 120 пунктов)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("продолжение — view=full, offset={next}")),
+        "{text}"
+    );
+}
+
 #[test]
 fn rows_truncate_with_offset() {
     let out = SampleRowsOutput {

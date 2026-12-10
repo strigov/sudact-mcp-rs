@@ -9,6 +9,13 @@
 //! текст в контексте модели дорог и выдаётся только по `view=full`, окнами.
 //! Акт целиком — ресурс `sudact://act/{section}/{doc_id}` ([`act_markdown`]):
 //! тот же путь чтения (кэш, затем сайт) и тот же срок, раздел — из адреса.
+//!
+//! Законодательство (`law`): шапки и резолютива нет — всегда `view=full`
+//! окнами; навигация (путь в акте, соседние узлы, практика по статье) — в
+//! ответе всегда, оглавление — только с начала текста, а с `find` — пункты,
+//! в заголовках которых оно есть (тексты статей главы или кодекса — на их
+//! страницах); в пределах [`LAW_TOC_MAX_ITEMS`] пунктов и
+//! [`LAW_TOC_MAX_CHARS`] знаков.
 
 use std::sync::Arc;
 
@@ -20,9 +27,12 @@ use super::markdown::{self, ActText};
 use crate::api::{DecisionInput, DecisionOutput, SOURCE, TextFragment, TextGap, View};
 use crate::domain::ids::{DocLocator, parse_doc_locator};
 use crate::domain::{
-    Decision, DocId, DocRef, ErrorCode, Priority, Section, ToolError, UpstreamError,
+    Decision, DocId, DocRef, ErrorCode, LawNav, LawTocEntry, Priority, Section, ToolError,
+    UpstreamError,
 };
+use crate::export::bundle::act_resource_uri;
 use crate::parse::parts::{GAP, HEAD_FALLBACK_CHARS, find_fragments, head, operative, slice_chars};
+use crate::parse::text::fold;
 
 /// Окно текста по умолчанию и его предел.
 pub(crate) const MAX_CHARS: usize = 30_000;
@@ -31,7 +41,13 @@ pub(crate) const MAX_CHARS: usize = 30_000;
 const FIND_RADIUS: usize = 300;
 const FIND_MAX: usize = 10;
 
-/// Порядок перебора разделов для голого `doc_id`.
+/// Предел оглавления законодательства в ответе: пунктов и знаков (заголовки и
+/// ссылки). Оглавление кодекса — сотни пунктов; целиком оно в ресурсе акта.
+pub(crate) const LAW_TOC_MAX_ITEMS: usize = 120;
+pub(crate) const LAW_TOC_MAX_CHARS: usize = 8_000;
+
+/// Порядок перебора разделов для голого `doc_id`. Законодательства нет:
+/// идентификатор суда — не путь акта, а путь распознаётся и без раздела.
 pub(super) const PROBE: [Section; 4] = [
     Section::Regular,
     Section::Arbitral,
@@ -75,7 +91,8 @@ pub(super) async fn act_markdown(
     let refs = [DocRef::new(section, doc_id)];
     let work = tokio::time::timeout_at(clock.hard, async move {
         let (d, _) = read(&inner, &refs).await.map_err(|e| match e.code {
-            ErrorCode::NotFound => e.with_action(
+            // У законодательства свой совет: путь берётся из выдачи или оглавления.
+            ErrorCode::NotFound if section != Section::Law => e.with_action(
                 "Проверьте раздел и doc_id в адресе ресурса: раздел виден в ссылке акта из выдачи.",
             ),
             _ => e,
@@ -118,6 +135,28 @@ pub(super) async fn read(inner: &Inner, refs: &[DocRef]) -> Result<(Decision, bo
 
 fn not_found(refs: &[DocRef]) -> ToolError {
     match refs {
+        // Несуществующий корень сайт отдаёт ответом 404, несуществующий путь
+        // под актом — переадресацией на предка: что из них, здесь не известно.
+        [one] if one.section == Section::Law => match one.doc_id.as_str().split_once('/') {
+            None => ToolError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "Акта с таким путём нет в разделе законодательства sudact: {}.",
+                    one.doc_id
+                ),
+            )
+            .with_action("Найдите акт через sudact_search scope=law; проверьте адрес."),
+            Some((root, _)) => ToolError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "Узла с таким путём нет в разделе законодательства sudact: {}.",
+                    one.doc_id
+                ),
+            )
+            .with_action(format!(
+                "Если акт https://sudact.ru/law/{root}/ существует — откройте его и возьмите путь из оглавления; иначе найдите акт через sudact_search scope=law. Путь не строится из номера статьи: суффиксы вроде statia-330_1 — различители сайта."
+            )),
+        },
         [one] => ToolError::new(
             ErrorCode::NotFound,
             format!(
@@ -125,25 +164,41 @@ fn not_found(refs: &[DocRef]) -> ToolError {
                 one.doc_id, one.section
             ),
         )
-        .with_action("Проверьте ссылку; если раздел неизвестен, передайте только doc_id без section."),
-        _ => ToolError::new(
-            ErrorCode::NotFound,
-            "Акта с таким doc_id нет ни в одном разделе sudact (regular, arbitral, magistrate, vsrf).",
-        )
-        .with_action("Проверьте doc_id или передайте полную ссылку на акт."),
+        .with_action(
+            "Проверьте ссылку; если раздел неизвестен, передайте только doc_id без section.",
+        ),
+        _ => {
+            // Строчный идентификатор бывает и корнем акта законодательства.
+            let law = refs
+                .first()
+                .and_then(|r| DocId::parse_law(r.doc_id.as_str()))
+                .map(|_| " Если это акт законодательства — section=law.")
+                .unwrap_or_default();
+            ToolError::new(
+                ErrorCode::NotFound,
+                "Акта с таким doc_id нет ни в одном разделе sudact (regular, arbitral, magistrate, vsrf).",
+            )
+            .with_action(format!(
+                "Проверьте doc_id или передайте полную ссылку на акт.{law}"
+            ))
+        }
     }
 }
 
-/// Какие ссылки пробовать: раздел из ссылки, из параметра или все по очереди.
-fn candidates(input: &DecisionInput, notes: &mut Vec<String>) -> Result<Vec<DocRef>, ToolError> {
-    let locator = parse_doc_locator(&input.url_or_id).map_err(|e| {
-        ToolError::invalid(format!("url_or_id: {e}.")).with_action(
-            "Передайте ссылку на акт sudact.ru (https://sudact.ru/раздел/doc/ID/) или doc_id из выдачи.",
-        )
-    })?;
+/// Где искать акт по разобранной ссылке: раздел из ссылки, из `section` или
+/// разделы [`PROBE`] по очереди. Несовпадение `section` с разделом ссылки —
+/// примечание в `notes` (берётся раздел из ссылки). Для `section = law` голый
+/// идентификатор проверяется как путь акта: идентификатор суда (с прописными
+/// буквами) — `invalid_argument`. Общая для `sudact_get_decision` и
+/// `sudact_export`.
+pub(super) fn locator_refs(
+    locator: DocLocator,
+    section: Option<Section>,
+    notes: &mut Vec<String>,
+) -> Result<Vec<DocRef>, ToolError> {
     Ok(match locator {
         DocLocator::Ref(r) => {
-            if let Some(s) = input.section
+            if let Some(s) = section
                 && s != r.section
             {
                 notes.push(format!(
@@ -153,13 +208,37 @@ fn candidates(input: &DecisionInput, notes: &mut Vec<String>) -> Result<Vec<DocR
             }
             vec![r]
         }
-        DocLocator::BareId(id) => match input.section {
+        DocLocator::BareId(id) => match section {
+            Some(Section::Law) => {
+                let path = DocId::parse_law(id.as_str()).ok_or_else(|| {
+                    ToolError::invalid(format!(
+                        "{id} — идентификатор судебного акта, а не путь акта законодательства."
+                    ))
+                    .with_action(
+                        "Для section=law передайте путь закона из выдачи sudact_search scope=law или ссылку https://sudact.ru/law/…/.",
+                    )
+                })?;
+                vec![DocRef::new(Section::Law, path)]
+            }
             Some(s) => vec![DocRef::new(s, id)],
             None => PROBE
                 .iter()
                 .map(|s| DocRef::new(*s, DocId::clone(&id)))
                 .collect(),
         },
+    })
+}
+
+/// Какие ссылки пробовать: раздел из ссылки, из параметра или все по очереди.
+fn candidates(input: &DecisionInput, notes: &mut Vec<String>) -> Result<Vec<DocRef>, ToolError> {
+    let locator = parse_doc_locator(&input.url_or_id).map_err(|e| {
+        ToolError::invalid(format!("url_or_id: {e}.")).with_action(
+            "Передайте ссылку на акт sudact.ru (https://sudact.ru/раздел/doc/ID/ или https://sudact.ru/law/путь/) или doc_id из выдачи.",
+        )
+    })?;
+    locator_refs(locator, input.section, notes).map_err(|e| ToolError {
+        message: format!("url_or_id: {}", e.message),
+        ..e
     })
 }
 
@@ -195,10 +274,28 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
         }
         Some(n) => n,
     };
-    // По умолчанию — шапка и резолютивная часть; полный текст только по view=full.
-    let view = input.view.unwrap_or_default();
     let offset = input.offset.unwrap_or(0);
     let find = clean(&input.find);
+    let mut ref_notes = Vec::new();
+    let refs = candidates(&input, &mut ref_notes)?;
+    // У законодательства нет шапки и резолютива: всегда текст окнами (full).
+    let law = refs.iter().all(|r| r.section == Section::Law);
+    let view = if law {
+        if find.is_none() && matches!(input.view, Some(View::Head | View::Operative)) {
+            notes.push(if offset == 0 {
+                "у текста закона нет шапки и резолютивной части: показан текст с начала (view=full)."
+                    .to_string()
+            } else {
+                format!(
+                    "у текста закона нет шапки и резолютивной части: показан текст (view=full) с offset = {offset}."
+                )
+            });
+        }
+        View::Full
+    } else {
+        // По умолчанию — шапка и резолютивная часть; полный текст только по view=full.
+        input.view.unwrap_or_default()
+    };
     if view != View::Full && find.is_none() && (input.offset.is_some() || input.max_chars.is_some())
     {
         notes.push(format!(
@@ -206,7 +303,7 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
             view_name(view)
         ));
     }
-    let refs = candidates(&input, &mut notes)?;
+    notes.extend(ref_notes);
     let (d, from_cache) = read(&inner, &refs).await?;
     let char_count = d.char_count();
 
@@ -223,13 +320,16 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
                 text: f.text,
             })
             .collect();
-        if fragments.is_empty() {
+        // У узла с оглавлением своё примечание: find ищет и в оглавлении.
+        if fragments.is_empty() && d.law.as_ref().is_none_or(|n| n.contents_total == 0) {
             notes.push("в тексте акта совпадений с find нет.".to_string());
         }
     } else {
         match view {
             View::Full => {
-                if offset >= char_count {
+                if law && char_count == 0 && offset == 0 {
+                    notes.push("у этого узла нет собственного текста: см. оглавление.".to_string());
+                } else if offset >= char_count {
                     notes.push(format!(
                         "offset = {offset} не меньше длины текста ({char_count} символов): текста с этого места нет."
                     ));
@@ -293,6 +393,18 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
         }
     }
 
+    // Оглавление — только с начала текста (иначе оно повторялось бы в каждом
+    // окне); с find — только пункты, в заголовках которых оно есть.
+    let toc = match &find {
+        Some(needle) => Toc::Find {
+            needle,
+            in_text: !fragments.is_empty(),
+        },
+        None if offset == 0 => Toc::All,
+        None => Toc::Hidden,
+    };
+    let law_nav = d.law.map(|nav| law_output(nav, &d.doc_id, toc, &mut notes));
+
     Ok(DecisionOutput {
         source: SOURCE.to_string(),
         doc_id: d.doc_id,
@@ -312,8 +424,481 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
         fragments,
         related: d.related,
         links: d.links,
+        law: law_nav,
         from_cache,
         notes,
         truncated: false,
     })
+}
+
+/// Что показать из оглавления законодательства.
+#[derive(Debug, Clone, Copy)]
+enum Toc<'a> {
+    /// Ничего: окно текста не с начала.
+    Hidden,
+    /// Всё оглавление в пределах [`trim_toc`].
+    All,
+    /// Пункты, в заголовках которых есть `needle`; `in_text` — нашлось ли оно
+    /// и в собственном тексте узла.
+    Find { needle: &'a str, in_text: bool },
+}
+
+/// Навигация законодательства для ответа: путь, соседние узлы и практика —
+/// всегда; оглавление — по [`Toc`], урезанное по [`trim_toc`] с примечанием.
+/// `contents_total` остаётся числом пунктов на странице.
+fn law_output(mut nav: LawNav, doc_id: &DocId, toc: Toc<'_>, notes: &mut Vec<String>) -> LawNav {
+    let uri = act_resource_uri(Section::Law, doc_id.as_str());
+    let entries = std::mem::take(&mut nav.contents);
+    match toc {
+        Toc::Hidden => {}
+        Toc::All => {
+            let (contents, cut) = trim_toc(entries);
+            nav.contents = contents;
+            if let Some(cut) = cut {
+                notes.push(cut_note(cut, nav.contents.len(), nav.contents_total, &uri));
+            }
+        }
+        Toc::Find { needle, in_text } => {
+            if nav.contents_total == 0 {
+                return nav;
+            }
+            let needle = folded(needle);
+            let found: Vec<LawTocEntry> = entries
+                .into_iter()
+                .filter(|e| !needle.is_empty() && folded(&e.link.title).contains(&needle))
+                .collect();
+            let total = found.len();
+            nav.contents = toc_head(found);
+            if total == 0 && !in_text {
+                notes.push("в тексте узла и в заголовках оглавления совпадений с find нет.".into());
+            } else if nav.contents.len() < total {
+                notes.push(format!(
+                    "совпадения в оглавлении: {total}; показаны первые {}, полное оглавление — в ресурсе {uri}.",
+                    nav.contents.len()
+                ));
+            } else if total > 0 {
+                notes.push(format!("совпадения в оглавлении: {total}."));
+            }
+            if !in_text {
+                notes.push(
+                    "find ищет в собственном тексте узла (у главы и раздела это заголовок, у кодекса — вводные строки) и в заголовках оглавления; тексты статей — на их страницах."
+                        .into(),
+                );
+            }
+        }
+    }
+    nav
+}
+
+/// Свёртка для find, как в [`find_fragments`]: регистр, «ё», серии пробелов.
+fn folded(s: &str) -> String {
+    fold(s).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Примечание об урезанном оглавлении: что убрано и где остальное.
+fn cut_note(cut: TocCut, shown: usize, total: usize, uri: &str) -> String {
+    match cut {
+        TocCut::Leaves(dropped) => format!(
+            "оглавление сокращено: показано {shown} из {total} пунктов{}; откройте пункт оглавления по ссылке, чтобы увидеть вложенные. Полное оглавление — в ресурсе {uri}.",
+            dropped.clause()
+        ),
+        TocCut::Depth(depth, dropped) => format!(
+            "оглавление сокращено: показано {shown} из {total} пунктов{}, до уровня {depth}; откройте пункт по ссылке, чтобы увидеть вложенные. Полное оглавление — в ресурсе {uri}.",
+            dropped.clause()
+        ),
+        TocCut::Head => format!(
+            "оглавление сокращено: показаны первые {shown} из {total} пунктов; остальные — в ресурсе {uri} или переходом «→ Вперёд» от последнего показанного."
+        ),
+    }
+}
+
+/// Убранные листья оглавления: сколько всего и сколько из них статей.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Dropped {
+    leaves: usize,
+    articles: usize,
+}
+
+impl Dropped {
+    fn of(leaves: &[LawTocEntry]) -> Dropped {
+        Dropped {
+            leaves: leaves.len(),
+            articles: leaves.iter().filter(|e| is_article(e)).count(),
+        }
+    }
+
+    /// «, без пунктов без вложений (статей)»: «статей» — только если среди
+    /// убранных листьев есть статьи.
+    fn clause(self) -> &'static str {
+        if self.leaves == 0 {
+            ""
+        } else if self.articles == self.leaves {
+            ", без пунктов без вложений (статей)"
+        } else if self.articles > 0 {
+            ", без пунктов без вложений (статей и т. п.)"
+        } else {
+            ", без пунктов без вложений"
+        }
+    }
+}
+
+/// Пункт — статья: последний сегмент пути `statia-…`.
+fn is_article(e: &LawTocEntry) -> bool {
+    e.link
+        .doc_id
+        .as_str()
+        .rsplit('/')
+        .next()
+        .is_some_and(|s| s.starts_with("statia-"))
+}
+
+/// Как урезано оглавление.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TocCut {
+    /// Без листьев (статей и других узлов без вложенных пунктов).
+    Leaves(Dropped),
+    /// Без листьев (если были) и без структурных узлов глубже уровня.
+    Depth(u8, Dropped),
+    /// Только начало списка: плоский список листьев или не влез и уровень 1.
+    Head,
+}
+
+/// Знаков в пунктах оглавления: заголовки и ссылки.
+fn toc_chars(entries: &[LawTocEntry]) -> usize {
+    entries
+        .iter()
+        .map(|e| e.link.title.chars().count() + e.link.url.chars().count())
+        .sum()
+}
+
+fn toc_fits(entries: &[LawTocEntry]) -> bool {
+    entries.len() <= LAW_TOC_MAX_ITEMS && toc_chars(entries) <= LAW_TOC_MAX_CHARS
+}
+
+/// Начало списка в пределах.
+fn toc_head(mut entries: Vec<LawTocEntry>) -> Vec<LawTocEntry> {
+    let mut chars = 0;
+    let mut keep = 0;
+    for e in entries.iter().take(LAW_TOC_MAX_ITEMS) {
+        chars += e.link.title.chars().count() + e.link.url.chars().count();
+        if chars > LAW_TOC_MAX_CHARS {
+            break;
+        }
+        keep += 1;
+    }
+    entries.truncate(keep);
+    entries
+}
+
+/// Оглавление в пределах [`LAW_TOC_MAX_ITEMS`] и [`LAW_TOC_MAX_CHARS`]:
+/// сначала без листьев (по уровню их не отделить: статьи кодекса стоят на
+/// разных уровнях), затем без самых глубоких уровней структурных узлов;
+/// плоский список и не влезший уровень 1 — только начало. `None` — урезать
+/// не пришлось.
+fn trim_toc(entries: Vec<LawTocEntry>) -> (Vec<LawTocEntry>, Option<TocCut>) {
+    if toc_fits(&entries) {
+        return (entries, None);
+    }
+    let (structural, leaves): (Vec<LawTocEntry>, Vec<LawTocEntry>) =
+        entries.into_iter().partition(|e| e.has_children);
+    if structural.is_empty() {
+        return (toc_head(leaves), Some(TocCut::Head));
+    }
+    let dropped = Dropped::of(&leaves);
+    if toc_fits(&structural) {
+        return (structural, Some(TocCut::Leaves(dropped)));
+    }
+    let deepest = structural.iter().map(|e| e.level).max().unwrap_or(1);
+    for depth in (1..deepest).rev() {
+        let kept: Vec<LawTocEntry> = structural
+            .iter()
+            .filter(|e| e.level <= depth)
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            break;
+        }
+        if toc_fits(&kept) {
+            return (kept, Some(TocCut::Depth(depth, dropped)));
+        }
+        if depth == 1 {
+            return (toc_head(kept), Some(TocCut::Head));
+        }
+    }
+    (toc_head(structural), Some(TocCut::Head))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::LawLink;
+
+    fn entry(path: &str, level: u8, has_children: bool) -> LawTocEntry {
+        let doc_id = DocId::parse_law(path).unwrap();
+        LawTocEntry {
+            link: LawLink {
+                url: crate::domain::ids::doc_url(Section::Law, &doc_id),
+                title: format!("Пункт {path}"),
+                doc_id,
+            },
+            level,
+            has_children,
+        }
+    }
+
+    /// Кодекс: разделы (1) → главы (2) → статьи (3), `chapters` глав по
+    /// `articles` статей в каждом из `sections` разделов.
+    fn code(sections: usize, chapters: usize, articles: usize) -> Vec<LawTocEntry> {
+        let mut v = Vec::new();
+        for r in 0..sections {
+            v.push(entry(&format!("k/r-{r}"), 1, true));
+            for g in 0..chapters {
+                v.push(entry(&format!("k/r-{r}/g-{g}"), 2, true));
+                for a in 0..articles {
+                    v.push(entry(&format!("k/r-{r}/g-{g}/statia-{a}"), 3, false));
+                }
+            }
+        }
+        v
+    }
+
+    fn nav(contents: Vec<LawTocEntry>) -> LawNav {
+        LawNav {
+            contents_total: contents.len(),
+            contents,
+            ..LawNav::default()
+        }
+    }
+
+    /// Примечание `law_output` для всего оглавления узла `k`.
+    fn all_note(contents: Vec<LawTocEntry>) -> (usize, String) {
+        let mut notes = Vec::new();
+        let id = DocId::parse_law("k").unwrap();
+        let out = law_output(nav(contents), &id, Toc::All, &mut notes);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        (out.contents.len(), notes.remove(0))
+    }
+
+    #[test]
+    fn small_toc_is_kept() {
+        let v = code(2, 3, 4);
+        let (got, cut) = trim_toc(v.clone());
+        assert_eq!((got, cut), (v, None));
+    }
+
+    #[test]
+    fn leaves_go_first_then_deep_levels() {
+        // 4 × (1 + 10 × (1 + 10)) = 444 пункта: без статей — 44, влезают.
+        let (got, cut) = trim_toc(code(4, 10, 10));
+        let dropped = Dropped {
+            leaves: 400,
+            articles: 400,
+        };
+        assert_eq!(cut, Some(TocCut::Leaves(dropped)));
+        assert_eq!(got.len(), 44);
+        assert!(got.iter().all(|e| e.has_children));
+        assert!(toc_fits(&got));
+
+        // 20 разделов по 10 глав: структурных 220 — остаются разделы.
+        let (got, cut) = trim_toc(code(20, 10, 2));
+        let dropped = Dropped {
+            leaves: 400,
+            articles: 400,
+        };
+        assert_eq!(cut, Some(TocCut::Depth(1, dropped)));
+        assert_eq!(got.len(), 20);
+        assert!(got.iter().all(|e| e.level == 1));
+    }
+
+    #[test]
+    fn only_leaves_keep_the_head() {
+        let v: Vec<LawTocEntry> = (0..300)
+            .map(|i| entry(&format!("akt/statia-{i}"), 1, false))
+            .collect();
+        let (got, cut) = trim_toc(v.clone());
+        assert_eq!(cut, Some(TocCut::Head));
+        assert!(!got.is_empty() && toc_fits(&got));
+        assert_eq!(got[..], v[..got.len()]);
+    }
+
+    #[test]
+    fn contents_only_at_the_start() {
+        let nav = LawNav {
+            contents_total: 444,
+            contents: code(4, 10, 10),
+            ..LawNav::default()
+        };
+        let id = DocId::parse_law("k").unwrap();
+        let mut notes = Vec::new();
+        let out = law_output(nav.clone(), &id, Toc::Hidden, &mut notes);
+        assert!(out.contents.is_empty() && notes.is_empty());
+        assert_eq!(out.contents_total, 444);
+
+        let out = law_output(nav, &id, Toc::All, &mut notes);
+        assert_eq!(out.contents.len(), 44);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("sudact://act/law/k"), "{}", notes[0]);
+    }
+
+    /// Примечание об урезании — по виду: без листьев (статей или нет), до
+    /// уровня, только начало списка. Совета «откройте главу или раздел» нет.
+    #[test]
+    fn cut_notes_name_what_was_dropped() {
+        let (shown, note) = all_note(code(4, 10, 10));
+        assert_eq!(
+            note,
+            format!(
+                "оглавление сокращено: показано {shown} из 444 пунктов, без пунктов без вложений \
+                 (статей); откройте пункт оглавления по ссылке, чтобы увидеть вложенные. Полное \
+                 оглавление — в ресурсе sudact://act/law/k."
+            )
+        );
+
+        // Листья — пункты приложения, не статьи: слова «статей» нет.
+        let mut v = Vec::new();
+        for r in 0..30 {
+            v.push(entry(&format!("k/prilozhenie-{r}"), 1, true));
+            for p in 0..5 {
+                v.push(entry(&format!("k/prilozhenie-{r}/punkt-{p}"), 2, false));
+            }
+        }
+        let (_, note) = all_note(v.clone());
+        assert!(
+            note.contains("пунктов, без пунктов без вложений; откройте пункт оглавления"),
+            "{note}"
+        );
+        // Статьи и пункты вперемешку.
+        v.push(entry("k/prilozhenie-0/statia-1", 2, false));
+        let (_, note) = all_note(v);
+        assert!(
+            note.contains("без пунктов без вложений (статей и т. п.);"),
+            "{note}"
+        );
+
+        // Листьев нет, структурные узлы не влезают: только уровень.
+        let mut v = Vec::new();
+        for r in 0..40 {
+            v.push(entry(&format!("k/r-{r}"), 1, true));
+            for g in 0..3 {
+                v.push(entry(&format!("k/r-{r}/glava-{g}"), 2, true));
+            }
+        }
+        let (shown, note) = all_note(v);
+        assert_eq!(shown, 40);
+        assert_eq!(
+            note,
+            "оглавление сокращено: показано 40 из 160 пунктов, до уровня 1; откройте пункт по \
+             ссылке, чтобы увидеть вложенные. Полное оглавление — в ресурсе sudact://act/law/k."
+        );
+
+        // Плоский список статей (глава КоАП): только начало и «→ Вперёд».
+        let v: Vec<LawTocEntry> = (0..300)
+            .map(|i| entry(&format!("k/statia-{i}"), 1, false))
+            .collect();
+        let (shown, note) = all_note(v);
+        assert_eq!(
+            note,
+            format!(
+                "оглавление сокращено: показаны первые {shown} из 300 пунктов; остальные — в \
+                 ресурсе sudact://act/law/k или переходом «→ Вперёд» от последнего показанного."
+            )
+        );
+
+        // Не влез и уровень 1: тоже только начало.
+        let v: Vec<LawTocEntry> = (0..300)
+            .flat_map(|r| {
+                [
+                    entry(&format!("k/r-{r}"), 1, true),
+                    entry(&format!("k/r-{r}/g"), 2, true),
+                ]
+            })
+            .collect();
+        let (shown, note) = all_note(v);
+        assert!(shown <= LAW_TOC_MAX_ITEMS);
+        assert!(
+            note.starts_with(&format!(
+                "оглавление сокращено: показаны первые {shown} из 600 пунктов; остальные"
+            )),
+            "{note}"
+        );
+        assert!(!note.contains("главу или раздел"), "{note}");
+    }
+
+    /// find на узле с оглавлением: совпавшие пункты и примечание, что find
+    /// ищет только в тексте узла и в заголовках.
+    #[test]
+    fn find_matches_contents_titles() {
+        let mut v = code(2, 2, 2);
+        v[3].link.title = "Статья 1. ЗАЛОГ   вещей".into();
+        v[5].link.title = "Глава 2. Залоговые права".into();
+        let id = DocId::parse_law("k").unwrap();
+        let mut notes = Vec::new();
+        let out = law_output(
+            nav(v.clone()),
+            &id,
+            Toc::Find {
+                needle: "залог  вещей",
+                in_text: false,
+            },
+            &mut notes,
+        );
+        assert_eq!(out.contents, vec![v[3].clone()]);
+        assert_eq!(out.contents_total, v.len());
+        assert_eq!(notes[0], "совпадения в оглавлении: 1.");
+        assert!(
+            notes[1].starts_with("find ищет в собственном тексте узла"),
+            "{notes:?}"
+        );
+
+        let mut notes = Vec::new();
+        let out = law_output(
+            nav(v.clone()),
+            &id,
+            Toc::Find {
+                needle: "залог",
+                in_text: true,
+            },
+            &mut notes,
+        );
+        assert_eq!(out.contents.len(), 2);
+        assert_eq!(notes, ["совпадения в оглавлении: 2."]);
+
+        let mut notes = Vec::new();
+        let out = law_output(
+            nav(v),
+            &id,
+            Toc::Find {
+                needle: "ипотека",
+                in_text: false,
+            },
+            &mut notes,
+        );
+        assert!(out.contents.is_empty());
+        assert_eq!(notes.len(), 2);
+        assert_eq!(
+            notes[0],
+            "в тексте узла и в заголовках оглавления совпадений с find нет."
+        );
+
+        // Совпадений больше предела: начало списка в тех же пределах.
+        let mut notes = Vec::new();
+        let out = law_output(
+            nav(code(4, 10, 10)),
+            &id,
+            Toc::Find {
+                needle: "пункт",
+                in_text: true,
+            },
+            &mut notes,
+        );
+        let shown = out.contents.len();
+        assert!(0 < shown && toc_fits(&out.contents), "{shown}");
+        assert_eq!(out.contents_total, 444);
+        assert_eq!(
+            notes,
+            [format!(
+                "совпадения в оглавлении: 444; показаны первые {shown}, полное оглавление — в ресурсе sudact://act/law/k."
+            )]
+        );
+    }
 }

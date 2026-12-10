@@ -9,9 +9,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use sudact_mcp::api::*;
+use sudact_mcp::domain::ids::doc_url;
 use sudact_mcp::domain::{
-    Card, DocId, EntityId, EntityKind, EntityLink, EntityRef, ErrorCode, Header, PageLinks, Quoted,
-    RelatedDoc, SearchPath, Section, ToolError,
+    Card, DocId, EntityId, EntityKind, EntityLink, EntityRef, ErrorCode, Header, LawLink, LawNav,
+    LawTocEntry, PageLinks, Quoted, RelatedDoc, SearchPath, Section, ToolError,
 };
 use sudact_mcp::mcp::{Backend, McpConfig, SudactMcp};
 use tokio_util::sync::CancellationToken;
@@ -65,7 +66,107 @@ pub fn card(section: Section, i: usize) -> Card {
         doc_id: id,
         section,
         snippet: snippet(),
+        law_part: None,
         title_date: None,
+    }
+}
+
+/// Путь статьи закона для тестов.
+pub const LAW_ARTICLE: &str = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23/ss-2_3/statia-330";
+
+/// Карточка выдачи законодательства: без суда и номера дела, с местом в акте.
+pub fn law_card(path: &str, law_part: Option<&str>) -> Card {
+    let id = DocId::parse_law(path).expect("путь");
+    Card {
+        url: doc_url(Section::Law, &id),
+        doc_id: id,
+        section: Section::Law,
+        sudact_title:
+            "\"Гражданский кодекс Российской Федерации (часть первая)\" от 30.11.1994 N 51-ФЗ"
+                .into(),
+        court: None,
+        court_canonical: None,
+        category: None,
+        dispute: None,
+        case_number: None,
+        snippet: String::new(),
+        law_part: law_part.map(str::to_string),
+        title_date: None,
+    }
+}
+
+pub fn law_link(path: &str, title: &str) -> LawLink {
+    let doc_id = DocId::parse_law(path).expect("путь");
+    LawLink {
+        url: doc_url(Section::Law, &doc_id),
+        doc_id,
+        title: title.into(),
+    }
+}
+
+/// Ответ `sudact_get_decision` по главе закона: текст и `toc` пунктов
+/// оглавления (статьи главы, уровень 1), всего на странице — `total`.
+pub fn law_decision_output(text: String, toc: usize, total: usize) -> DecisionOutput {
+    let path = "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-23";
+    let id = DocId::parse_law(path).expect("путь");
+    DecisionOutput {
+        source: SOURCE.into(),
+        url: doc_url(Section::Law, &id),
+        doc_id: id,
+        section: Section::Law,
+        sudact_title: "Глава 23. Обеспечение исполнения обязательств".into(),
+        court: None,
+        court_canonical: None,
+        category: None,
+        header: Header::default(),
+        char_count: text.chars().count(),
+        view: View::Full,
+        offset: 0,
+        text: Some(text),
+        gap: None,
+        next_offset: None,
+        fragments: vec![],
+        related: vec![],
+        links: PageLinks::default(),
+        law: Some(LawNav {
+            breadcrumbs: vec![
+                law_link(
+                    "gk-rf-chast1",
+                    "Гражданский кодекс Российской Федерации (часть первая) от 30.11.1994 N 51-ФЗ (ред. от 10.06.2026)",
+                ),
+                law_link(
+                    "gk-rf-chast1/razdel-iii",
+                    "Раздел III. Общая часть обязательственного права",
+                ),
+                law_link(
+                    "gk-rf-chast1/razdel-iii/podrazdel-1_1",
+                    "Подраздел 1. Общие положения об обязательствах",
+                ),
+            ],
+            prev: Some(law_link(
+                "gk-rf-chast1/razdel-iii/podrazdel-1_1/glava-22",
+                "Глава 22. Исполнение обязательств",
+            )),
+            next: None,
+            contents: (0..toc)
+                .map(|i| LawTocEntry {
+                    link: law_link(
+                        &format!("{path}/statia-{}", 329 + i),
+                        &format!(
+                            "Статья {}. Положение об обеспечении исполнения обязательств",
+                            329 + i
+                        ),
+                    ),
+                    level: 1 + u8::from(i % 3 == 2),
+                    has_children: false,
+                })
+                .collect(),
+            contents_total: total,
+            practice_article: None,
+        }),
+        from_cache: false,
+        notes: vec![],
+        truncated: false,
     }
 }
 
@@ -169,6 +270,7 @@ pub fn decision_output(text: String, offset: usize, char_count: usize) -> Decisi
             judges: vec![],
             participants: vec![],
         },
+        law: None,
         from_cache: false,
         notes: vec![],
         truncated: false,
@@ -232,7 +334,7 @@ pub fn export_output(n: usize, link: bool) -> ExportOutput {
 
 pub fn status_output() -> StatusOutput {
     StatusOutput {
-        version: "0.2.1".into(),
+        version: "0.3.0".into(),
         parser_version: 1,
         dicts_built_at: "2026-12-01".into(),
         profile: "none".into(),

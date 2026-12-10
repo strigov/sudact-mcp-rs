@@ -190,6 +190,7 @@ fn related_card(r: &RelatedDoc) -> Card {
         case_number: None,
         url: r.url.clone(),
         snippet: String::new(),
+        law_part: None,
         // служебное поле: только для порядка актов
         title_date: first_date(&r.title),
     }
@@ -551,7 +552,7 @@ async fn find(
         case_number: Some(cn.clone()),
         ..Default::default()
     };
-    let plan = strict_sections(&scope_sections(input.scope, inner.cfg.profile), &raw)?;
+    let plan = strict_sections(&scope_sections(input.scope, inner.cfg.profile), &raw, false)?;
 
     let query = SiteQuery {
         case_number: Some(cn.clone()),
@@ -797,6 +798,7 @@ mod tests {
             case_number: number.map(str::to_string),
             url: String::new(),
             snippet: snippet.to_string(),
+            law_part: None,
             title_date: None,
         }
     }
