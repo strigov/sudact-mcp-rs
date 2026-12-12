@@ -46,6 +46,7 @@ pub fn normalize_case_number(input: &str) -> Option<String> {
     let s = s
         .strip_prefix("Дело")
         .or_else(|| s.strip_prefix("дело"))
+        .or_else(|| s.strip_prefix("ДЕЛО"))
         .unwrap_or(s)
         .trim()
         .trim_start_matches('№')
@@ -105,16 +106,22 @@ pub fn case_numbers_match(a: &str, b: &str) -> bool {
 }
 
 static CASE_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    // Арбитражные номера (А60-5533/2025) и номера общей юрисдикции (2-12729/2025, 33-41568/2025).
-    Regex::new(r"(?i)(?:[АAаa]\s?\d{2}\s?[-‐‑‒–—−]\s?\d+\s?/\s?\d{2,4}|\b\d{1,3}[а-яА-Яa-zA-Z]{0,3}\s?[-‐‑‒–—−]\s?\d+\s?/\s?\d{2,4})")
-        .expect("regex")
+    // У арбитражного номера достаточно года, у общей юрисдикции
+    // «05-0300/15/2026» и «2-567/2025-1» нельзя обрывать на первой группе.
+    // Границы слова исключают совпадения внутри более длинного номера.
+    let base = r"\s*[-‐‑‒–—―−]\s*[0-9]+\s*[/\\]\s*[0-9]{2,4}";
+    let tail = r"(?:\s*[/\\]\s*[0-9]+|[-‐‑‒–—―−][а-яёa-z0-9]+)*";
+    Regex::new(&format!(
+        r"(?i)\b([АA]\s*[0-9]{{1,2}}{base}|[0-9]{{1,3}}[а-яёa-z]{{0,3}}{base}{tail})(?:\b|г\.)"
+    ))
+    .expect("regex")
 });
 
 /// Все номера дел, встреченные в тексте, в нормализованном виде (без повторов).
 pub fn find_case_numbers(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for m in CASE_IN_TEXT.find_iter(text) {
-        if let Some(n) = normalize_case_number(m.as_str())
+    for m in CASE_IN_TEXT.captures_iter(text) {
+        if let Some(n) = normalize_case_number(&m[1])
             && !out.contains(&n)
         {
             out.push(n);
@@ -155,6 +162,10 @@ mod tests {
             normalize_case_number("Дело № А40-1/2024").unwrap(),
             "А40-1/2024"
         );
+        assert_eq!(
+            normalize_case_number("ДЕЛО № A40-1/2024").unwrap(),
+            "А40-1/2024"
+        );
         assert!(normalize_case_number("без номера").is_none());
     }
 
@@ -173,5 +184,21 @@ mod tests {
         assert_eq!(find_case_numbers(t), vec!["А60-5533/2025", "А60-8698/2025"]);
         assert!(text_mentions_case(t, "A60-5533/2025"));
         assert!(!text_mentions_case(t, "А60-1/2025"));
+    }
+
+    #[test]
+    fn keeps_complete_numbers_and_rejects_embedded_fragments() {
+        let text = r"Дело № 05-0300/15/2026, 2-567/2025-1, A 3 — 7 \ 05.";
+        assert_eq!(
+            find_case_numbers(text),
+            vec!["05-0300/15/2026", "2-567/2025-1", "А3-7/05"]
+        );
+        assert!(!text_mentions_case(text, "5-300/15"));
+        assert!(!text_mentions_case(text, "2-567/2025"));
+        assert!(find_case_numbers("ХА60-5533/2025, А60-5533/20251").is_empty());
+        assert!(text_mentions_case(
+            "Дело № А60-5533/2025г.",
+            "А60-5533/2025"
+        ));
     }
 }

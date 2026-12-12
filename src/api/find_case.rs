@@ -64,7 +64,7 @@ pub struct FindCaseOutput {
     pub status: String,
     /// Акты дела по порядку.
     pub acts: Vec<CaseAct>,
-    /// Акты с другим номером, которые вернул нестрогий поиск сайта.
+    /// Акты с другим номером и непроверенные карточки (см. notes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub similar_numbers: Vec<Card>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,6 +73,7 @@ pub struct FindCaseOutput {
     pub notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion_hint: Option<CompanionHint>,
+    /// Часть выдачи не проверена или список сокращён. Причины указаны в notes.
     #[serde(default)]
     pub truncated: bool,
 }

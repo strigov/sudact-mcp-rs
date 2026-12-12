@@ -633,6 +633,9 @@ pub(crate) async fn collect_pages(
         }
         if stop_new && Instant::now() >= clock.stop {
             out.stopped = true;
+            if out.first.is_none() {
+                out.error = Some(section_timeout(section, &clock));
+            }
             break;
         }
         out.pages_requested += 1;
@@ -653,6 +656,21 @@ pub(crate) async fn collect_pages(
             }
             Ok(Ok(page)) => page,
         };
+        // Ослабленная выдача указывает на отсутствие точных совпадений
+        // только в самом начале поиска. На продолжении она противоречит
+        // предыдущим страницам, в том числе полученным до передачи cursor.
+        if page.relaxed_fallback && pos != Pos::FIRST {
+            out.error = Some(ToolError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!(
+                    "На странице {} sudact вернул выдачу по ослабленному запросу. Продолжение точной выдачи недоступно.",
+                    pos.page
+                ),
+            )
+            .with_action("Повторите поиск без cursor или уточните запрос."));
+            exhausted = true;
+            break;
+        }
         if out.first.is_none() {
             out.first = Some(PageMeta {
                 total: page.total,

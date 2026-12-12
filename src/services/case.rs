@@ -131,50 +131,73 @@ fn mentions(text: &str, cn: &str) -> bool {
         .any(|n| case_key(n).as_deref() == Some(key.as_str()))
 }
 
-/// Где номер совпал в карточке выдачи.
-fn match_card(card: &Card, cn: &str) -> Option<MatchedBy> {
-    if mentions(&card.sudact_title, cn) {
-        Some(MatchedBy::Title)
-    } else if mentions(&card.snippet, cn) {
-        Some(MatchedBy::Snippet)
-    } else if card
+/// Привязка карточки по номеру, необходимость прочитать шапку или чужой акт.
+enum CardMatch {
+    Found(MatchedBy),
+    NeedsHeader,
+    Similar,
+}
+
+/// Разбираем заголовок и фрагмент не более одного раза. Упоминание другого
+/// дела во фрагменте не может изменить ветвь суда или номер арбитражного дела
+/// в заголовке. Номер производства в апелляции («17АП-11424/2025-ГК»)
+/// сам по себе арбитражное дело не называет.
+fn match_card(card: &Card, cn: &str) -> CardMatch {
+    let arbitral = is_arbitral_number(cn);
+    let fits = match card.section {
+        Section::Arbitral => arbitral,
+        Section::Regular | Section::Magistrate => !arbitral,
+        Section::Vsrf | Section::Law => true,
+    };
+    let title = find_case_numbers(&card.sudact_title);
+    // По номеру производства (например, 17АП-11424/2025-ГК) принимаем
+    // прямое совпадение заголовка, даже если номер не начинается на «А».
+    if (fits || card.section == Section::Arbitral) && title.iter().any(|n| same_case(n, cn)) {
+        return CardMatch::Found(MatchedBy::Title);
+    }
+    if !fits {
+        return CardMatch::Similar;
+    }
+    if arbitral && title.iter().any(|n| is_arbitral_number(n)) {
+        return CardMatch::Similar;
+    }
+    let snippet = find_case_numbers(&card.snippet);
+    if snippet.iter().any(|n| same_case(n, cn)) {
+        return CardMatch::Found(MatchedBy::Snippet);
+    }
+    if card
         .case_number
         .as_deref()
         .is_some_and(|n| same_case(n, cn))
     {
-        // Номер карточки извлекается прежде всего из заголовка.
-        Some(MatchedBy::Title)
+        return CardMatch::Found(MatchedBy::Title);
+    }
+    let mut numbers = title.iter().chain(&snippet).chain(&card.case_number);
+    if numbers.all(|n| card.section == Section::Arbitral && !is_arbitral_number(n)) {
+        CardMatch::NeedsHeader
     } else {
-        None
+        CardMatch::Similar
     }
 }
 
-/// В карточке без совпадения нет номера, который сам называет другое дело:
-/// привязку решит только шапка текста. Номер арбитражного дела — всегда
-/// «А…»; номер производства в апелляции («17АП-11424/2025-ГК») дело не
-/// называет. Номер общей юрисдикции в карточке считается номером другого дела.
-/// Акт суда общей юрисдикции не бывает актом арбитражного дела, и наоборот.
-fn needs_header(card: &Card, cn: &str) -> bool {
-    let arbitral_cn = is_arbitral_number(cn);
-    let fits = match card.section {
-        Section::Arbitral => arbitral_cn,
-        Section::Regular | Section::Magistrate => !arbitral_cn,
-        Section::Vsrf | Section::Law => true,
-    };
-    let arbitral = card.section == Section::Arbitral && arbitral_cn;
-    let mut numbers = find_case_numbers(&card.sudact_title);
-    numbers.extend(find_case_numbers(&card.snippet));
-    numbers.extend(card.case_number.iter().cloned());
-    fits && numbers.iter().all(|n| arbitral && !is_arbitral_number(n))
-}
-
-/// Шапка подтверждает дело: номер в шапке совпал или строка шапки его называет.
-fn header_confirms(d: &Decision, cn: &str) -> bool {
-    d.header
-        .case_number
-        .as_ref()
-        .is_some_and(|q| same_case(&q.value, cn))
-        || mentions(head(&d.text, &d.parts), cn)
+/// Если шапка называет другое арбитражное дело, ссылка на искомое дело
+/// в тексте шапки не меняет привязку. При номере производства в апелляции
+/// ищем и сам номер дела. Без распознанного номера и упоминаний сверки нет.
+fn header_matches(d: &Decision, cn: &str) -> Option<bool> {
+    let number = d.header.case_number.as_ref().map(|q| q.value.as_str());
+    if let Some(n) = number {
+        if same_case(n, cn) {
+            return Some(true);
+        }
+        if is_arbitral_number(cn) && is_arbitral_number(n) {
+            return Some(false);
+        }
+    }
+    if mentions(head(&d.text, &d.parts), cn) {
+        Some(true)
+    } else {
+        number.map(|_| false)
+    }
 }
 
 /// Карточка акта из блока «документы по делу»: известны только заголовок и ссылка.
@@ -202,13 +225,7 @@ fn same_doc(a: &Card, section: Section, id: &crate::domain::DocId) -> bool {
 
 /// Учитывает прочитанный акт: шапку, номер дела в ней, другие акты дела.
 fn apply(s: &mut Sorted, i: usize, d: Decision, cn: &str) {
-    let head_text = head(&d.text, &d.parts);
-    let other_case = d
-        .header
-        .case_number
-        .as_ref()
-        .is_some_and(|q| !same_case(&q.value, cn))
-        && !mentions(head_text, cn);
+    let other_case = header_matches(&d, cn) == Some(false);
     let Sorted {
         entries,
         similar,
@@ -219,8 +236,15 @@ fn apply(s: &mut Sorted, i: usize, d: Decision, cn: &str) {
         return;
     };
     let src_id = e.act.card.doc_id.clone();
-    if matches!(e.act.matched_by, MatchedBy::Title | MatchedBy::Snippet) && other_case {
-        e.other_case = true;
+    if other_case {
+        // У связанного акта может быть свой номер производства, но не
+        // другой номер арбитражного дела.
+        e.other_case = matches!(e.act.matched_by, MatchedBy::Title | MatchedBy::Snippet)
+            || (is_arbitral_number(cn)
+                && d.header
+                    .case_number
+                    .as_ref()
+                    .is_some_and(|q| is_arbitral_number(&q.value)));
     }
     let card = &mut e.act.card;
     if card.court.is_none() {
@@ -244,7 +268,25 @@ fn apply(s: &mut Sorted, i: usize, d: Decision, cn: &str) {
         {
             continue;
         }
-        similar.retain(|c| !same_doc(c, r.section, &r.doc_id));
+        // Короткое название в блоке документов не должно отменять уже
+        // известный по карточке номер другого арбитражного дела.
+        let previous = similar
+            .iter()
+            .position(|c| same_doc(c, r.section, &r.doc_id));
+        let other_title = |title: &str| {
+            find_case_numbers(title)
+                .iter()
+                .any(|n| is_arbitral_number(n) && !same_case(n, cn))
+        };
+        if is_arbitral_number(cn)
+            && (other_title(&r.title)
+                || previous.is_some_and(|p| other_title(&similar[p].sudact_title)))
+        {
+            continue;
+        }
+        if let Some(p) = previous {
+            similar.remove(p);
+        }
         // Карточка выдачи без номера полнее карточки из блока документов.
         let unnumbered = [&mut *pending, &mut *unchecked].into_iter().find_map(|v| {
             v.iter()
@@ -418,7 +460,7 @@ async fn read_unnumbered(
                 e.read = true;
             }
             apply(s, i, d, cn);
-        } else if header_confirms(&d, cn) {
+        } else if header_matches(&d, cn) == Some(true) {
             s.entries.push(Entry {
                 act: CaseAct {
                     card,
@@ -451,15 +493,24 @@ fn court_matches(act_court: &str, wanted: &str) -> bool {
     let act = norm_name(act_court);
     let act_words: Vec<&str> = act.split_whitespace().collect();
     let wanted = norm_name(wanted);
-    let words: Vec<String> = wanted
-        .split_whitespace()
-        .filter(|w| w.chars().count() >= 2)
-        .map(stem)
-        .collect();
-    !words.is_empty()
-        && words
-            .iter()
-            .all(|w| act_words.iter().any(|a| a.starts_with(w.as_str())))
+    let mut checked = false;
+    for word in wanted.split_whitespace() {
+        // «9 ААС» и «19 ААС», участки № 2 и № 20 — разные суды.
+        if word.bytes().all(|c| c.is_ascii_digit()) {
+            if !act_words.contains(&word) {
+                return false;
+            }
+        } else if word.chars().count() >= 2 {
+            let stem = stem(word);
+            if !act_words.iter().any(|a| a.starts_with(&stem)) {
+                return false;
+            }
+        } else {
+            continue;
+        }
+        checked = true;
+    }
+    checked
 }
 
 /// Сверка с переданными судом и датой по шапке: `None` — сравнить не с чем.
@@ -577,9 +628,17 @@ async fn find(
     let mut notes: Vec<String> = Vec::new();
     let mut errors: Vec<(Section, ToolError)> = Vec::new();
     let mut cards: Vec<Card> = Vec::new();
+    let mut truncated = false;
     for c in collected {
         if let Some(e) = c.error {
+            truncated = true;
             errors.push((c.section, e));
+        } else if c.next.is_some() {
+            truncated = true;
+            notes.push(format!(
+                "раздел {} просмотрен не полностью. Проверено карточек — {}. Для просмотра остальных используйте sudact_search с тем же case_number, scope={}, limit={} и далее cursor. Сверяйте номера дел.",
+                c.section, c.scanned, c.section, super::search::MAX_LIMIT
+            ));
         }
         for card in c.cards {
             if !cards
@@ -594,7 +653,7 @@ async fn find(
     let mut sorted = Sorted::default();
     for card in cards {
         match match_card(&card, &cn) {
-            Some(m) => sorted.entries.push(Entry {
+            CardMatch::Found(m) => sorted.entries.push(Entry {
                 act: CaseAct {
                     card,
                     matched_by: m,
@@ -605,8 +664,8 @@ async fn find(
                 read: false,
                 other_case: false,
             }),
-            None if needs_header(&card, &cn) => sorted.pending.push(card),
-            None => sorted.similar.push(card),
+            CardMatch::NeedsHeader => sorted.pending.push(card),
+            CardMatch::Similar => sorted.similar.push(card),
         }
     }
 
@@ -692,7 +751,9 @@ async fn find(
         notes.insert(0, n);
     }
     let status = if acts.is_empty() {
-        notes.insert(0, NOT_FOUND_NOTE.to_string());
+        if !truncated {
+            notes.insert(0, NOT_FOUND_NOTE.to_string());
+        }
         "not_found"
     } else {
         if acts.len() < 2 {
@@ -702,7 +763,14 @@ async fn find(
         }
         "found"
     };
-    similar.truncate(MAX_SIMILAR);
+    if similar.len() > MAX_SIMILAR {
+        truncated = true;
+        notes.push(format!(
+            "Похожие номера показаны не все — первые {MAX_SIMILAR} из {}.",
+            similar.len()
+        ));
+        similar.truncate(MAX_SIMILAR);
+    }
     Ok(FindCaseOutput {
         source: SOURCE.to_string(),
         companion_hint: companion(inner.cfg.profile, &cn),
@@ -718,7 +786,7 @@ async fn find(
         similar_numbers: similar.into_iter().map(trim_card).collect(),
         sections_skipped: plan.skipped,
         notes,
-        truncated: false,
+        truncated,
     })
 }
 
@@ -740,6 +808,17 @@ mod tests {
             "Московский районный суд (Город Санкт-Петербург)",
             "Никулинский районный суд"
         ));
+    }
+
+    #[test]
+    fn court_numbers_are_significant_even_if_one_digit() {
+        assert!(court_matches(
+            "Девятый арбитражный апелляционный суд (9 ААС)",
+            "9 ААС"
+        ));
+        assert!(!court_matches("19 ААС", "9 ААС"));
+        assert!(!court_matches("Судебный участок № 123", "участок № 12"));
+        assert!(!court_matches("Судебный участок № 20", "участок № 2"));
     }
 
     #[test]
@@ -805,10 +884,19 @@ mod tests {
 
     #[test]
     fn header_check_only_without_a_number_of_another_case() {
+        let needs_header =
+            |card: &Card, cn: &str| matches!(match_card(card, cn), CardMatch::NeedsHeader);
         let cn = "А60-5533/2025";
         let arb = Section::Arbitral;
         let title = "Определение от 16 декабря 2025 г. 17 ААС";
         assert!(needs_header(&card(arb, title, "", None), cn));
+        assert!(matches!(
+            match_card(
+                &card(arb, "Определение № 17АП-11424/2025-ГК", "", None),
+                "17АП-11424/2025-ГК"
+            ),
+            CardMatch::Found(MatchedBy::Title)
+        ));
         // Номер производства в апелляции дело не называет.
         assert!(needs_header(
             &card(arb, title, "№ 17АП-11424/2025-ГК г. Пермь", None),

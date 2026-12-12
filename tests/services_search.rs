@@ -363,6 +363,72 @@ async fn relaxed_fallback_is_not_a_result() {
 }
 
 #[tokio::test]
+async fn relaxed_continuation_does_not_erase_exact_results() {
+    let fake = FakeUpstream::new(|r| {
+        let mut p = paged(r, 23);
+        p.relaxed_fallback = r.page == 2;
+        Ok(p)
+    });
+    let svc = services(&fake, Profile::None);
+    let input = SearchInput {
+        scope: Some(Scope::Regular),
+        limit: Some(20),
+        ..q("неустойка")
+    };
+    let out = svc.search(input.clone(), token()).await.unwrap();
+    let section = &out.sections[0];
+    assert_eq!(section.status, SectionStatus::Ok);
+    assert_eq!(section.total_found, Some(23));
+    assert_eq!(section.results.len(), 10);
+    assert!(!section.relaxed_fallback);
+    assert!(section.relaxed_preview.is_empty());
+    assert!(out.next_cursor.is_none());
+    assert_eq!(fake.pages_of(Section::Regular), vec![1, 2]);
+    let text = out.render();
+    assert!(text.contains("ослабленн"), "{text}");
+    assert!(!text.contains("не найдено"), "{text}");
+    assert!(!text.contains("next_cursor"), "{text}");
+
+    // Тот же обрыв при продолжении отдельным вызовом — не пустой результат.
+    let mut next = SearchInput {
+        limit: Some(10),
+        ..input
+    };
+    next.cursor = Some(
+        svc.search(next.clone(), token())
+            .await
+            .unwrap()
+            .next_cursor
+            .unwrap(),
+    );
+    let err = svc.search(next, token()).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::UpstreamUnavailable);
+    assert!(err.message.contains("ослабленн"));
+}
+
+#[tokio::test]
+async fn proceeding_deadline_before_first_page_is_not_empty() {
+    let fake = FakeUpstream::empty();
+    let cfg = ServicesConfig {
+        deadline: Duration::ZERO,
+        ..config(Profile::None)
+    };
+    let err = services_with(&fake, cfg, memory_store())
+        .search(
+            SearchInput {
+                scope: Some(Scope::Regular),
+                proceeding: Some(Proceeding::Civil),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::UpstreamTimeout);
+    assert!(fake.searches().is_empty());
+}
+
+#[tokio::test]
 async fn date_filter_suspect_when_titles_leave_window() {
     let fake = FakeUpstream::new(|r| {
         let mut p = page(r.section, r.page, 2, 2, false);

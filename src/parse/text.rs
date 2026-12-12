@@ -531,11 +531,15 @@ pub fn char_offset(s: &str, byte: usize) -> usize {
 /// Свёртка символа для поиска без учёта регистра и «ё»: один символ в один,
 /// чтобы смещения в символах совпадали с исходным текстом.
 pub(crate) fn fold_char(c: char) -> char {
-    if c.is_whitespace() {
-        return ' ';
+    // Частый путь при поиске по акту — русские буквы, пробелы и цифры.
+    match c {
+        'а'..='я' => c,
+        'А'..='Я' => char::from_u32(c as u32 + ('а' as u32 - 'А' as u32)).unwrap_or(c),
+        'ё' | 'Ё' => 'е',
+        ' '..='~' => c.to_ascii_lowercase(),
+        _ if c.is_whitespace() => ' ',
+        _ => c.to_lowercase().next().unwrap_or(c),
     }
-    let lower = c.to_lowercase().next().unwrap_or(c);
-    if lower == 'ё' { 'е' } else { lower }
 }
 
 /// Свёртка строки (см. [`fold_char`]).

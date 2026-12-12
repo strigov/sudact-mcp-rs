@@ -1140,3 +1140,146 @@ async fn law_act_resource_is_markdown() {
     assert!(md.contains("- Вперёд: Статья 331. Форма соглашения о неустойке — "));
     assert!(md.contains("- Судебная практика по статье: sudact_search article=\"330 ГК РФ\""));
 }
+
+#[tokio::test]
+async fn find_resumes_at_the_first_unreported_match_in_original_characters() {
+    let fake = FakeUpstream::empty();
+    let mut d = fixture_decision();
+    let chunk = format!(
+        "⚖ Поиск риска: ИСК\n\nО\u{a0}ВЗЫСКАНИИ. {}",
+        "я".repeat(700)
+    );
+    d.text = chunk.repeat(23);
+    let first = "⚖ Поиск риска: ".chars().count();
+    let step = chunk.chars().count();
+    fake.with_decision(d.clone());
+    let svc = services(&fake, Profile::None);
+    let mut offset = 0;
+    let mut seen = 0;
+    for expected in [10, 10, 3] {
+        let out = svc
+            .get_decision(
+                DecisionInput {
+                    find: Some("иск о взыскании".into()),
+                    whole_word: true,
+                    offset: Some(offset),
+                    ..input(URL)
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.offset, offset);
+        assert_eq!(out.fragments.len(), expected);
+        assert!(out.text.is_none());
+        for f in &out.fragments {
+            assert_eq!(f.match_offset, first + seen * step);
+            assert_eq!(f.match_count, 1);
+            assert_eq!(
+                f.text,
+                d.text
+                    .chars()
+                    .skip(f.offset)
+                    .take(f.text.chars().count())
+                    .collect::<String>()
+            );
+            seen += 1;
+        }
+        if seen == 23 {
+            assert_eq!(out.next_offset, None);
+        } else {
+            offset = first + seen * step;
+            assert_eq!(out.next_offset, Some(offset));
+            assert!(out.render().contains(&format!("find — offset = {offset}")));
+            assert!(!out.render().contains("Продолжение текста"));
+        }
+    }
+    assert_eq!(seen, 23);
+}
+
+#[tokio::test]
+async fn dense_find_pages_count_every_match_once() {
+    let fake = FakeUpstream::empty();
+    let mut d = fixture_decision();
+    d.text = "поиск, риск, иск, ИСК! ".repeat(2000);
+    let len = d.char_count();
+    fake.with_decision(d);
+    let svc = services(&fake, Profile::None);
+    let mut offset = 0;
+    let mut count = 0;
+    loop {
+        let out = svc
+            .get_decision(
+                DecisionInput {
+                    find: Some("иск".into()),
+                    whole_word: true,
+                    offset: Some(offset),
+                    ..input(URL)
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.fragments.len(), 1);
+        let f = &out.fragments[0];
+        assert!(f.text.chars().count() <= 12_000);
+        assert!(f.match_offset >= offset);
+        count += f.match_count;
+        let Some(next) = out.next_offset else { break };
+        assert!(next > offset && next < len);
+        offset = next;
+    }
+    assert_eq!(count, 4000);
+    assert!(offset > 0);
+    let out = svc
+        .get_decision(
+            DecisionInput {
+                find: Some("иск".into()),
+                offset: Some(len),
+                ..input(URL)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(out.fragments.is_empty() && out.next_offset.is_none());
+    assert!(out.notes[0].contains(&format!("offset = {len}")));
+}
+
+#[tokio::test]
+async fn whole_word_requires_find_and_also_filters_law_contents() {
+    let fake = law_fake();
+    let svc = services(&fake, Profile::None);
+    let err = svc
+        .get_decision(
+            DecisionInput {
+                whole_word: true,
+                find: Some("  ".into()),
+                ..input(URL)
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(fake.decision_refs().is_empty());
+    let partial = DecisionInput {
+        find: Some("неустойк".into()),
+        ..input(GK_RF)
+    };
+    let out = svc.get_decision(partial.clone(), token()).await.unwrap();
+    assert!(!out.law.unwrap().contents.is_empty());
+    for input in [
+        DecisionInput {
+            whole_word: true,
+            ..partial.clone()
+        },
+        DecisionInput {
+            offset: Some(1),
+            ..partial
+        },
+    ] {
+        let out = svc.get_decision(input, token()).await.unwrap();
+        assert!(out.law.unwrap().contents.is_empty());
+    }
+}

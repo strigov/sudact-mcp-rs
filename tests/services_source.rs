@@ -12,16 +12,17 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use futures::future::{join_all, try_join_all};
 use services_common::{fixture, memory_store, token};
 use sudact_mcp::api::DecisionInput;
 use sudact_mcp::assets::Profile;
 use sudact_mcp::domain::{
-    Dicts, DocId, DocRef, PARSER_VERSION, Priority, SearchRequest, Section, SiteQuery,
-    UpstreamError,
+    Dicts, DocId, DocRef, EntityId, EntityKind, EntityRef, PARSER_VERSION, Priority, SearchRequest,
+    Section, SiteQuery, UpstreamError,
 };
 use sudact_mcp::parse;
 use sudact_mcp::services::{Services, ServicesConfig, ServicesDeps, SudactSource};
-use sudact_mcp::store::Store;
+use sudact_mcp::store::{Store, StoreConfig};
 use sudact_mcp::upstream::{Interpreters, SudactClient, Upstream, UpstreamConfig};
 
 const DOC: &str = "T13cdsfA411P";
@@ -181,6 +182,155 @@ fn req() -> SearchRequest {
         },
         1,
     )
+}
+
+#[tokio::test]
+async fn concurrent_search_counts_each_sighting_once() {
+    let mock = Mock::start(site).await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    let request = req();
+    let pages = try_join_all((0..8).map(|_| src.search(&request, Priority::Interactive)))
+        .await
+        .unwrap();
+    assert_eq!(mock.total(), 1);
+    let expected = pages[0]
+        .cards
+        .iter()
+        .filter(|c| c.court_canonical.is_some())
+        .count();
+    assert!(expected > 0);
+    let courts = store
+        .find_courts(Some(Section::Regular), "", 50)
+        .await
+        .unwrap();
+    assert_eq!(courts.iter().map(|c| c.seen).sum::<u64>(), expected as u64);
+}
+
+#[tokio::test]
+async fn concurrent_decisions_share_a_read_but_not_a_permanent_cache() {
+    let mock = Mock::start(site).await;
+    let store = Store::open(
+        None,
+        StoreConfig {
+            doc_cache_enabled: false,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    let src = source(&mock, &store);
+    let target = doc();
+    let batch = try_join_all((0..8).map(|_| src.decision(&target, Priority::Interactive)))
+        .await
+        .unwrap();
+    assert!(batch.iter().all(|d| d.doc_id == target.doc_id));
+    assert_eq!(mock.total(), 1);
+    assert!(src.decision_cached(&target).await.is_none());
+    src.decision(&target, Priority::Interactive).await.unwrap();
+    assert_eq!(mock.total(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_decision_errors_are_shared_and_forgotten() {
+    let mock = Mock::start(site).await;
+    let src = source(&mock, &memory_store());
+    let other = DocRef::new(Section::Arbitral, doc().doc_id);
+    let (batch, found) = tokio::join!(
+        join_all((0..8).map(|_| src.decision(&other, Priority::Interactive))),
+        async { src.decision(&doc(), Priority::Interactive).await }
+    );
+    assert_eq!(found.unwrap().section, Section::Regular);
+    assert!(
+        batch
+            .iter()
+            .all(|r| matches!(r, Err(UpstreamError::NotFound)))
+    );
+    assert_eq!(mock.total(), 2);
+    assert_eq!(
+        src.decision(&other, Priority::Interactive)
+            .await
+            .unwrap_err(),
+        UpstreamError::NotFound
+    );
+    assert_eq!(mock.total(), 3);
+}
+
+#[tokio::test]
+async fn concurrent_autocomplete_and_judge_pages_share_requests_by_key() {
+    let mock = Mock::start(|path| match path {
+        "/regular/judge/JrU1fRRNMwrt/" => Reply::html(fixture("regular_judge_JrU1fRRNMwrt.html")),
+        "/autocomplete/regular/judge/" => Reply::json(r#"["Иванов"]"#.into()),
+        "/autocomplete/regular/court/" => Reply::json(r#"["Московский районный суд"]"#.into()),
+        _ => site(path),
+    })
+    .await;
+    let src = source(&mock, &memory_store());
+    let s = Section::Regular;
+    let judge = EntityRef {
+        section: s,
+        kind: EntityKind::Judge,
+        id: EntityId::parse("JrU1fRRNMwrt").unwrap(),
+    };
+    let pages = try_join_all((0..8).map(|_| src.judge_page(&judge, 1, Priority::Interactive)))
+        .await
+        .unwrap();
+    assert!(!pages[0].cards.is_empty());
+    try_join_all((0..8).map(|_| src.article_variants(s, "333 ГК")))
+        .await
+        .unwrap();
+    try_join_all((0..8).map(|_| src.court_variants(s, "Московский")))
+        .await
+        .unwrap();
+    try_join_all((0..8).map(|_| src.judge_variants(s, "Иванов", Some("1011"), None)))
+        .await
+        .unwrap();
+    assert_eq!(
+        [
+            mock.count("/regular/judge/JrU1fRRNMwrt/"),
+            mock.count("/autocomplete/regular/lawchunkinfo/"),
+            mock.count("/autocomplete/regular/court/"),
+            mock.count("/autocomplete/regular/judge/"),
+        ],
+        [1, 1, 1, 1]
+    );
+    src.judge_variants(s, "Иванов", Some("1012"), None)
+        .await
+        .unwrap();
+    src.judge_variants(s, "Иванов", Some("1011"), Some("Другой суд"))
+        .await
+        .unwrap();
+    assert_eq!(mock.count("/autocomplete/regular/judge/"), 3);
+}
+
+#[tokio::test]
+async fn concurrent_autocomplete_mismatch_counts_once_and_can_be_retried() {
+    let invalid = Arc::new(Mutex::new(true));
+    let first = invalid.clone();
+    let mock = Mock::start(move |path| {
+        if *first.lock().unwrap() {
+            Reply::json("{}".to_string())
+        } else {
+            site(path)
+        }
+    })
+    .await;
+    let src = source(&mock, &memory_store());
+    let batch = join_all((0..8).map(|_| src.article_variants(Section::Regular, "333 ГК"))).await;
+    assert!(
+        batch
+            .iter()
+            .all(|r| matches!(r, Err(UpstreamError::Mismatch { .. })))
+    );
+    assert_eq!(mock.total(), 1);
+    assert_eq!(src.client().status().breaker.consecutive_failures, 1);
+    *invalid.lock().unwrap() = false;
+    let found = src
+        .article_variants(Section::Regular, "333 ГК")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(mock.total(), 2);
+    assert_eq!(src.client().status().breaker.consecutive_failures, 0);
 }
 
 #[tokio::test]
@@ -476,13 +626,11 @@ async fn article_variants_are_cached() {
     assert_eq!(mock.count("/autocomplete/regular/lawchunkinfo/"), 1);
 }
 
-#[tokio::test]
-async fn services_report_from_cache_and_status() {
-    let mock = Mock::start(site).await;
+fn services(mock: &Mock) -> Services {
     let store = memory_store();
-    let src = source(&mock, &store);
+    let src = source(mock, &store);
     let upstream: Arc<dyn Upstream> = Arc::new(src.clone());
-    let svc = Services::new(ServicesDeps {
+    Services::new(ServicesDeps {
         cfg: ServicesConfig {
             profile: Profile::None,
             ..ServicesConfig::default()
@@ -493,7 +641,34 @@ async fn services_report_from_cache_and_status() {
         dicts: Arc::new(Dicts::embedded().clone()),
         jobs_summary: None,
         job_rows: None,
-    });
+    })
+}
+
+#[tokio::test]
+async fn concurrent_get_decision_reports_the_shared_origin() {
+    let mock = Mock::start(site).await;
+    let svc = services(&mock);
+    let input = DecisionInput {
+        section: Some(Section::Regular),
+        url_or_id: DOC.into(),
+        ..Default::default()
+    };
+    let batch = try_join_all((0..8).map(|_| svc.get_decision(input.clone(), token())))
+        .await
+        .unwrap();
+    assert!(
+        batch
+            .iter()
+            .all(|d| !d.from_cache && d.doc_id.as_str() == DOC)
+    );
+    assert!(svc.get_decision(input, token()).await.unwrap().from_cache);
+    assert_eq!(mock.total(), 1);
+}
+
+#[tokio::test]
+async fn services_report_from_cache_and_status() {
+    let mock = Mock::start(site).await;
+    let svc = services(&mock);
     let input = DecisionInput {
         url_or_id: DOC.into(),
         ..Default::default()

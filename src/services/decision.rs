@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::Inner;
-use super::common::{Clock, clean, with_cancel};
+use super::common::{Clock, with_cancel};
 use super::markdown::{self, ActText};
 use crate::api::{DecisionInput, DecisionOutput, SOURCE, TextFragment, TextGap, View};
 use crate::domain::ids::{DocLocator, parse_doc_locator};
@@ -31,8 +31,7 @@ use crate::domain::{
     UpstreamError,
 };
 use crate::export::bundle::act_resource_uri;
-use crate::parse::parts::{GAP, HEAD_FALLBACK_CHARS, find_fragments, head, operative, slice_chars};
-use crate::parse::text::fold;
+use crate::parse::parts::{GAP, HEAD_FALLBACK_CHARS, TextSearch, head, operative, slice_chars};
 
 /// Окно текста по умолчанию и его предел.
 pub(crate) const MAX_CHARS: usize = 30_000;
@@ -40,6 +39,8 @@ pub(crate) const MAX_CHARS: usize = 30_000;
 /// Радиус фрагмента вокруг совпадения и их предел.
 const FIND_RADIUS: usize = 300;
 const FIND_MAX: usize = 10;
+/// Порог для разбиения длинной серии совпадений на страницы.
+const FIND_PAGE_CHARS: usize = 12_000;
 
 /// Предел оглавления законодательства в ответе: пунктов и знаков (заголовки и
 /// ссылки). Оглавление кодекса — сотни пунктов; целиком оно в ресурсе акта.
@@ -116,7 +117,11 @@ pub(super) async fn act_markdown(
 
 /// Акт из кэша или с сайта; второе значение — взят ли из кэша.
 pub(super) async fn read(inner: &Inner, refs: &[DocRef]) -> Result<(Decision, bool), ToolError> {
-    if let Some(src) = &inner.source {
+    // Без раздела сначала проверяем кэш всех разделов до первого обращения
+    // к сайту. Для точной ссылки достаточно одной проверки внутри чтения.
+    if refs.len() > 1
+        && let Some(src) = &inner.source
+    {
         for r in refs {
             if let Some(d) = src.decision_cached(r).await {
                 return Ok((d, true));
@@ -124,8 +129,16 @@ pub(super) async fn read(inner: &Inner, refs: &[DocRef]) -> Result<(Decision, bo
         }
     }
     for r in refs {
-        match inner.upstream.decision(r, Priority::Interactive).await {
-            Ok(d) => return Ok((d, false)),
+        let result = match &inner.source {
+            Some(src) => src.decision_with_origin(r, Priority::Interactive).await,
+            None => inner
+                .upstream
+                .decision(r, Priority::Interactive)
+                .await
+                .map(|d| (d, false)),
+        };
+        match result {
+            Ok(found) => return Ok(found),
             Err(UpstreamError::NotFound) => continue,
             Err(e) => return Err(e.into()),
         }
@@ -259,12 +272,27 @@ fn unmarked_head_note() -> String {
 
 async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, ToolError> {
     let mut notes: Vec<String> = Vec::new();
+    let offset = input.offset.unwrap_or(0);
+    let find = input
+        .find
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if input.whole_word && find.is_none() {
+        return Err(ToolError::invalid(
+            "Для whole_word укажите слово или фразу в find.",
+        ));
+    }
     let max_chars = match input.max_chars {
         None => MAX_CHARS,
         Some(0) => {
             return Err(ToolError::invalid(format!(
                 "max_chars: от 1 до {MAX_CHARS}."
             )));
+        }
+        Some(_) if find.is_some() => {
+            notes.push("max_chars задаёт размер окна с view=full без find. При поиске сервер подбирает размер фрагментов автоматически.".into());
+            MAX_CHARS
         }
         Some(n) if n > MAX_CHARS => {
             notes.push(format!(
@@ -274,8 +302,7 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
         }
         Some(n) => n,
     };
-    let offset = input.offset.unwrap_or(0);
-    let find = clean(&input.find);
+    let find = find.map(|s| TextSearch::new(s, input.whole_word));
     let mut ref_notes = Vec::new();
     let refs = candidates(&input, &mut ref_notes)?;
     // У законодательства нет шапки и резолютива: всегда текст окнами (full).
@@ -299,7 +326,7 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
     if view != View::Full && find.is_none() && (input.offset.is_some() || input.max_chars.is_some())
     {
         notes.push(format!(
-            "offset и max_chars действуют только с view=full; показан режим {}.",
+            "Без find параметры offset и max_chars действуют только с view=full. Показан режим {}.",
             view_name(view)
         ));
     }
@@ -312,16 +339,26 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
     let mut gap = None;
     let mut next_offset = None;
     let mut fragments = Vec::new();
-    if let Some(needle) = &find {
-        fragments = find_fragments(&d.text, needle, FIND_RADIUS, FIND_MAX)
+    if let Some(search) = &find {
+        out_offset = offset;
+        let (page, next) =
+            search.fragments(&d.text, offset, FIND_RADIUS, FIND_MAX, FIND_PAGE_CHARS);
+        next_offset = next;
+        fragments = page
             .into_iter()
             .map(|f| TextFragment {
                 offset: f.offset,
                 text: f.text,
+                match_offset: f.match_offset,
+                match_count: f.match_count,
             })
             .collect();
         // У узла с оглавлением своё примечание: find ищет и в оглавлении.
-        if fragments.is_empty() && d.law.as_ref().is_none_or(|n| n.contents_total == 0) {
+        if fragments.is_empty() && offset > 0 {
+            notes.push(format!(
+                "С позиции offset = {offset} совпадений с find в тексте нет."
+            ));
+        } else if fragments.is_empty() && d.law.as_ref().is_none_or(|n| n.contents_total == 0) {
             notes.push("в тексте акта совпадений с find нет.".to_string());
         }
     } else {
@@ -396,12 +433,12 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
     // Оглавление — только с начала текста (иначе оно повторялось бы в каждом
     // окне); с find — только пункты, в заголовках которых оно есть.
     let toc = match &find {
-        Some(needle) => Toc::Find {
-            needle,
+        _ if offset > 0 => Toc::Hidden,
+        Some(search) => Toc::Find {
+            search,
             in_text: !fragments.is_empty(),
         },
-        None if offset == 0 => Toc::All,
-        None => Toc::Hidden,
+        None => Toc::All,
     };
     let law_nav = d.law.map(|nav| law_output(nav, &d.doc_id, toc, &mut notes));
 
@@ -438,9 +475,12 @@ enum Toc<'a> {
     Hidden,
     /// Всё оглавление в пределах [`trim_toc`].
     All,
-    /// Пункты, в заголовках которых есть `needle`; `in_text` — нашлось ли оно
+    /// Пункты, заголовки которых подходят под запрос; `in_text` — нашлось ли оно
     /// и в собственном тексте узла.
-    Find { needle: &'a str, in_text: bool },
+    Find {
+        search: &'a TextSearch,
+        in_text: bool,
+    },
 }
 
 /// Навигация законодательства для ответа: путь, соседние узлы и практика —
@@ -458,14 +498,13 @@ fn law_output(mut nav: LawNav, doc_id: &DocId, toc: Toc<'_>, notes: &mut Vec<Str
                 notes.push(cut_note(cut, nav.contents.len(), nav.contents_total, &uri));
             }
         }
-        Toc::Find { needle, in_text } => {
+        Toc::Find { search, in_text } => {
             if nav.contents_total == 0 {
                 return nav;
             }
-            let needle = folded(needle);
             let found: Vec<LawTocEntry> = entries
                 .into_iter()
-                .filter(|e| !needle.is_empty() && folded(&e.link.title).contains(&needle))
+                .filter(|e| search.contains(&e.link.title))
                 .collect();
             let total = found.len();
             nav.contents = toc_head(found);
@@ -488,11 +527,6 @@ fn law_output(mut nav: LawNav, doc_id: &DocId, toc: Toc<'_>, notes: &mut Vec<Str
         }
     }
     nav
-}
-
-/// Свёртка для find, как в [`find_fragments`]: регистр, «ё», серии пробелов.
-fn folded(s: &str) -> String {
-    fold(s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Примечание об урезанном оглавлении: что убрано и где остальное.
@@ -837,7 +871,7 @@ mod tests {
             nav(v.clone()),
             &id,
             Toc::Find {
-                needle: "залог  вещей",
+                search: &TextSearch::new("залог  вещей", false),
                 in_text: false,
             },
             &mut notes,
@@ -855,7 +889,7 @@ mod tests {
             nav(v.clone()),
             &id,
             Toc::Find {
-                needle: "залог",
+                search: &TextSearch::new("залог", false),
                 in_text: true,
             },
             &mut notes,
@@ -868,7 +902,7 @@ mod tests {
             nav(v),
             &id,
             Toc::Find {
-                needle: "ипотека",
+                search: &TextSearch::new("ипотека", false),
                 in_text: false,
             },
             &mut notes,
@@ -886,7 +920,7 @@ mod tests {
             nav(code(4, 10, 10)),
             &id,
             Toc::Find {
-                needle: "пункт",
+                search: &TextSearch::new("пункт", false),
                 in_text: true,
             },
             &mut notes,

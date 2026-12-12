@@ -9,6 +9,7 @@ use services_common::*;
 use sudact_mcp::api::{FindCaseInput, FindCaseOutput, MatchedBy, Scope};
 use sudact_mcp::assets::Profile;
 use sudact_mcp::domain::{Card, ErrorCode, Section, UpstreamError};
+use sudact_mcp::mcp::render::Render;
 use sudact_mcp::services::ServicesConfig;
 
 const CASE: &str = "А60-5533/2025";
@@ -636,4 +637,172 @@ async fn general_jurisdiction_numbers_are_not_folded() {
         .unwrap();
     assert_eq!(out.status, "not_found");
     assert_eq!(similar_ids(&out), vec!["MagNum000001"]);
+}
+
+#[tokio::test]
+async fn multi_part_number_in_title_is_not_a_shorter_case() {
+    let fake = FakeUpstream::new(|r| {
+        let mut p = empty(r.section, r.page);
+        if r.section == Section::Magistrate {
+            p = page(r.section, r.page, 1, 1, false);
+            p.cards[0].sudact_title = "Постановление № 05-0300/15/2026".into();
+        }
+        Ok(p)
+    });
+    let svc = services(&fake, Profile::None);
+    let out = svc.find_case(input("5-300/15"), token()).await.unwrap();
+    assert!(out.acts.is_empty());
+    assert!(fake.decision_refs().is_empty());
+
+    let out = svc
+        .find_case(input("5-300/15/2026"), token())
+        .await
+        .unwrap();
+    assert_eq!(out.acts[0].matched_by, MatchedBy::Title);
+}
+
+#[tokio::test]
+async fn reference_in_snippet_does_not_override_section_or_arbitral_title() {
+    let fake = FakeUpstream::new(|r| {
+        let title = match r.section {
+            Section::Regular => "Решение от 15 мая 2025 г.",
+            Section::Arbitral => "Постановление по делу № А60-9999/2025",
+            s => return Ok(empty(s, r.page)),
+        };
+        let mut p = page(r.section, r.page, 1, 1, false);
+        p.cards[0].sudact_title = title.into();
+        p.cards[0].snippet = format!("в другом деле № {CASE} рассмотрено");
+        Ok(p)
+    });
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert!(out.acts.is_empty());
+    assert_eq!(out.similar_numbers.len(), 2);
+    assert!(fake.decision_refs().is_empty());
+}
+
+#[tokio::test]
+async fn other_arbitral_header_wins_over_citation_in_head_text() {
+    let fake = fake(CASE);
+    let mut d = decision(
+        Section::Arbitral,
+        ACT,
+        "Определение",
+        header_with(Some("А60-9999/2025"), None, None, None),
+        vec![related(Section::Arbitral, FIRST, "Решение")],
+    );
+    d.text = format!(
+        "Дело № А60-9999/2025\nзаявление со ссылкой на дело № {CASE}\nУСТАНОВИЛ:\nописание"
+    );
+    d.parts = sudact_mcp::parse::mark_parts(&d.text);
+    fake.with_decision(d);
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert!(out.acts.is_empty());
+    assert!(similar_ids(&out).contains(&ACT));
+    assert_eq!(fake.decision_refs().len(), 1);
+}
+
+#[tokio::test]
+async fn case_page_limit_is_visible_only_if_more_results_exist() {
+    for total in [20, 21] {
+        let fake = FakeUpstream::new(move |r| {
+            let mut p = paged(r, total);
+            for card in &mut p.cards {
+                card.sudact_title = "Определение по делу № А60-9999/2025".into();
+            }
+            Ok(p)
+        });
+        let out = services(&fake, Profile::None)
+            .find_case(
+                FindCaseInput {
+                    scope: Some(Scope::Arbitral),
+                    ..input(CASE)
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, "not_found");
+        assert_eq!(out.truncated, total > 20);
+        if out.truncated {
+            assert!(out.render().contains("в просмотренной части выдачи"));
+            assert!(!out.render().contains("в sudact не найден"));
+        }
+        assert_eq!(
+            out.notes
+                .iter()
+                .any(|n| n.contains("arbitral") && n.contains("20")),
+            total > 20
+        );
+        assert_eq!(fake.searches().len(), 2);
+        assert!(fake.decision_refs().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn related_act_with_another_arbitral_number_is_not_confirmed() {
+    let arb = Section::Arbitral;
+    let conflict = "OtherCase001";
+    let fake = fake_cards(vec![
+        card(arb, ACT, CASE, ""),
+        card(arb, conflict, "Решение по делу № А60-9999/2025", ""),
+    ]);
+    fake.with_decision(decision(
+        arb,
+        ACT,
+        "Определение",
+        header_with(Some(CASE), None, None, None),
+        vec![
+            related(arb, OTHER, "Решение по делу № А60-9999/2025"),
+            related(arb, conflict, "Решение"),
+            related(arb, FIRST, "Решение"),
+        ],
+    ));
+    fake.with_decision(decision(
+        arb,
+        FIRST,
+        "Решение",
+        header_with(Some("А60-9999/2025"), None, None, None),
+        vec![],
+    ));
+    let out = services(&fake, Profile::None)
+        .find_case(
+            FindCaseInput {
+                date: Some("2025-12-17".into()),
+                ..input(CASE)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.acts.len(), 1);
+    assert_eq!(out.acts[0].card.doc_id.as_str(), ACT);
+    assert!(similar_ids(&out).contains(&FIRST));
+    assert!(similar_ids(&out).contains(&conflict));
+    assert_eq!(fake.decision_refs().len(), 2);
+}
+
+#[tokio::test]
+async fn limit_on_similar_numbers_is_reported_separately() {
+    let fake = FakeUpstream::new(|r| {
+        let mut p = paged(r, 6);
+        for card in &mut p.cards {
+            card.sudact_title = "Определение по делу № А60-9999/2025".into();
+        }
+        Ok(p)
+    });
+    let out = services(&fake, Profile::None)
+        .find_case(input(CASE), token())
+        .await
+        .unwrap();
+    assert_eq!(out.status, "not_found");
+    assert!(out.truncated);
+    assert_eq!(out.similar_numbers.len(), 20);
+    assert!(out.notes.iter().any(|n| n.contains("20 из 24")));
+    assert!(fake.decision_refs().is_empty());
 }

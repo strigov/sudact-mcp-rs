@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use regex::{Match, Regex};
 
-use super::text::{byte_offset, char_offset, fold, fold_char};
+use super::text::{byte_offset, char_offset, fold_char};
 use crate::domain::TextParts;
 
 /// Длина шапки, если в тексте нет ни описательной, ни резолютивной части.
@@ -139,6 +139,170 @@ pub struct Fragment {
     /// Смещение начала фрагмента в символах.
     pub offset: usize,
     pub text: String,
+    /// Начало первого совпадения в исходном тексте и число совпадений в окне.
+    pub match_offset: usize,
+    pub match_count: usize,
+}
+
+/// Поиск по нормализованным символам. Префиксная функция Кнута — Морриса —
+/// Пратта позволяет читать акт по мере надобности. Память для поиска зависит
+/// только от длины фразы, даже при длинных сериях пробелов между словами.
+#[derive(Debug)]
+pub(crate) struct TextSearch {
+    pattern: Vec<char>,
+    prefix: Vec<usize>,
+    whole_word: bool,
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+impl TextSearch {
+    pub(crate) fn new(needle: &str, whole_word: bool) -> Self {
+        let pattern: Vec<_> = needle
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .map(fold_char)
+            .collect();
+        let mut prefix = vec![0; pattern.len()];
+        for i in 1..pattern.len() {
+            let mut k = prefix[i - 1];
+            while k > 0 && pattern[i] != pattern[k] {
+                k = prefix[k - 1];
+            }
+            if pattern[i] == pattern[k] {
+                prefix[i] = k + 1;
+            }
+        }
+        Self {
+            pattern,
+            prefix,
+            whole_word,
+        }
+    }
+
+    /// Неперекрывающиеся совпадения [начало, конец) с исходными смещениями.
+    /// Даже если offset попал внутрь слова, левую границу сверяем по всему акту.
+    fn matches(&self, text: &str, offset: usize) -> impl Iterator<Item = (usize, usize)> {
+        let start = byte_offset(text, offset);
+        let mut prev = text[..start].chars().next_back();
+        let mut input = text[start..].chars().enumerate().peekable();
+        // Для совпавшего префикса помним позиции символов и их левых соседей.
+        let mut matched = std::collections::VecDeque::new();
+        std::iter::from_fn(move || {
+            if self.pattern.is_empty() {
+                return None;
+            }
+            while let Some((i, raw)) = input.next() {
+                let left = prev.replace(raw);
+                let c = fold_char(raw);
+                if c == ' ' && left.is_some_and(char::is_whitespace) {
+                    continue;
+                }
+                while !matched.is_empty() && c != self.pattern[matched.len()] {
+                    let keep = self.prefix[matched.len() - 1];
+                    matched.drain(..matched.len() - keep);
+                }
+                if c != self.pattern[matched.len()] {
+                    continue;
+                }
+                matched.push_back((offset + i, left));
+                if matched.len() == self.pattern.len() {
+                    let (first, before) = matched[0];
+                    if self.whole_word
+                        && (before.is_some_and(word_char)
+                            || input.peek().is_some_and(|&(_, after)| word_char(after)))
+                    {
+                        let keep = self.prefix[matched.len() - 1];
+                        matched.drain(..matched.len() - keep);
+                        continue;
+                    }
+                    matched.clear();
+                    return Some((first, offset + i + 1));
+                }
+            }
+            None
+        })
+    }
+
+    pub(crate) fn contains(&self, text: &str) -> bool {
+        self.matches(text, 0).next().is_some()
+    }
+
+    /// Второе значение — начало первого невыданного совпадения. Ограничиваем
+    /// и суммарный объём, иначе частое слово склеивает окна во весь акт.
+    /// Первое совпадение с контекстом всегда берём целиком, чтобы продолжение
+    /// продвигалось даже для фразы с очень длинными пробельными промежутками.
+    pub(crate) fn fragments(
+        &self,
+        text: &str,
+        offset: usize,
+        radius: usize,
+        max: usize,
+        budget: usize,
+    ) -> (Vec<Fragment>, Option<usize>) {
+        struct Window {
+            start: usize,
+            end: usize,
+            first: usize,
+            count: usize,
+        }
+        let mut windows: Vec<Window> = Vec::new();
+        let mut used = 0;
+        let mut next = None;
+        for (first, last) in self.matches(text, offset) {
+            let start = first.saturating_sub(radius);
+            let end = last.saturating_add(radius);
+            if let Some(w) = windows.last_mut().filter(|w| start <= w.end) {
+                let extra = end - w.end;
+                if extra > budget.saturating_sub(used) {
+                    w.end = w.end.min(first);
+                    next = Some(first);
+                    break;
+                }
+                w.end = end;
+                w.count += 1;
+                used += extra;
+            } else {
+                if windows.len() == max
+                    || (!windows.is_empty() && end - start > budget.saturating_sub(used))
+                {
+                    next = Some(first);
+                    break;
+                }
+                windows.push(Window {
+                    start,
+                    end,
+                    first,
+                    count: 1,
+                });
+                used += end - start;
+            }
+        }
+        // Окна упорядочены: не пересчитываем смещение от начала акта для каждого.
+        let mut rest = text;
+        let mut base = 0;
+        let fragments = windows
+            .into_iter()
+            .map(|w| {
+                let from = byte_offset(rest, w.start - base);
+                let to = from + byte_offset(&rest[from..], w.end - w.start);
+                let fragment = Fragment {
+                    offset: w.start,
+                    text: rest[from..to].to_string(),
+                    match_offset: w.first,
+                    match_count: w.count,
+                };
+                rest = &rest[to..];
+                base = w.end;
+                fragment
+            })
+            .collect();
+        (fragments, next)
+    }
 }
 
 /// Фрагменты вокруг вхождений `needle` (без учёта регистра, различия «е»/«ё»
@@ -146,68 +310,18 @@ pub struct Fragment {
 /// по `radius` символов с каждой стороны; пересекающиеся окна сливаются;
 /// не больше `max` фрагментов.
 pub fn find_fragments(text: &str, needle: &str, radius: usize, max: usize) -> Vec<Fragment> {
-    let needle = fold(needle)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if needle.is_empty() || max == 0 {
-        return Vec::new();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    // Свёрнутый текст: серии пробельных символов схлопнуты в один пробел;
-    // `orig[i]` — номер исходного символа для i-го символа свёртки.
-    let mut hay = String::with_capacity(text.len());
-    let mut orig: Vec<usize> = Vec::with_capacity(chars.len());
-    for (i, c) in chars.iter().copied().map(fold_char).enumerate() {
-        if c == ' ' && hay.ends_with(' ') {
-            continue;
-        }
-        hay.push(c);
-        orig.push(i);
-    }
-    let needle_chars = needle.chars().count();
-    let mut windows: Vec<(usize, usize)> = Vec::new();
-    let (mut seen_byte, mut seen_char) = (0, 0);
-    let mut from = 0;
-    while let Some(pos) = hay[from..].find(&needle) {
-        let byte = from + pos;
-        seen_char += hay[seen_byte..byte].chars().count();
-        seen_byte = byte;
-        // Границы совпадения в исходных символах.
-        let first = orig[seen_char];
-        let last = orig[seen_char + needle_chars - 1] + 1;
-        let start = first.saturating_sub(radius);
-        let end = last.saturating_add(radius).min(chars.len());
-        match windows.last_mut() {
-            Some(w) if start <= w.1 => w.1 = w.1.max(end),
-            _ => {
-                if windows.len() == max {
-                    break;
-                }
-                windows.push((start, end));
-            }
-        }
-        from = byte + needle.len();
-    }
-    windows
-        .into_iter()
-        .map(|(s, e)| Fragment {
-            offset: s,
-            text: chars[s..e].iter().collect(),
-        })
-        .collect()
+    TextSearch::new(needle, false)
+        .fragments(text, 0, radius, max, usize::MAX)
+        .0
 }
 
 /// До `max_chars` символов с `offset`; второе значение — смещение продолжения,
 /// если текст не кончился.
 pub fn slice_chars(text: &str, offset: usize, max_chars: usize) -> (String, Option<usize>) {
-    let total = text.chars().count();
-    if offset >= total {
-        return (String::new(), None);
-    }
-    let end = offset.saturating_add(max_chars).min(total);
-    let s = &text[byte_offset(text, offset)..byte_offset(text, end)];
-    (s.to_string(), (end < total).then_some(end))
+    let rest = &text[byte_offset(text, offset)..];
+    let end = byte_offset(rest, max_chars);
+    let next = (end < rest.len()).then(|| offset + max_chars);
+    (rest[..end].to_string(), next)
 }
 
 #[cfg(test)]
@@ -359,5 +473,41 @@ mod tests {
         let f = find_fragments("а\n\n\nб  неустойка", "неустойка", 1, 10);
         assert_eq!(f[0].offset, 6);
         assert_eq!(f[0].text, " неустойка");
+    }
+
+    #[test]
+    fn matching_uses_original_boundaries_and_keeps_partial_prefixes() {
+        let exact = TextSearch::new("иск", true);
+        let text = "поиск иска _иск иск2 ИСК. иск";
+        let found = exact.matches(text, 2).collect::<Vec<_>>();
+        assert_eq!(found.len(), 2);
+        for (i, j) in found {
+            assert_eq!(
+                text.chars()
+                    .skip(i)
+                    .take(j - i)
+                    .collect::<String>()
+                    .to_lowercase(),
+                "иск"
+            );
+        }
+        assert!(!exact.contains("иск_1"));
+        assert!(exact.contains("«ИСК»"));
+        assert!(exact.matches(text, usize::MAX).next().is_none());
+        assert_eq!(slice_chars(text, usize::MAX, 1), (String::new(), None));
+        assert_eq!(slice_chars("ёж", 1, usize::MAX), ("ж".to_string(), None));
+        assert_eq!(
+            TextSearch::new("аааб", false).matches("аааааб", 0).next(),
+            Some((2, 6))
+        );
+        // Неподходящая левая граница первого совпадения не должна скрыть второе.
+        assert_eq!(
+            TextSearch::new("а а", true).matches("ба  а а", 0).next(),
+            Some((4, 7))
+        );
+        let (f, next) =
+            TextSearch::new("ёж      ёж", false).fragments("x ЕЖ\n ЁЖ    еж еж", 0, 0, 1, 100);
+        assert_eq!(f[0].text, "ЕЖ\n ЁЖ");
+        assert_eq!(next, Some(12));
     }
 }

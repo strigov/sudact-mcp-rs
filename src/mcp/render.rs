@@ -629,7 +629,7 @@ impl Render for FindCandidatesOutput {
         let mut o = String::new();
         ln!(
             o,
-            "Кандидатов: {}; запросов к sudact: {}",
+            "Кандидатов: {}; запрошено страниц выдачи: {}",
             self.candidates.len(),
             self.requests_used
         );
@@ -663,7 +663,11 @@ impl Render for FindCandidatesOutput {
                     "[{}] «{}»: {}",
                     q.index,
                     one_line(&q.query),
-                    per.join("; ")
+                    if per.is_empty() {
+                        "поиск пропущен".to_string()
+                    } else {
+                        per.join("; ")
+                    }
                 );
                 // Подробности ошибок — под формулировкой; одинаковые (например,
                 // пауза после блокировки на всех формулировках) — один раз.
@@ -885,15 +889,29 @@ impl Render for DecisionOutput {
                 );
             }
         }
-        if let Some(n) = self.next_offset {
-            ln!(o);
-            ln!(o, "Продолжение текста: view = full, offset = {n}");
-        }
         if !self.fragments.is_empty() {
             ln!(o);
             ln!(o, "Фрагменты с совпадениями ({}):", self.fragments.len());
             for f in &self.fragments {
-                ln!(o, "[offset {}] «{}»", f.offset, one_line(&f.text));
+                ln!(
+                    o,
+                    "[offset {}] «{}» (совпадений {}, первое с позиции {})",
+                    f.offset,
+                    one_line(&f.text),
+                    f.match_count,
+                    f.match_offset
+                );
+            }
+        }
+        if let Some(n) = self.next_offset {
+            ln!(o);
+            if self.fragments.is_empty() {
+                ln!(o, "Продолжение текста: view = full, offset = {n}");
+            } else {
+                ln!(
+                    o,
+                    "Следующие совпадения с теми же параметрами find — offset = {n}"
+                );
             }
         }
         if let Some(nav) = &self.law {
@@ -977,10 +995,27 @@ impl Render for DecisionOutput {
                 "ответ усечён: не показаны хвостовые фрагменты, акты дела или ссылки.".into();
         }
         shrink(self, max, |o| {
-            o.fragments.pop().is_some()
-                || o.related.pop().is_some()
+            // Сначала убираем вспомогательные ссылки. Для поиска оставляем
+            // путь к первому скрытому совпадению даже после усечения MCP.
+            if o.related.pop().is_some()
                 || o.links.participants.pop().is_some()
                 || o.links.judges.pop().is_some()
+            {
+                return true;
+            }
+            let Some(removed) = o.fragments.pop() else {
+                return false;
+            };
+            if o.fragments.is_empty() {
+                o.next_offset = None;
+                o.notes[note] = format!(
+                    "ответ усечён: фрагмент с совпадением не поместился. Откройте текст с view=full, offset={} без find и whole_word.",
+                    removed.match_offset
+                );
+            } else {
+                o.next_offset = Some(removed.match_offset);
+            }
+            true
         })
     }
 
@@ -1063,13 +1098,30 @@ fn matched_by_label(m: MatchedBy) -> &'static str {
 impl Render for FindCaseOutput {
     fn render(&self) -> String {
         let mut o = String::new();
-        if self.status == "not_found" || self.acts.is_empty() {
+        if self.status == "not_found" && self.truncated {
+            ln!(
+                o,
+                "Дело {}: в просмотренной части выдачи совпадений нет",
+                self.case_number
+            );
+        } else if self.status == "not_found" {
             ln!(o, "Дело {}: в sudact не найдено", self.case_number);
+        } else if self.acts.is_empty() && self.truncated {
+            ln!(
+                o,
+                "Дело {}: акты найдены, карточки не поместились в ответ",
+                self.case_number
+            );
         } else {
             ln!(
                 o,
-                "Дело {}: найдено актов — {}",
+                "Дело {}: {} актов — {}",
                 self.case_number,
+                if self.truncated {
+                    "показано"
+                } else {
+                    "найдено"
+                },
                 self.acts.len()
             );
         }
@@ -1092,7 +1144,7 @@ impl Render for FindCaseOutput {
             ln!(o);
             ln!(
                 o,
-                "Похожие номера — акты других дел из нестрогого поиска сайта ({}):",
+                "Похожие номера и непроверенные карточки ({}):",
                 self.similar_numbers.len()
             );
             for c in &self.similar_numbers {
@@ -1130,7 +1182,7 @@ impl Render for FindCaseOutput {
                 return false;
             }
             o.notes[note] = format!(
-                "ответ усечён: не показано актов дела — {acts}, похожих номеров — {similar}; сузьте поиск параметрами court, date или scope."
+                "ответ усечён: не показано актов дела — {acts}, похожих номеров — {similar}; задайте один раздел в scope или продолжите через sudact_search с case_number и cursor."
             );
             true
         })
