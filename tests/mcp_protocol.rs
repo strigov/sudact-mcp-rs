@@ -236,6 +236,16 @@ async fn tools_list_with_cache_hints_titles_annotations_schemas() {
             assert_eq!(a.read_only_hint, Some(true), "{}", t.name);
         }
     }
+    let get = page
+        .tools
+        .iter()
+        .find(|t| t.name == "sudact_get_decision")
+        .unwrap();
+    assert_eq!(
+        get.input_schema["properties"]["whole_word"]["type"],
+        "boolean"
+    );
+    assert_eq!(get.input_schema["required"], json!(["url_or_id"]));
     // Лишние поля запрещены схемой.
     let search = &page.tools[0];
     assert_eq!(search.input_schema["additionalProperties"], false);

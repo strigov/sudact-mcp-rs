@@ -407,6 +407,9 @@ pub struct SearchArgs {
     pub instance: Option<String>,
     #[arg(long)]
     pub limit: Option<u32>,
+    /// Продолжить с next_cursor, сохранив остальные параметры поиска.
+    #[arg(long)]
+    pub cursor: Option<String>,
     /// Вывести JSON вместо текста.
     #[arg(long)]
     pub json: bool,
@@ -421,8 +424,18 @@ pub struct GetArgs {
     /// full, head или operative.
     #[arg(long, default_value = "full")]
     pub view: String,
+    /// Слово или фраза для поиска фрагментов в акте.
     #[arg(long)]
     pub find: Option<String>,
+    /// Требовать границы слов по краям фразы.
+    #[arg(long, requires = "find")]
+    pub whole_word: bool,
+    /// Начало чтения или поиска --find в символах, начиная с нуля.
+    #[arg(long)]
+    pub offset: Option<usize>,
+    /// Размер окна --view full в символах (от 1 до 30000).
+    #[arg(long)]
+    pub max_chars: Option<usize>,
     #[arg(long)]
     pub json: bool,
 }

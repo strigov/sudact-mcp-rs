@@ -224,7 +224,7 @@ pub struct FindCandidatesOutput {
     pub sections_skipped: Vec<SkippedSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// Сколько запросов к sudact потребовал вызов.
+    /// Число запрошенных страниц выдачи, включая неуспешные попытки получить страницу.
     pub requests_used: u32,
     #[serde(default)]
     pub truncated: bool,

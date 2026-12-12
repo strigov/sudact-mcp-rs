@@ -427,7 +427,7 @@ async fn search(g: &crate::config::GlobalArgs, a: SearchArgs) -> anyhow::Result<
         judge: a.judge,
         instance: a.instance,
         limit: a.limit,
-        cursor: None,
+        cursor: a.cursor,
     };
     let out = app.services.search(input, CancellationToken::new()).await;
     app.shutdown().await;
@@ -459,9 +459,10 @@ async fn get(g: &crate::config::GlobalArgs, a: GetArgs) -> anyhow::Result<()> {
         url_or_id: a.url_or_id,
         section,
         view: Some(view),
-        offset: None,
-        max_chars: None,
+        offset: a.offset,
+        max_chars: a.max_chars,
         find: a.find,
+        whole_word: a.whole_word,
     };
     let out = app
         .services

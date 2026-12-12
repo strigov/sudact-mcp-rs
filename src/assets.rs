@@ -351,6 +351,7 @@ mod tests {
                 "offset",
                 "max_chars",
                 "find",
+                "whole_word",
             ],
         ),
         (

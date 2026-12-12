@@ -319,6 +319,8 @@ fn decision_fragments_and_next_offset() {
     out.text = None;
     out.fragments = vec![TextFragment {
         offset: 1234,
+        match_offset: 1245,
+        match_count: 1,
         text: "суд снизил\nнеустойку".into(),
     }];
     let text = out.render();
@@ -1145,4 +1147,27 @@ fn export_truncates_the_file_list_not_the_bundle() {
     let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
     assert_eq!(value["truncated"], false);
     assert!(!text.contains("ответ усечён"));
+}
+
+#[test]
+fn find_truncation_resumes_with_the_first_hidden_match() {
+    let mut out = decision_output(String::new(), 0, 90_000);
+    out.text = None;
+    out.next_offset = Some(80_000);
+    out.fragments = (0..5)
+        .map(|i| TextFragment {
+            offset: i * 3000,
+            match_offset: i * 3000 + 130,
+            match_count: 3,
+            text: "а".repeat(2000),
+        })
+        .collect();
+    let (text, value) = respond(out, 6000).unwrap();
+    let n = value["fragments"].as_array().unwrap().len();
+    assert!(n > 0 && n < 5, "{n}");
+    let next = n * 3000 + 130;
+    assert_eq!(value["next_offset"], next);
+    assert!(text.contains(&format!("find — offset = {next}")));
+    assert!(text.contains("совпадений 3, первое с позиции 130"));
+    assert!(char_len(&text) <= 6000);
 }

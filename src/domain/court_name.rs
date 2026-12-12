@@ -67,7 +67,18 @@ pub fn pick_court(term: &str, variants: &[String]) -> CourtPick {
     }
     match variants {
         [] => return CourtPick::NotFound,
-        [one] => return CourtPick::Found(one.clone()),
+        [one] => {
+            // Автодополнение ищет подстроку даже при единственном ответе.
+            let name = norm(one);
+            if want
+                .split_whitespace()
+                .filter(|w| w.bytes().all(|c| c.is_ascii_digit()))
+                .any(|n| !name.split_whitespace().any(|w| w == n))
+            {
+                return CourtPick::NotFound;
+            }
+            return CourtPick::Found(one.clone());
+        }
         _ => {}
     }
     let words: Vec<&str> = want.split_whitespace().collect();
@@ -126,6 +137,11 @@ mod tests {
             CourtPick::Found("9 ААС (Девятый арбитражный апелляционный суд)".into())
         );
         assert_eq!(pick_court("9 ААС", &[]), CourtPick::NotFound);
+        assert_eq!(pick_court("9 ААС", &v(&["19 ААС"])), CourtPick::NotFound);
+        assert_eq!(
+            pick_court("участок № 3", &v(&["Судебный участок № 32"])),
+            CourtPick::NotFound
+        );
     }
 
     #[test]

@@ -492,6 +492,105 @@ async fn candidates_merge_and_count_hits() {
 }
 
 #[tokio::test]
+async fn candidates_skip_duplicate_queries_without_renumbering() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 1)));
+    let out = services(&fake, Profile::None)
+        .find_candidates(
+            FindCandidatesInput {
+                scope: Some(Scope::Regular),
+                ..cand_input(&["в иске отказать", " В   Иске\tотказать ", "отказать в иске"])
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.requests_used, 2);
+    assert_eq!(fake.searches().len(), 2);
+    assert_eq!(
+        fake.searches()[0].query.text.as_deref(),
+        Some("в иске отказать")
+    );
+    assert_eq!(out.per_query.len(), 3);
+    assert!(out.per_query[1].sections.is_empty());
+    assert_eq!(out.per_query[2].index, 2);
+    assert_eq!(out.candidates.len(), 1);
+    assert_eq!(out.candidates[0].hit_count, 2);
+    assert_eq!(out.candidates[0].matched_queries, vec![0, 2]);
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("[1]") && n.contains("[0]"))
+    );
+}
+
+#[tokio::test]
+async fn candidates_validate_every_query_before_autocomplete() {
+    let fake = FakeUpstream::empty();
+    let err = services(&fake, Profile::None)
+        .find_candidates(
+            FindCandidatesInput {
+                article: Some("333 ГК".into()),
+                ..cand_input(&["в иске отказать", &"я".repeat(301)])
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(err.message.contains("[1]"));
+    assert_eq!(fake.article_count(), 0);
+    assert!(fake.searches().is_empty());
+}
+
+#[tokio::test]
+async fn candidates_slow_section_does_not_hold_up_the_plan_or_change_tie_order() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 1)));
+    fake.with_delay(Section::Regular, Duration::from_millis(50));
+    let svc = services(&fake, Profile::Casuslegal);
+    let mut call = Box::pin(svc.find_candidates(cand_input(&["иск", "отказ"]), token()));
+    // Пока первая пара ждёт таймера, свободные места должны достаться второй формулировке.
+    assert!(call.as_mut().now_or_never().is_none());
+    assert!(
+        fake.searches()
+            .iter()
+            .any(|r| r.query.text.as_deref() == Some("отказ"))
+    );
+    let out = call.await.unwrap();
+    assert_eq!(out.requests_used, 6);
+    assert_eq!(
+        out.candidates
+            .iter()
+            .map(|c| c.card.section)
+            .collect::<Vec<_>>(),
+        vec![Section::Regular, Section::Magistrate, Section::Arbitral]
+    );
+    assert!(out.candidates.iter().all(|c| c.matched_queries == [0, 1]));
+}
+
+#[tokio::test]
+async fn candidates_keep_exact_total_if_later_page_is_relaxed() {
+    let fake = FakeUpstream::new(|r| {
+        let mut p = paged(r, 23);
+        p.relaxed_fallback = r.page == 2;
+        Ok(p)
+    });
+    let out = services(&fake, Profile::None)
+        .find_candidates(
+            FindCandidatesInput {
+                scope: Some(Scope::Regular),
+                ..cand_input(&["отказать в иске"])
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.per_query[0].sections[0].total_found, Some(23));
+    assert_eq!(out.candidates.len(), 10);
+    assert!(out.notes.iter().any(|n| n.contains("ослабленн")));
+    assert!(out.notes.iter().all(|n| !n.contains("не найдено")));
+}
+
+#[tokio::test]
 async fn candidates_ignore_relaxed_and_isolate_errors() {
     let fake = FakeUpstream::new(|r| match r.query.text.as_deref() {
         Some("ослабленный") => Ok(fixture_page(

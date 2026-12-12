@@ -35,7 +35,7 @@ pub struct DecisionInput {
     /// Режим чтения: по умолчанию `operative` (шапка и резолютивная часть).
     #[serde(default)]
     pub view: Option<View>,
-    /// Смещение в символах; только для `view=full`.
+    /// Смещение в символах для `view=full` или начало поиска с `find`.
     #[serde(default)]
     pub offset: Option<usize>,
     /// Не больше символов текста для `view=full`: по умолчанию 30 000.
@@ -44,6 +44,9 @@ pub struct DecisionInput {
     /// Найти в тексте: вернуть фрагменты вокруг совпадений (до 10) вместо текста.
     #[serde(default)]
     pub find: Option<String>,
+    /// Требовать границы слов по краям искомой фразы (включая заголовки оглавления).
+    #[serde(default)]
+    pub whole_word: bool,
 }
 
 /// Фрагмент вокруг совпадения.
@@ -52,6 +55,10 @@ pub struct TextFragment {
     /// Смещение начала фрагмента в символах.
     pub offset: usize,
     pub text: String,
+    /// Начало первого учтённого совпадения в символах от начала акта.
+    pub match_offset: usize,
+    /// Число неперекрывающихся совпадений в этом окне с начала поиска.
+    pub match_count: usize,
 }
 
 /// Пропуск в тексте ответа: символы акта `[start, end)` не показаны, на их
@@ -85,7 +92,7 @@ pub struct DecisionOutput {
     /// Длина текста акта в символах.
     pub char_count: usize,
     pub view: View,
-    /// Смещение возвращённого текста.
+    /// Смещение возвращённого текста или начало поиска при заданном `find`.
     pub offset: usize,
     /// Текст (для `full`, `head`, `operative`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,7 +102,7 @@ pub struct DecisionOutput {
     /// символы с `gap.end`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<TextGap>,
-    /// Смещение продолжения, если текст не закончился.
+    /// Смещение продолжения текста либо первого ещё не показанного совпадения `find`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
     /// Фрагменты (если задан `find`).

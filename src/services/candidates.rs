@@ -16,16 +16,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{
-    Article, Clock, CollectSpec, Collected, Listing, PAGE_SIZE, Pos, brief, call_timeout,
-    canonical_article, clean, collect_pages, date_suspect, resolve_courts, resolve_sections,
-    scope_sections, strict_sections, trim_card, with_cancel,
+    Article, Clock, CollectSpec, Listing, PAGE_SIZE, Pos, brief, call_timeout, canonical_article,
+    clean, collect_pages, date_suspect, resolve_courts, resolve_sections, scope_sections,
+    strict_sections, trim_card, with_cancel,
 };
 use super::search::effective_limit;
 use crate::api::{
     Candidate, EVIDENCE_RAW_SNIPPET, FindCandidatesInput, FindCandidatesOutput, QuerySectionStat,
     QueryStat, SOURCE, Scope, SectionStatus,
 };
-use crate::domain::resolve::parse_date_range;
+use crate::domain::resolve::{MAX_FILTER_CHARS, parse_date_range};
 use crate::domain::{DocId, ErrorCode, RawFilters, Section, SiteQuery, ToolError};
 
 /// Предел числа формулировок.
@@ -81,16 +81,19 @@ async fn find(
         .with_action("Оставьте до восьми формулировок по 2–4 слова."));
     }
     let mut queries: Vec<String> = Vec::with_capacity(input.queries.len());
-    for (i, q) in input.queries.iter().enumerate() {
-        match clean(&Some(q.clone())) {
-            Some(q) => queries.push(q),
-            None => {
-                return Err(
-                    ToolError::invalid(format!("queries: формулировка [{i}] пустая."))
-                        .with_action("Уберите пустые формулировки."),
-                );
-            }
+    for (i, q) in input.queries.into_iter().enumerate() {
+        let q = clean(&Some(q)).ok_or_else(|| {
+            ToolError::invalid(format!("queries: формулировка [{i}] пустая."))
+                .with_action("Уберите пустые формулировки.")
+        })?;
+        // В resolve_sections попадает только первая формулировка.
+        if q.chars().count() > MAX_FILTER_CHARS {
+            return Err(ToolError::invalid(format!(
+                "queries: формулировка [{i}] длиннее {MAX_FILTER_CHARS} символов."
+            ))
+            .with_action("Сократите формулировку до 2–4 слов."));
         }
+        queries.push(q);
     }
     let limit = effective_limit(
         input.per_query_limit,
@@ -141,7 +144,17 @@ async fn find(
 
     // План: формулировки × разделы × страницы в пределах бюджета.
     let mut units: Vec<Unit> = Vec::new();
+    let mut first_query = HashMap::new();
     for (qi, q) in queries.iter().enumerate() {
+        // Сохраняем исходные индексы в per_query и matched_queries. Повтор
+        // не занимает место в плане и не увеличивает число совпадений.
+        let first = *first_query.entry(q.to_lowercase()).or_insert(qi);
+        if qi != first {
+            notes.push(format!(
+                "Формулировка [{qi}] повторяет [{first}]. Учтена только [{first}]."
+            ));
+            continue;
+        }
         for (s, b) in &base {
             let mut site = b.clone();
             site.text = Some(q.clone());
@@ -176,7 +189,9 @@ async fn find(
     let want = limit.min(pages_per * page_size);
     let max_pages = u32::try_from(pages_per).unwrap_or(1);
 
-    let results: Vec<(usize, Collected)> = stream::iter(units.into_iter().map(|u| {
+    // Медленная пара не должна задерживать запуск следующих. Перед слиянием
+    // восстановим порядок плана, от него зависит порядок при равном hit_count.
+    let mut results: Vec<_> = stream::iter(units.into_iter().enumerate().map(|(order, u)| {
         let up = inner.upstream.clone();
         async move {
             let spec = CollectSpec::plain(
@@ -186,12 +201,13 @@ async fn find(
                 want,
                 max_pages,
             );
-            (u.query, collect_pages(up, spec, clock, true).await)
+            (order, u.query, collect_pages(up, spec, clock, true).await)
         }
     }))
-    .buffered(CONCURRENCY)
+    .buffer_unordered(CONCURRENCY)
     .collect()
     .await;
+    results.sort_unstable_by_key(|(order, _, _)| *order);
 
     let mut per_query: Vec<QueryStat> = queries
         .iter()
@@ -208,7 +224,7 @@ async fn find(
     let mut ran = 0usize;
     let mut errors: Vec<ToolError> = Vec::new();
     let mut unsearched: Vec<String> = Vec::new();
-    for (qi, c) in results {
+    for (_, qi, c) in results {
         requests = requests.saturating_add(c.pages_requested);
         let lbl = label(qi, c.section);
         if c.stopped && c.pages_requested == 0 {

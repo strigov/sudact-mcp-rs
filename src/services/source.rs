@@ -10,11 +10,15 @@
 //!   считается отсутствующим в кэше и перечитывается с сайта.
 //! - **Суды**, встреченные в выдачах и на страницах актов, записываются в
 //!   справочник; сбой записи не мешает ответу.
-//! - **Автодополнение** статей и фамилий судей — в памяти на сутки.
+//! - **Автодополнение** статей, фамилий судей и судов — в памяти на сутки.
+//! - Одновременные чтения одного акта или страницы делят запрос и разбор.
+//!   Суды учитываются один раз за полученную страницу.
 //!
 //! В журнал попадают только раздел, вид страницы, класс ответа и попадание в
 //! кэш — ни параметров запроса, ни их хэшей (architecture.md, 12.3, 13).
 
+use std::hash::Hash;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,7 +31,7 @@ use crate::domain::{
 };
 use crate::parse;
 use crate::store::{CourtSighting, Store};
-use crate::upstream::{AutocompleteKind, PageTarget, SudactClient, Upstream};
+use crate::upstream::{AutocompleteKind, Flights, PageTarget, SudactClient, Upstream};
 
 /// Срок жизни ответов автодополнения в памяти.
 const AUTOCOMPLETE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -47,6 +51,8 @@ const BLOCK_FALLBACK: Duration = Duration::from_secs(15 * 60);
 pub struct SudactSource {
     client: SudactClient,
     store: Store,
+    /// Только незавершённые чтения, общий результат и признак попадания в SQLite.
+    decisions: Arc<Flights<(Arc<Decision>, bool)>>,
     /// Страницы выдачи и списков судьи: ключ — хэш раздела и параметров.
     pages: Cache<String, SearchPage>,
     /// Варианты статей: ключ — раздел и нормализованный ввод.
@@ -73,12 +79,42 @@ fn term_key(s: &str) -> String {
         .to_lowercase()
 }
 
+/// При промахе только один вызов выполняет `load`. Ошибку получают все
+/// ожидающие, но в кэш она не попадает. Ключ в журнал не передаётся.
+async fn cached<K, V>(
+    cache: &Cache<K, V>,
+    key: K,
+    section: Section,
+    kind: &'static str,
+    load: impl Future<Output = Result<V, UpstreamError>>,
+) -> Result<V, UpstreamError>
+where
+    K: Eq + Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    let entry = cache
+        .entry(key)
+        .or_try_insert_with(load)
+        .await
+        .map_err(Arc::unwrap_or_clone)?;
+    if !entry.is_fresh() {
+        tracing::debug!(
+            section = section.as_str(),
+            cache = "hit",
+            kind,
+            "ответ из памяти"
+        );
+    }
+    Ok(entry.into_value())
+}
+
 impl SudactSource {
     /// `page_cache_ttl` — срок жизни страниц выдачи в памяти (по умолчанию 30 минут).
     pub fn new(client: SudactClient, store: Store, page_cache_ttl: Duration) -> SudactSource {
         SudactSource {
             client,
             store,
+            decisions: Arc::new(Flights::new()),
             pages: Cache::builder()
                 .max_capacity(PAGE_CACHE_CAPACITY)
                 .time_to_live(page_cache_ttl)
@@ -135,6 +171,27 @@ impl SudactSource {
                 None
             }
         }
+    }
+
+    /// Чтение вместе с источником результата. Даже при отключённом кэше
+    /// незавершённая загрузка общая. Ключ включает и раздел, и весь путь.
+    pub(super) async fn decision_with_origin(
+        &self,
+        doc: &DocRef,
+        prio: Priority,
+    ) -> Result<(Decision, bool), UpstreamError> {
+        let (decision, from_cache) = self
+            .decisions
+            .run(&doc.url(), &CancellationToken::new(), || async {
+                if let Some(d) = self.decision_cached(doc).await {
+                    return Ok((Arc::new(d), true));
+                }
+                let html = self.page_html(&PageTarget::Doc(doc.clone()), prio).await?;
+                let d = self.decision_from_html(doc, html).await?;
+                Ok((Arc::new(d), false))
+            })
+            .await?;
+        Ok((Arc::unwrap_or_clone(decision), from_cache))
     }
 
     /// Капча вместо страницы: блокировка источника. Срок — из выключателя,
@@ -237,14 +294,31 @@ impl SudactSource {
         Ok(d)
     }
 
-    /// Ответ автодополнения: разбор, капча, учёт исхода выключателем.
-    fn autocomplete_variants(&self, body: &str) -> Result<Vec<String>, UpstreamError> {
-        match parse::parse_autocomplete(body) {
+    /// Получение и разбор автодополнения с учётом исхода выключателем.
+    async fn autocomplete(
+        &self,
+        section: Section,
+        kind: AutocompleteKind,
+        term: &str,
+        extra: &[(String, String)],
+    ) -> Result<Vec<String>, UpstreamError> {
+        let body = self
+            .client
+            .autocomplete(
+                section,
+                kind,
+                term,
+                extra,
+                Priority::Interactive,
+                &CancellationToken::new(),
+            )
+            .await?;
+        match parse::parse_autocomplete(&body) {
             Ok(v) => {
                 self.client.report_success();
                 Ok(v)
             }
-            Err(_) if parse::is_captcha_page(body) => Err(self.blocked()),
+            Err(_) if parse::is_captcha_page(&body) => Err(self.blocked()),
             Err(e) => Err(self.mismatch(e)),
         }
     }
@@ -257,30 +331,19 @@ impl Upstream for SudactSource {
         req: &SearchRequest,
         prio: Priority,
     ) -> Result<SearchPage, UpstreamError> {
-        let key = req.cache_key();
-        if let Some(page) = self.pages.get(&key).await {
-            tracing::debug!(
-                section = req.section.as_str(),
-                cache = "hit",
-                "страница выдачи из памяти"
-            );
-            return Ok(page);
-        }
-        let page = self
-            .client
-            .search_page(req, prio, &CancellationToken::new())
-            .await?;
-        self.pages.insert(key, page.clone()).await;
-        self.record_cards(&page).await;
-        Ok(page)
+        cached(&self.pages, req.cache_key(), req.section, "выдача", async {
+            let page = self
+                .client
+                .search_page(req, prio, &CancellationToken::new())
+                .await?;
+            self.record_cards(&page).await;
+            Ok(page)
+        })
+        .await
     }
 
     async fn decision(&self, doc: &DocRef, prio: Priority) -> Result<Decision, UpstreamError> {
-        if let Some(d) = self.decision_cached(doc).await {
-            return Ok(d);
-        }
-        let html = self.page_html(&PageTarget::Doc(doc.clone()), prio).await?;
-        self.decision_from_html(doc, html).await
+        self.decision_with_origin(doc, prio).await.map(|(d, _)| d)
     }
 
     async fn article_variants(
@@ -288,29 +351,14 @@ impl Upstream for SudactSource {
         section: Section,
         term: &str,
     ) -> Result<Vec<String>, UpstreamError> {
-        let key = (section, term_key(term));
-        if let Some(v) = self.articles.get(&key).await {
-            tracing::debug!(
-                section = section.as_str(),
-                cache = "hit",
-                "автодополнение статьи из памяти"
-            );
-            return Ok(v);
-        }
-        let body = self
-            .client
-            .autocomplete(
-                section,
-                AutocompleteKind::Article,
-                term,
-                &[],
-                Priority::Interactive,
-                &CancellationToken::new(),
-            )
-            .await?;
-        let v = self.autocomplete_variants(&body)?;
-        self.articles.insert(key, v.clone()).await;
-        Ok(v)
+        cached(
+            &self.articles,
+            (section, term_key(term)),
+            section,
+            "автодополнение статьи",
+            self.autocomplete(section, AutocompleteKind::Article, term, &[]),
+        )
+        .await
     }
 
     async fn judge_variants(
@@ -326,39 +374,28 @@ impl Upstream for SudactSource {
             area.map(term_key).unwrap_or_default(),
             court.map(term_key).unwrap_or_default(),
         );
-        if let Some(v) = self.judges.get(&key).await {
-            tracing::debug!(
-                section = section.as_str(),
-                cache = "hit",
-                "автодополнение судьи из памяти"
-            );
-            return Ok(v);
-        }
-        let mut extra: Vec<(String, String)> = Vec::new();
-        for (kind, value) in [
-            (crate::domain::FilterKind::Area, area),
-            (crate::domain::FilterKind::Court, court),
-        ] {
-            if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty())
-                && section.supports(kind)
-            {
-                extra.push((section.param_name(kind), v.to_string()));
-            }
-        }
-        let body = self
-            .client
-            .autocomplete(
-                section,
-                AutocompleteKind::Judge,
-                term,
-                &extra,
-                Priority::Interactive,
-                &CancellationToken::new(),
-            )
-            .await?;
-        let v = self.autocomplete_variants(&body)?;
-        self.judges.insert(key, v.clone()).await;
-        Ok(v)
+        cached(
+            &self.judges,
+            key,
+            section,
+            "автодополнение судьи",
+            async {
+                let mut extra: Vec<(String, String)> = Vec::new();
+                for (kind, value) in [
+                    (crate::domain::FilterKind::Area, area),
+                    (crate::domain::FilterKind::Court, court),
+                ] {
+                    if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty())
+                        && section.supports(kind)
+                    {
+                        extra.push((section.param_name(kind), v.to_string()));
+                    }
+                }
+                self.autocomplete(section, AutocompleteKind::Judge, term, &extra)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn court_variants(
@@ -366,29 +403,15 @@ impl Upstream for SudactSource {
         section: Section,
         term: &str,
     ) -> Result<Option<Vec<String>>, UpstreamError> {
-        let key = (section, term_key(term));
-        if let Some(v) = self.courts.get(&key).await {
-            tracing::debug!(
-                section = section.as_str(),
-                cache = "hit",
-                "автодополнение суда из памяти"
-            );
-            return Ok(Some(v));
-        }
-        let body = self
-            .client
-            .autocomplete(
-                section,
-                AutocompleteKind::Court,
-                term,
-                &[],
-                Priority::Interactive,
-                &CancellationToken::new(),
-            )
-            .await?;
-        let v = self.autocomplete_variants(&body)?;
-        self.courts.insert(key, v.clone()).await;
-        Ok(Some(v))
+        cached(
+            &self.courts,
+            (section, term_key(term)),
+            section,
+            "автодополнение суда",
+            self.autocomplete(section, AutocompleteKind::Court, term, &[]),
+        )
+        .await
+        .map(Some)
     }
 
     async fn judge_page(
@@ -403,25 +426,25 @@ impl Upstream for SudactSource {
             judge.section.as_str(),
             judge.id.as_str()
         );
-        if let Some(p) = self.pages.get(&key).await {
-            tracing::debug!(
-                section = judge.section.as_str(),
-                cache = "hit",
-                "страница судьи из памяти"
-            );
-            return Ok(p);
-        }
-        let target = PageTarget::Judge {
-            judge: judge.clone(),
-            page,
-        };
-        let html = self.page_html(&target, prio).await?;
-        let found =
-            parse::parse_judge_page(judge.section, page, &html).map_err(|e| self.mismatch(e))?;
-        self.client.report_success();
-        self.pages.insert(key, found.clone()).await;
-        self.record_cards(&found).await;
-        Ok(found)
+        cached(
+            &self.pages,
+            key,
+            judge.section,
+            "страница судьи",
+            async {
+                let target = PageTarget::Judge {
+                    judge: judge.clone(),
+                    page,
+                };
+                let html = self.page_html(&target, prio).await?;
+                let found = parse::parse_judge_page(judge.section, page, &html)
+                    .map_err(|e| self.mismatch(e))?;
+                self.client.report_success();
+                self.record_cards(&found).await;
+                Ok(found)
+            },
+        )
+        .await
     }
 
     async fn court_page(

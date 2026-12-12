@@ -462,10 +462,21 @@ pub(crate) fn section_result(
             "раздел {s}: даты в заголовках большинства карточек лежат вне окна date_from–date_to (раньше больше чем на неделю или позже больше чем на полгода) — sudact мог проигнорировать фильтр дат; даты проверяйте по шапке акта."
         ));
     }
+    if c.stopped && c.first.is_some() {
+        notes.push(format!(
+            "раздел {s}: до срока ответа успели просмотреть {} карточек. Продолжение — next_cursor.",
+            c.scanned
+        ));
+    }
     let (status, error) = if !c.cards.is_empty() {
         if let Some(e) = &c.error {
+            let resume = if c.next.is_some() {
+                " Продолжение — next_cursor."
+            } else {
+                ""
+            };
             notes.push(format!(
-                "раздел {s}: показано {} карточек, следующая страница не получена ({}); продолжение — next_cursor.",
+                "раздел {s}: показано {} карточек, следующая страница не получена ({}).{resume}",
                 c.cards.len(),
                 brief(e)
             ));
