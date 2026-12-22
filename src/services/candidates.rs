@@ -12,12 +12,13 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::stream;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{
     Article, Clock, CollectSpec, Listing, PAGE_SIZE, Pos, brief, call_timeout, canonical_article,
-    clean, collect_pages, date_suspect, resolve_courts, resolve_sections, scope_sections,
+    clean, collect_pages, date_suspect, gap_note, resolve_courts, resolve_sections, scope_sections,
     strict_sections, trim_card, with_cancel,
 };
 use super::search::effective_limit;
@@ -25,6 +26,7 @@ use crate::api::{
     Candidate, EVIDENCE_RAW_SNIPPET, FindCandidatesInput, FindCandidatesOutput, QuerySectionStat,
     QueryStat, SOURCE, Scope, SectionStatus,
 };
+use crate::domain::article::part_note;
 use crate::domain::resolve::{MAX_FILTER_CHARS, parse_date_range};
 use crate::domain::{DocId, ErrorCode, RawFilters, Section, SiteQuery, ToolError};
 
@@ -127,7 +129,10 @@ async fn find(
                 .await
                 .map_err(|_| call_timeout("Автодополнение статьи", &clock))??;
         let canonical = match found {
-            Article::Canonical(c) => c,
+            Article::Canonical(c) => {
+                notes.extend(part_note(a));
+                c
+            }
             Article::Ambiguous(variants) => {
                 return Err(ToolError::new(
                     ErrorCode::UnknownFilterValue,
@@ -188,19 +193,26 @@ async fn find(
     }
     let want = limit.min(pages_per * page_size);
     let max_pages = u32::try_from(pages_per).unwrap_or(1);
+    // Пустые страницы внутри выдачи проходятся из остатка того же бюджета.
+    let spare = PAGE_BUDGET.saturating_sub(units.len() * pages_per);
+    let gap_pool = Arc::new(Semaphore::new(spare));
 
     // Медленная пара не должна задерживать запуск следующих. Перед слиянием
     // восстановим порядок плана, от него зависит порядок при равном hit_count.
     let mut results: Vec<_> = stream::iter(units.into_iter().enumerate().map(|(order, u)| {
         let up = inner.upstream.clone();
+        let gap_pool = Some(gap_pool.clone());
         async move {
-            let spec = CollectSpec::plain(
-                u.section,
-                Listing::Search(u.site),
-                Pos::FIRST,
-                want,
-                max_pages,
-            );
+            let spec = CollectSpec {
+                gap_pool,
+                ..CollectSpec::plain(
+                    u.section,
+                    Listing::Search(u.site),
+                    Pos::FIRST,
+                    want,
+                    max_pages,
+                )
+            };
             (order, u.query, collect_pages(up, spec, clock, true).await)
         }
     }))
@@ -240,6 +252,7 @@ async fn find(
                 "{lbl}: по точному запросу не найдено; выдача sudact по ослабленному запросу не учтена."
             ));
         }
+        notes.extend(gap_note(&c, "").map(|n| format!("{lbl}: {n}")));
         if date_suspect(&c.cards, &dates) {
             notes.push(format!(
                 "{lbl}: даты в заголовках карточек выходят за окно дат — sudact мог проигнорировать фильтр дат."

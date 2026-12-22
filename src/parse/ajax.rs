@@ -230,12 +230,11 @@ fn classify(
     {
         return AjaxOutcome::Rejected(msg);
     }
-    let says_nothing_found =
-        results.not_found_notice || total.is_some_and(|t| t.count == 0 && !t.lower_bound);
+    let none_found = total.is_some_and(|t| t.count == 0 && !t.lower_bound);
     if !results.cards.is_empty() {
         // Сайт сообщил «не найдено», но показал карточки: это выдача по ослабленному
         // запросу, а не результат (doc_ajax_regular_date_filter_ignored.json).
-        let relaxed = results.relaxed_notice || says_nothing_found;
+        let relaxed = results.relaxed_notice || results.not_found_notice || none_found;
         return page_of(total, results.cards, results.has_next, relaxed);
     }
     // Без карточек результат — только у завершённого поиска: незавершённый ждёт,
@@ -249,13 +248,18 @@ fn classify(
             );
         }
     }
-    if says_nothing_found {
+    // «Возможно Вы искали …» без карточек: число — ослабленного запроса.
+    if none_found || results.relaxed_notice || (results.not_found_notice && total.is_none()) {
         return page_of(Some(TotalFound::ZERO), Vec::new(), false, false);
     }
     match total {
-        // Листание за пределы выдачи: сайт отдаёт неполные и пустые страницы
-        // (idea.md, «Обход лимита выдачи»). Число найденного при этом есть.
-        Some(t) if page > 1 => page_of(Some(t), Vec::new(), false, false),
+        // Пустая страница рядом с числом найденного — пропуск в выдаче или
+        // листание за её пределы. «К сожалению, документов … не найдено» здесь
+        // относится к странице: «бензопила дефект возврат» — найдено 807, на
+        // страницах 2 и 3 пусто, на 5-й снова 10 актов (research.md, 7.1и).
+        Some(t) if page > 1 || results.not_found_notice => {
+            page_of(Some(t), Vec::new(), t.reaches(page), false)
+        }
         Some(t) => AjaxOutcome::Mismatch(format!(
             "сайт сообщил о {} найденных документах, но на первой странице нет карточек",
             t.count

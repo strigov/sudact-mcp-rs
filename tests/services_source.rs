@@ -33,15 +33,21 @@ struct Reply {
     body: String,
     content_type: &'static str,
     location: Option<String>,
+    delay: Duration,
 }
 
 impl Reply {
+    fn delayed(self, delay: Duration) -> Reply {
+        Reply { delay, ..self }
+    }
+
     fn json(body: String) -> Reply {
         Reply {
             status: 200,
             body,
             content_type: "application/json",
             location: None,
+            delay: Duration::ZERO,
         }
     }
     fn html(body: String) -> Reply {
@@ -50,6 +56,7 @@ impl Reply {
             body,
             content_type: "text/html; charset=utf-8",
             location: None,
+            delay: Duration::ZERO,
         }
     }
     fn not_found() -> Reply {
@@ -58,6 +65,7 @@ impl Reply {
             body: "<html><body>нет</body></html>".into(),
             content_type: "text/html; charset=utf-8",
             location: None,
+            delay: Duration::ZERO,
         }
     }
     fn redirect(to: String) -> Reply {
@@ -89,6 +97,7 @@ impl Mock {
                 let path = uri.path().to_string();
                 h.lock().unwrap().push(path.clone());
                 let r = script(&path);
+                tokio::time::sleep(r.delay).await;
                 let mut resp: Response =
                     (StatusCode::from_u16(r.status).unwrap(), r.body).into_response();
                 resp.headers_mut().insert(
@@ -141,16 +150,21 @@ fn ms(n: u64) -> Duration {
 }
 
 fn client(mock: &Mock) -> SudactClient {
+    client_at(mock, 1000.0, 100)
+}
+
+fn client_at(mock: &Mock, rate_per_sec: f64, burst: u32) -> SudactClient {
     let cfg = UpstreamConfig {
         base_url: format!("http://127.0.0.1:{}", mock.port),
-        rate_per_sec: 1000.0,
-        burst: 100,
+        rate_per_sec,
+        burst,
         page_pause: Duration::ZERO,
         retries: 0,
         retry_delays: vec![ms(5)],
         request_timeout: ms(3000),
         connect_timeout: ms(1000),
         poll_initial: ms(10),
+        poll_step: ms(10),
         poll_max_wait: ms(1000),
         daily_cap: 1000,
         ..UpstreamConfig::default()
@@ -375,6 +389,7 @@ async fn errors_are_not_cached() {
                 body: "ошибка".into(),
                 content_type: "text/html",
                 location: None,
+                delay: Duration::ZERO,
             }
         } else {
             site(path)
@@ -692,4 +707,172 @@ async fn services_report_from_cache_and_status() {
     assert!(st.upstream.is_object());
     assert_eq!(st.upstream["requests"]["today"], 1);
     assert_eq!(st.store["documents"], 1);
+}
+
+/// Акт из недавней выдачи читается по голому идентификатору сразу в своём
+/// разделе; без выдачи разделы перебираются по порядку.
+#[tokio::test]
+async fn bare_id_goes_to_the_section_where_it_was_found() {
+    const ARB: &str = "Xvp5mILFKRHb";
+    let script = |path: &str| match path {
+        "/arbitral/doc_ajax/" => Reply::json(fixture("doc_ajax_arbitral_case_number.json")),
+        "/arbitral/doc/Xvp5mILFKRHb/" => Reply::html(
+            fixture("regular_doc_T13cdsfA411P.html")
+                .replace("/regular/doc/T13cdsfA411P/", "/arbitral/doc/Xvp5mILFKRHb/"),
+        ),
+        _ => Reply::not_found(),
+    };
+    let input = DecisionInput {
+        url_or_id: ARB.into(),
+        ..Default::default()
+    };
+
+    let mock = Mock::start(script).await;
+    let svc = services(&mock);
+    svc.get_decision(input.clone(), token()).await.unwrap();
+    assert!(mock.total() > 1, "разделы перебираются");
+
+    let mock = Mock::start(script).await;
+    let svc = services(&mock);
+    svc.search(
+        sudact_mcp::api::SearchInput {
+            case_number: Some("А60-5533/2025".into()),
+            scope: Some(sudact_mcp::api::Scope::Arbitral),
+            ..Default::default()
+        },
+        token(),
+    )
+    .await
+    .unwrap();
+    let before = mock.total();
+    let d = svc.get_decision(input, token()).await.unwrap();
+    assert_eq!(d.section, Section::Arbitral);
+    assert_eq!(mock.total(), before + 1);
+}
+
+/// Выгрузка сначала берёт всё из кэша: зависшая ссылка в начале списка не
+/// отнимает время у актов, которые уже прочитаны.
+#[tokio::test]
+async fn export_takes_cached_acts_before_asking_the_site() {
+    let mock = Mock::start(|path| {
+        if path.contains("Hanging00001") {
+            Reply::not_found().delayed(ms(5000))
+        } else {
+            site(path)
+        }
+    })
+    .await;
+    let store = memory_store();
+    let src = source(&mock, &store);
+    src.decision(&doc(), Priority::Interactive).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let upstream: Arc<dyn Upstream> = Arc::new(src.clone());
+    let svc = Services::new(ServicesDeps {
+        cfg: ServicesConfig {
+            profile: Profile::None,
+            deadline: ms(2400),
+            export: sudact_mcp::export::ExportConfig::Files {
+                dir: tmp.path().to_path_buf(),
+            },
+            ..ServicesConfig::default()
+        },
+        upstream,
+        source: Some(src),
+        store,
+        dicts: Arc::new(Dicts::embedded().clone()),
+        jobs_summary: None,
+        job_rows: None,
+    });
+    let out = svc
+        .export(
+            sudact_mcp::api::ExportInput {
+                items: Some(vec![
+                    "https://sudact.ru/regular/doc/Hanging00001/".into(),
+                    format!("https://sudact.ru/regular/doc/{DOC}/"),
+                ]),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.files.len(), 1, "{:?}", out.failed);
+    assert_eq!(out.failed.len(), 1);
+    assert!(out.failed[0].item.contains("Hanging00001"));
+}
+
+/// Задание уступает диалогу до общей загрузки акта: диалоговое чтение того же
+/// акта не ждёт вместе с ним.
+#[tokio::test]
+async fn dialogue_does_not_wait_for_a_yielding_job() {
+    let mock = Mock::start(site).await;
+    // Всплеск восстанавливается секунду: столько фон ждёт после диалога.
+    let src = SudactSource::new(
+        client_at(&mock, 5.0, 5),
+        memory_store(),
+        Duration::from_secs(60),
+    );
+    src.article_variants(Section::Regular, "333 ГК").await.ok();
+    src.decision(
+        &DocRef::new(Section::Regular, DocId::parse("Missing00001").unwrap()),
+        Priority::Interactive,
+    )
+    .await
+    .unwrap_err();
+    let started = std::time::Instant::now();
+    let job = {
+        let src = src.clone();
+        tokio::spawn(async move { src.decision(&doc(), Priority::Background).await })
+    };
+    tokio::time::sleep(ms(50)).await;
+    src.decision(&doc(), Priority::Interactive).await.unwrap();
+    assert!(
+        started.elapsed() < ms(600),
+        "диалог ждал задание: {:?}",
+        started.elapsed()
+    );
+    job.await.unwrap().unwrap();
+    assert_eq!(mock.count(&format!("/regular/doc/{DOC}/")), 1);
+}
+
+/// Задание и диалог просят одну страницу выдачи: пока она загружается, заданию
+/// ждать тишины незачем — ответ будет общий.
+#[tokio::test]
+async fn job_shares_a_running_dialogue_search() {
+    let mock = Mock::start(|path| match path {
+        "/regular/doc_ajax/" => site(path).delayed(ms(200)),
+        _ => site(path),
+    })
+    .await;
+    // Всплеск восстанавливается секунду: столько фон ждал бы после диалога.
+    let src = SudactSource::new(
+        client_at(&mock, 5.0, 5),
+        memory_store(),
+        Duration::from_secs(60),
+    );
+    let req = SearchRequest::new(
+        Section::Regular,
+        SiteQuery {
+            text: Some("неустойка".into()),
+            ..Default::default()
+        },
+        1,
+    );
+    let dialogue = {
+        let (src, req) = (src.clone(), req.clone());
+        tokio::spawn(async move { src.search(&req, Priority::Interactive).await })
+    };
+    tokio::time::sleep(ms(50)).await;
+    let started = std::time::Instant::now();
+    let shared = src.search(&req, Priority::Background).await.unwrap();
+    assert!(
+        started.elapsed() < ms(700),
+        "задание ждало тишины: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        shared.cards.len(),
+        dialogue.await.unwrap().unwrap().cards.len()
+    );
+    assert_eq!(mock.count("/regular/doc_ajax/"), 1);
 }

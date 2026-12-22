@@ -719,3 +719,43 @@ async fn job_of_dropped_start_call_still_runs() {
     assert!(again.existing);
     assert_eq!(again.job_id.as_deref(), Some(id.as_str()));
 }
+
+/// Пустые страницы внутри выдачи: часть не обнуляется и не бросается, вес
+/// считается по видимой части, а отчёт говорит о завышенном числе найденного.
+#[tokio::test]
+async fn hollow_pages_do_not_end_the_part() {
+    let q = || Quirks {
+        hollow_pages: vec![1, 2, 3],
+        ..Quirks::default()
+    };
+    let docs = || corpus(&[(2025, 300)]);
+    let h = harness(FakeUpstream::new(docs(), q()));
+    let mut i = no_texts(input());
+    i.n = Some(60);
+    let (_, st) = run(&h.sampler, i).await;
+    let r = st.report.unwrap();
+    assert_eq!(r.selected_sum, 60);
+    let sum: f64 = all_rows(&h.sampler, &st.job_id)
+        .await
+        .iter()
+        .map(|r| r.weight)
+        .sum();
+    assert!((sum - 270.0).abs() < 1.0, "видимых актов 270, Σw = {sum}");
+    assert!(
+        r.caveats
+            .iter()
+            .any(|c| c.starts_with("Пустых страниц выдачи — 3 из 30")),
+        "{:?}",
+        r.caveats
+    );
+
+    // Сплошное листание: три пустые подряд его не останавливают.
+    let h = harness(FakeUpstream::new(docs(), q()));
+    let mut i = no_texts(input());
+    i.n = Some(60);
+    i.mode = Some(SampleMode::Random);
+    let (_, st) = run(&h.sampler, i).await;
+    let r = st.report.unwrap();
+    assert_eq!(r.selected_sum, 60);
+    assert_eq!(r.parts.iter().map(|p| p.retrieved).sum::<u32>(), 270);
+}

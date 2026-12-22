@@ -24,7 +24,8 @@ pub use search::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::Section;
+use crate::domain::case_number::number_index;
+use crate::domain::{Card, Section};
 
 /// Источник записей — для модели, работающей с несколькими коннекторами.
 pub const SOURCE: &str = "sudact";
@@ -66,8 +67,8 @@ impl Scope {
 }
 
 /// Вид производства: отбор актов по категории дела, которую sudact пишет в
-/// карточке после названия суда. Формы поиска сайта такого поля не дают,
-/// поэтому отбор делает сервер по карточкам выдачи.
+/// карточке после названия суда, и по индексу номера дела. Формы поиска сайта
+/// такого поля не дают, поэтому отбор делает сервер по карточкам выдачи.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Proceeding {
@@ -75,9 +76,9 @@ pub enum Proceeding {
     Civil,
     /// Уголовные дела («Уголовное»).
     Criminal,
-    /// Административные дела по КАС («Административное», «Гражданские и административные»).
+    /// Административные дела по КАС: номер с буквой «а» («2а-…») или «Административное».
     Kas,
-    /// Дела об административных правонарушениях по КоАП («Административные правонарушения»).
+    /// Дела об административных правонарушениях по КоАП («Административные правонарушения», номера «5-…», «12-…»).
     Koap,
 }
 
@@ -102,6 +103,48 @@ impl Proceeding {
         }
     }
 
+    /// Вид производства по индексу номера дела общей юрисдикции. Категории
+    /// сайта на это не хватает: «Административное» стоит и у дел по КАС, и у
+    /// дел по КоАП, а дела «2а-…» бывают размечены как «Гражданское». `None` —
+    /// индекс о виде производства не говорит.
+    pub fn by_number(number: &str) -> Option<Proceeding> {
+        let (digits, letter) = number_index(number)?;
+        match (digits.as_str(), letter.as_str()) {
+            // «4а», «44а» — пересмотр постановлений по КоАП, а не дела по КАС.
+            ("4" | "44", "А") => Some(Proceeding::Koap),
+            (_, "А") => Some(Proceeding::Kas),
+            ("5" | "7" | "12" | "16" | "21" | "71", "") => Some(Proceeding::Koap),
+            ("2" | "33", "") => Some(Proceeding::Civil),
+            _ => None,
+        }
+    }
+
+    /// Относится ли карточка к этому виду производства: по категории сайта, а
+    /// где она двусмысленна — по номеру дела ([`Proceeding::by_number`]).
+    pub fn fits(self, card: &Card) -> bool {
+        let category = card.category.as_deref();
+        let general = matches!(card.section, Section::Regular | Section::Magistrate);
+        let number = card.case_number.as_deref().filter(|_| general);
+        let Some(by_number) = number.and_then(Proceeding::by_number) else {
+            return self.matches(category);
+        };
+        let c = category.map(str::to_lowercase).unwrap_or_default();
+        let (civil, administrative) = (c.contains("гражданск"), c.contains("административн"));
+        let trusted = match by_number {
+            _ if c.contains("правонаруш") => false,
+            Proceeding::Kas => c.is_empty() || civil || administrative,
+            Proceeding::Koap => c.is_empty() || administrative,
+            // «Административное» с номером «2-…» — дело по КАС без буквы в номере.
+            Proceeding::Civil => c.is_empty() || civil,
+            Proceeding::Criminal => false,
+        };
+        if trusted {
+            self == by_number
+        } else {
+            self.matches(category)
+        }
+    }
+
     /// Относится ли категория карточки к этому виду производства. Карточка без
     /// категории не относится ни к одному.
     pub fn matches(self, category: Option<&str>) -> bool {
@@ -111,7 +154,10 @@ impl Proceeding {
         let c = c.to_lowercase();
         let offence = c.contains("правонаруш");
         match self {
-            Proceeding::Civil => c.contains("гражданск"),
+            // Экономические споры и банкротство — тоже гражданское судопроизводство.
+            Proceeding::Civil => ["гражданск", "экономическ", "банкрот"]
+                .iter()
+                .any(|w| c.contains(w)),
             Proceeding::Criminal => c.contains("уголовн"),
             Proceeding::Kas => c.contains("административн") && !offence,
             Proceeding::Koap => offence,
@@ -204,6 +250,52 @@ mod tests {
         let p: Proceeding = serde_json::from_str("\"koap\"").unwrap();
         assert_eq!(p, Koap);
         assert_eq!(p.as_str(), "koap");
+    }
+
+    /// Живые карточки 22 декабря 2026 года: одна категория — разные производства.
+    #[test]
+    fn number_settles_an_ambiguous_category() {
+        use Proceeding::*;
+        for (category, number, want) in [
+            (Some("Административное"), "5-442/2017", Koap),
+            (Some("Административное"), "4А-1235/2017", Koap),
+            (Some("Административное"), "2А-2078/2017", Kas),
+            (Some("Гражданское"), "2А-1540/2017", Kas),
+            (Some("Гражданские и административные"), "2А-1707/2017", Kas),
+            (Some("Гражданские и административные"), "2-100/2014", Civil),
+            (Some("Административное"), "2-100/2015", Kas),
+            (
+                Some("Административные правонарушения"),
+                "44А-2746/2017",
+                Koap,
+            ),
+            (
+                Some("Административное правонарушение"),
+                "05-0300/15/2026",
+                Koap,
+            ),
+            (Some("Гражданское"), "33-3137/2026", Civil),
+            (Some("Уголовное"), "1-234/2026", Criminal),
+            (None, "12-16/2026", Koap),
+        ] {
+            let card = Card {
+                doc_id: crate::domain::DocId::parse("AAAAAAAA").unwrap(),
+                section: Section::Regular,
+                sudact_title: String::new(),
+                court: None,
+                court_canonical: None,
+                category: category.map(str::to_string),
+                dispute: None,
+                case_number: Some(number.to_string()),
+                url: String::new(),
+                snippet: String::new(),
+                law_part: None,
+                title_date: None,
+            };
+            for p in [Civil, Criminal, Kas, Koap] {
+                assert_eq!(p.fits(&card), p == want, "{category:?} {number} {p:?}");
+            }
+        }
     }
 
     #[test]

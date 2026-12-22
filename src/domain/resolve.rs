@@ -114,6 +114,23 @@ fn check_len(name: &str, v: &Option<String>) -> Result<(), ToolError> {
     }
 }
 
+/// Арбитражу передан регион, а его фильтр сайта — судебный округ. Округ шире
+/// региона, поэтому он предлагается, а не подставляется.
+fn region_instead_of_district(region: &str, district: Option<String>) -> ToolError {
+    let within = district
+        .as_deref()
+        .map(|d| format!(" ({d})"))
+        .unwrap_or_default();
+    ToolError::new(
+        ErrorCode::UnknownFilterValue,
+        format!("area: у арбитражных судов это судебный округ, а «{region}» — регион{within}."),
+    )
+    .with_action(
+        "Арбитраж ищите отдельным вызовом с scope=arbitral: суд региона — в court («АС Свердловской области»), весь округ — в area.",
+    )
+    .with_suggestions(district.into_iter().collect())
+}
+
 /// Строит запрос раздела. Раздел должен поддерживать все заданные фильтры —
 /// проверка `unsupported_in` делается до вызова. Неизвестный регион или
 /// инстанция → `unknown_filter_value` со списком близких значений.
@@ -139,10 +156,18 @@ pub fn resolve_filters(
         Some(a) => match dicts.lookup_area(section, &a) {
             Lookup::Found(e) => Some(e.code),
             Lookup::NotFound { suggestions } => {
-                let what = if section == Section::Arbitral {
-                    "судебный округ"
+                if section == Section::Arbitral
+                    && let Some((region, district)) = dicts.region_for_arbitral(&a)
+                {
+                    return Err(region_instead_of_district(&region, district));
+                }
+                let (what, action) = if section == Section::Arbitral {
+                    (
+                        "судебный округ",
+                        "У арбитража area — судебный округ, а не регион: «Уральский судебный округ» (список — sudact_list_filters). Суд одного региона задаётся в court: «АС Свердловской области».",
+                    )
                 } else {
-                    "регион"
+                    ("регион", "Выберите значение из sudact_list_filters.")
                 };
                 return Err(ToolError::new(
                     ErrorCode::UnknownFilterValue,
@@ -151,7 +176,7 @@ pub fn resolve_filters(
                         section.as_str()
                     ),
                 )
-                .with_action("Выберите значение из sudact_list_filters.")
+                .with_action(action)
                 .with_suggestions(suggestions));
             }
         },

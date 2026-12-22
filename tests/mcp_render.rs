@@ -54,6 +54,7 @@ fn search_section_statuses() {
         (Section::Arbitral, 1),
     ]);
     out.sections[0].status = SectionStatus::Empty;
+    out.sections[0].total_found = Some(0);
     out.sections[1].status = SectionStatus::Error;
     out.sections[1].error = Some(
         ToolError::new(
@@ -173,7 +174,7 @@ fn search_series_and_relaxed_preview() {
     let text = out.render();
     assert!(
         text.contains(&format!(
-            "   Ещё 2 акта того же суда с почти тем же фрагментом: 2-71/2025 (doc_id: {}); doc_id: {}",
+            "   Ещё 2 акта того же суда с почти тем же фрагментом (section=regular): 2-71/2025 (doc_id: {}); doc_id: {}",
             doc_id(71),
             doc_id(72)
         )),
@@ -300,7 +301,11 @@ fn decision_shows_requisites_with_quotes() {
     assert!(text.contains("- не извлечены: дата изготовления в полном объёме"));
     assert!(text.contains("Текст (полный текст; символы 0–"));
     assert!(text.contains("Именем Российской Федерации"));
-    assert!(text.contains("Другие акты этого дела (1):"));
+    // Акт общей юрисдикции: блок сайта — одинаковые номера региона, а не дело.
+    assert!(!text.contains("Другие акты этого дела"));
+    assert!(text.contains(
+        "Акты региона с тем же номером дела — суд может быть другим, тогда это другое дело (1):"
+    ));
     assert!(text.contains(
         "- суд: Никулинский районный суд — https://sudact.ru/regular/court/CourtAbc123/"
     ));
@@ -308,7 +313,7 @@ fn decision_shows_requisites_with_quotes() {
     let (h, t, r) = (
         text.find("Реквизиты").unwrap(),
         text.find("Текст (").unwrap(),
-        text.find("Другие акты").unwrap(),
+        text.find("Акты региона с тем же номером").unwrap(),
     );
     assert!(h < t && t < r);
 }
@@ -483,7 +488,10 @@ fn decision_truncated_head_and_operative_fit_cap() {
             );
             assert!(t.contains(&format!("продолжение — view=full, offset={next}.")));
             assert_eq!(t.contains("Пропуск «[…]»"), gap);
-            assert!(t.contains("Другие акты этого дела (1):"), "{max}: {t}");
+            assert!(
+                t.contains("Акты региона с тем же номером дела"),
+                "{max}: {t}"
+            );
             assert!(!t.contains("превышен потолок"), "{t}");
         }
     }
@@ -722,6 +730,27 @@ fn rows_truncate_with_offset() {
     assert_eq!(value["next_offset"].as_u64(), Some(last + 1));
     assert!(text.contains(&format!("продолжение — offset={}", last + 1)));
     assert!(text.starts_with(&format!("Задание job1: строки 10–{last} из 50")));
+}
+
+/// Строка выборки — без фрагмента выдачи: кодировать по нему нельзя, а места он
+/// занимал больше остального. В структуре ответа фрагмент остаётся.
+#[test]
+fn sample_rows_have_no_snippets() {
+    let mut row = sample_row(0, 10);
+    row.card.snippet = "сырой фрагмент выдачи".into();
+    let out = SampleRowsOutput {
+        job_id: "job1".into(),
+        offset: 0,
+        total_rows: 1,
+        rows: vec![row],
+        next_offset: None,
+        notes: vec![],
+        truncated: false,
+    };
+    let (text, value) = respond(out, MAX_RESPONSE_CHARS).unwrap();
+    assert!(!text.contains("Фрагмент"), "{text}");
+    assert!(text.contains("вес "), "{text}");
+    assert_eq!(value["rows"][0]["snippet"], "сырой фрагмент выдачи");
 }
 
 #[test]

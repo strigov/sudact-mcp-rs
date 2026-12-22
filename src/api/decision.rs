@@ -108,7 +108,8 @@ pub struct DecisionOutput {
     /// Фрагменты (если задан `find`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragments: Vec<TextFragment>,
-    /// Другие акты того же дела со страницы акта.
+    /// Блок «документы по делу» со страницы акта. В regular и magistrate это
+    /// акты региона с тем же номером, в том числе других судов и других дел.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<RelatedDoc>,
     /// Страницы суда, судей и участников.

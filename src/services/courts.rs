@@ -2,9 +2,9 @@
 //!
 //! Подбор суда: сначала автодополнение судов sudact (`/autocomplete/<раздел>/court/`)
 //! — фильтр сайт принимает только в этом виде; затем накопленный справочник;
-//! если совпадений всё ещё мало — по одной странице выдачи sudact в каждом
-//! разделе (как в оригинале: поиск по названию и сбор названий судов из
-//! карточек). Названия из карточек у арбитража другие («Семнадцатый
+//! если автодополнение ничего не дало и совпадений мало — по одной странице
+//! выдачи sudact в каждом разделе (как в оригинале: поиск по названию и сбор
+//! названий судов из карточек). Названия из карточек у арбитража другие («Семнадцатый
 //! арбитражный апелляционный суд (17 ААС)» вместо «17 ААС (Семнадцатый …)»),
 //! но `sudact_search` приводит их к виду сайта сам.
 
@@ -22,7 +22,9 @@ use crate::api::{
     CourtCandidate, CourtSource, FilterInfo, FindCourtInput, FindCourtOutput, ListFiltersInput,
     ListFiltersOutput,
 };
-use crate::domain::court_name::court_terms;
+use crate::domain::court_name::{
+    CourtPick, court_fits_section, court_terms, court_without_place, pick_by_words, same_court,
+};
 use crate::domain::{
     Dicts, EntityKind, EntityRef, FilterKind, RawFilters, Section, ToolError, resolve_filters,
 };
@@ -95,6 +97,8 @@ async fn find(
     let mut notes: Vec<String> = Vec::new();
     let mut courts: Vec<CourtCandidate> = Vec::new();
     autocomplete(&inner, input.section, &name, clock, &mut courts, &mut notes).await;
+    // Примечания пока только о разделах, где автодополнение не ответило.
+    let answered = notes.is_empty();
     let mut directory_read = true;
     match inner
         .store
@@ -108,10 +112,10 @@ async fn find(
             {
                 // Тот же суд из автодополнения: дополняется адресом и встречами.
                 let key = norm_name(&e.name);
-                if let Some(c) = courts
-                    .iter_mut()
-                    .find(|c| c.section == e.section && norm_name(&c.name) == key)
-                {
+                if let Some(c) = courts.iter_mut().find(|c| {
+                    c.section == e.section
+                        && (norm_name(&c.name) == key || same_court(&c.name, &e.name))
+                }) {
                     if c.court_id.is_none() {
                         c.url = court_url(e.section, &e.court_id);
                         c.court_id = e.court_id;
@@ -139,7 +143,14 @@ async fn find(
         }
     }
 
-    if courts.len() < ENOUGH {
+    // Автодополнение ответило во всех разделах — точное название уже есть, а
+    // выдача его не уточнит: в карточках названия не в том виде, какой
+    // принимает фильтр.
+    let exact = answered
+        && courts
+            .iter()
+            .any(|c| matches!(c.from, CourtSource::Autocomplete));
+    if !exact && courts.len() < ENOUGH {
         site(&inner, &input, &name, clock, &mut courts, &mut notes).await?;
     }
     courts.truncate(MAX_COURTS);
@@ -169,7 +180,10 @@ async fn autocomplete(
     notes: &mut Vec<String>,
 ) {
     let upstream = inner.upstream.as_ref();
-    let asked = join_all(sections(section).into_iter().map(|s| async move {
+    let asked_sections = sections(section)
+        .into_iter()
+        .filter(|s| section.is_some() || court_fits_section(name, *s));
+    let asked = join_all(asked_sections.map(|s| async move {
         // `Ok(None)` — у источника нет автодополнения судов.
         let mut out: Result<Option<Vec<String>>, ToolError> = Ok(None);
         for term in court_terms(name) {
@@ -181,6 +195,24 @@ async fn autocomplete(
             if !matches!(&out, Ok(Some(v)) if v.is_empty()) {
                 break;
             }
+        }
+        // «Никулинский районный суд г. Москвы»: последняя попытка — без места,
+        // с отбором по нему.
+        if matches!(&out, Ok(Some(v)) if v.is_empty())
+            && let Some(short) = court_without_place(name)
+        {
+            out = match tokio::time::timeout_at(clock.stop, upstream.court_variants(s, &short))
+                .await
+            {
+                Ok(r) => r.map_err(ToolError::from).map(|v| {
+                    v.map(|v| match pick_by_words(name, &v) {
+                        CourtPick::Found(one) => vec![one],
+                        CourtPick::Ambiguous(some) => some,
+                        CourtPick::NotFound => Vec::new(),
+                    })
+                }),
+                Err(_) => Err(section_timeout(s, &clock)),
+            };
         }
         (s, out)
     }))
@@ -201,7 +233,7 @@ async fn autocomplete(
                 }
             }
             Err(e) => notes.push(format!(
-                "раздел {s}: автодополнение судов sudact не ответило ({}); названия взяты из справочника и выдачи.",
+                "раздел {s}: автодополнение судов sudact не ответило ({}); названия этого раздела — только из справочника и выдачи.",
                 brief(&e)
             )),
         }
@@ -228,7 +260,10 @@ async fn site(
     let area = clean(&input.area);
     let mut specs = Vec::new();
     let mut area_errors: Vec<(Section, ToolError)> = Vec::new();
-    for s in sections(input.section) {
+    for s in sections(input.section)
+        .into_iter()
+        .filter(|s| input.section.is_some() || court_fits_section(name, *s))
+    {
         let raw = RawFilters {
             query: Some(name.to_string()),
             area: area.clone(),

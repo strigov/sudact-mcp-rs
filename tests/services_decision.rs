@@ -1283,3 +1283,136 @@ async fn whole_word_requires_find_and_also_filters_law_contents() {
         assert!(out.law.unwrap().contents.is_empty());
     }
 }
+
+fn act_with_text(text: &str) -> std::sync::Arc<FakeUpstream> {
+    let mut d = decision(
+        Section::Regular,
+        "FindLiteral1",
+        "Решение",
+        header_with(
+            Some("2-1/2025"),
+            None,
+            Some(ymd(2025, 5, 12)),
+            Some("Тверской районный суд города Москвы"),
+        ),
+        vec![],
+    );
+    d.text = text.to_string();
+    d.parts = parse::mark_parts(&d.text);
+    let fake = FakeUpstream::empty();
+    fake.with_decision(d);
+    fake
+}
+
+/// Фраза в другом падеже: ответ говорит, что поиск буквальный, и называет
+/// число вхождений каждого слова, а не «совпадений нет».
+#[tokio::test]
+async fn find_without_matches_counts_the_words() {
+    let fake = act_with_text(
+        "Шапка\nУСТАНОВИЛ:\nдоговор поставки расторгнут; договора нет; по договору\nРЕШИЛ:\nвзыскать",
+    );
+    let svc = services(&fake, Profile::None);
+    let ask = |find: &str, whole_word: bool| DecisionInput {
+        find: Some(find.into()),
+        whole_word,
+        ..input("FindLiteral1")
+    };
+    let out = svc
+        .get_decision(ask("расторгнутый договор аренды", false), token())
+        .await
+        .unwrap();
+    assert!(out.fragments.is_empty());
+    assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+    let note = &out.notes[0];
+    assert!(
+        note.contains("«расторгнут» — 1, «договор» — 3, «аренд» — 0"),
+        "{note}"
+    );
+    assert!(note.ends_with("Повторите с find = «расторгнут»."), "{note}");
+
+    // Слово есть только внутри другого слова: мешает whole_word.
+    let out = svc
+        .get_decision(ask("договоров", true), token())
+        .await
+        .unwrap();
+    assert!(
+        out.notes[0].ends_with("Повторите с find = «договор» без whole_word."),
+        "{:?}",
+        out.notes
+    );
+
+    // «новил» внутри «УСТАНОВИЛ» — не вхождение слова.
+    let out = svc.get_decision(ask("новил", true), token()).await.unwrap();
+    assert_eq!(out.notes[0], "в тексте акта совпадений с find нет.");
+
+    // Ни одного слова нет: подсказывать нечего.
+    let out = svc
+        .get_decision(ask("ипотека", false), token())
+        .await
+        .unwrap();
+    assert_eq!(out.notes, vec!["в тексте акта совпадений с find нет."]);
+}
+
+/// Поиск и продолжение текста не повторяют цитаты реквизитов и ссылки на
+/// страницы участников: акт уже открывали.
+#[tokio::test]
+async fn continuation_is_short() {
+    let fake = fake_with_act();
+    let svc = services(&fake, Profile::None);
+    let first = svc.get_decision(full(URL), token()).await.unwrap().render();
+    assert!(first.contains("Реквизиты из шапки текста:"), "{first}");
+    assert!(first.contains("Страницы на sudact:"), "{first}");
+    for more in [
+        DecisionInput {
+            find: Some("регресс".into()),
+            ..input(URL)
+        },
+        DecisionInput {
+            offset: Some(3000),
+            ..full(URL)
+        },
+    ] {
+        let text = svc.get_decision(more, token()).await.unwrap().render();
+        assert!(text.contains("Реквизиты из шапки: "), "{text}");
+        assert!(text.contains("(цитаты — view = head)."), "{text}");
+        assert!(!text.contains("Страницы на sudact:"), "{text}");
+    }
+}
+
+/// Вместо ссылки передан номер дела: ошибка ведёт к поиску дела.
+#[tokio::test]
+async fn case_number_instead_of_a_link_is_redirected() {
+    let fake = FakeUpstream::empty();
+    let svc = services(&fake, Profile::None);
+    for (typed, number) in [
+        ("2-12729/2025", "2-12729/2025"),
+        ("дело № A40-49326/2026", "А40-49326/2026"),
+    ] {
+        let e = svc.get_decision(input(typed), token()).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert!(e.message.contains("номер дела"), "{}", e.message);
+        let action = e.action.unwrap();
+        assert!(
+            action.contains("sudact_find_case") && action.contains(number),
+            "{action}"
+        );
+    }
+    let e = svc
+        .get_decision(input("https://example.org/2-12729/2025"), token())
+        .await
+        .unwrap_err();
+    assert!(!e.message.contains("номер дела"), "{}", e.message);
+    assert!(fake.decision_refs().is_empty());
+}
+
+/// Адрес ресурса акта из ответа читается тем же инструментом.
+#[tokio::test]
+async fn act_uri_is_accepted() {
+    let fake = fake_with_act();
+    let out = services(&fake, Profile::None)
+        .get_decision(input("sudact://act/regular/T13cdsfA411P"), token())
+        .await
+        .unwrap();
+    assert_eq!(out.section, Section::Regular);
+    assert_eq!(fake.decision_refs().len(), 1);
+}

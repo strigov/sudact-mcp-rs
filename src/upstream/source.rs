@@ -6,7 +6,10 @@
 
 use async_trait::async_trait;
 
-use crate::domain::court_name::{CourtPick, court_terms, pick_court};
+use crate::domain::article::{article_term, exact_variant, is_site_form};
+use crate::domain::court_name::{
+    CourtPick, court_terms, court_without_place, pick_by_words, pick_court,
+};
 use crate::domain::{
     AjaxOutcome, CourtPage, Decision, DocRef, EntityRef, Priority, SearchPage, SearchRequest,
     Section, UpstreamError,
@@ -76,6 +79,34 @@ pub trait Upstream: Send + Sync + 'static {
     ) -> Result<CourtPage, UpstreamError>;
 }
 
+/// Варианты статьи через автодополнение сайта. Запись, которую оно не понимает
+/// («ч. 1 ст. 12.8 КоАП РФ»), сначала приводится к его виду («12.8 КОАП»);
+/// остальные уходят как есть. Статья с тем же номером и кодексом — единственный
+/// вариант: на «14 ГК» сайт отвечает десятью.
+pub async fn article_options(
+    upstream: &dyn Upstream,
+    section: Section,
+    article: &str,
+) -> Result<Vec<String>, UpstreamError> {
+    let term = article_term(article).map(|t| t.term);
+    let mut asks: Vec<&str> = Vec::with_capacity(2);
+    if !is_site_form(article) {
+        asks.extend(term.as_deref());
+    }
+    asks.push(article);
+    let mut variants = Vec::new();
+    for ask in asks {
+        variants = upstream.article_variants(section, ask).await?;
+        if !variants.is_empty() {
+            break;
+        }
+    }
+    Ok(match exact_variant(article, &variants) {
+        Some(one) => vec![one],
+        None => variants,
+    })
+}
+
 /// Точное название суда в разделе через автодополнение сайта: сайт принимает
 /// в фильтре только его, на остальное отвечает «Вы выбрали несуществующий суд».
 /// Пробует формы ввода из [`court_terms`] по очереди, пока что-то не найдётся.
@@ -94,6 +125,12 @@ pub async fn exact_court(
         if pick != CourtPick::NotFound {
             break;
         }
+    }
+    if pick == CourtPick::NotFound
+        && let Some(short) = court_without_place(court)
+        && let Some(variants) = upstream.court_variants(section, &short).await?
+    {
+        pick = pick_by_words(court, &variants);
     }
     Ok(pick)
 }

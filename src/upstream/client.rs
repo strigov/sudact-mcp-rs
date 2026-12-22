@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,6 +48,9 @@ use crate::domain::{
 /// Предел цепочки перенаправлений. Каждый переход — отдельный запрос: он
 /// проходит очередь, ограничитель частоты, выключатель и суточный потолок.
 const MAX_REDIRECTS: usize = 3;
+
+/// Сколько сроков восстановления всплеска фон уступает диалогу подряд.
+const GIVE_WAY_LIMIT: u32 = 3;
 
 /// Предел размера тела ответа: страница акта — сотни килобайт.
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -363,6 +367,13 @@ struct Inner {
     interp: Interpreters,
     queue: LaneQueue,
     limiter: DefaultDirectRateLimiter,
+    /// Ограничитель фоновой полосы: та же частота без всплеска. Общий остаётся
+    /// последним, поэтому средняя частота не растёт.
+    background: DefaultDirectRateLimiter,
+    /// Когда диалоговый запрос последний раз ушёл или вернулся.
+    last_interactive: Mutex<Option<Instant>>,
+    /// За сколько восстанавливается весь всплеск общего ограничителя.
+    burst_refill: Duration,
     breaker: Mutex<Breaker>,
     /// Будит ожидающих места и ограничителя при каждом сбое и блокировке:
     /// они проверяют выключатель заново и, если он разомкнут, отказывают сразу.
@@ -428,6 +439,9 @@ impl SudactClient {
             interp,
             queue: LaneQueue::new(cfg.max_connections),
             limiter: DefaultDirectRateLimiter::direct(quota),
+            background: DefaultDirectRateLimiter::direct(quota.allow_burst(NonZeroU32::MIN)),
+            last_interactive: Mutex::new(None),
+            burst_refill: quota.burst_size_replenished_in(),
             breaker: Mutex::new(breaker),
             breaker_tripped: Notify::new(),
             budget: Mutex::new(DailyBudget::new(cfg.daily_cap, utc_today())),
@@ -463,6 +477,26 @@ impl SudactClient {
             .flights
             .run(&key, cancel, || inner.search_once(req, prio, cancel))
             .await
+    }
+
+    /// Идёт ли сейчас поиск с этим ключом ([`SearchRequest::cache_key`]).
+    pub(crate) fn search_running(&self, key: &str) -> bool {
+        self.inner.flights.running(key)
+    }
+
+    /// Уступка диалогу перед фоновым запросом (`give_way`). Вызывается до общей
+    /// загрузки: внутри неё диалоговый запрос той же страницы ждал бы вместе с
+    /// заданием, которое уступает ему же. Отказ, который ожидание не изменит
+    /// (блокировка, суточный потолок), — сразу.
+    pub async fn yield_to_dialogue(
+        &self,
+        prio: Priority,
+        cancel: &CancellationToken,
+    ) -> Result<(), UpstreamError> {
+        if prio == Priority::Background {
+            self.inner.precheck(cancel)?;
+        }
+        self.inner.give_way(prio, cancel).await
     }
 
     /// HTML страницы сайта. Успешный ответ выключатель не учитывает: страницу
@@ -744,6 +778,42 @@ impl Inner {
         }
     }
 
+    fn note_dialogue(&self, prio: Priority) {
+        if prio == Priority::Interactive {
+            *lock(&self.last_interactive) = Some(Instant::now());
+        }
+    }
+
+    /// Фоновая операция уступает диалогу: ждёт, пока после его последнего
+    /// запроса не восстановится всплеск общего ограничителя. Одного приоритета
+    /// в очереди мало: задание, читающее акты подряд, держало бы ограничитель
+    /// на нуле, и поиск из трёх разделов шёл бы восемь секунд вместо трёх.
+    /// Ожидание — до общей загрузки, пропуска выключателя и очереди, и не
+    /// дольше [`GIVE_WAY_LIMIT`] таких сроков: непрерывный диалог задание не
+    /// останавливает. Начатый поиск (его опросы) уже не ждёт.
+    async fn give_way(
+        &self,
+        prio: Priority,
+        cancel: &CancellationToken,
+    ) -> Result<(), UpstreamError> {
+        if prio == Priority::Interactive {
+            return Ok(());
+        }
+        let quiet = self.burst_refill;
+        let give_up = super::instant_after(Instant::now(), quiet.saturating_mul(GIVE_WAY_LIMIT));
+        loop {
+            let Some(last) = *lock(&self.last_interactive) else {
+                return Ok(());
+            };
+            let until = super::instant_after(last, quiet).min(give_up);
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            pause(cancel, left).await?;
+        }
+    }
+
     /// Один HTTP-запрос: очередь, частота, потолок, отправка, чтение тела.
     /// `hop` — адрес перехода по перенаправлению вместо адреса вызова.
     /// Ошибка — только если запрос не состоялся (выключатель, потолок, отмена).
@@ -758,6 +828,14 @@ impl Inner {
         pass: Pass,
         attempt: u32,
     ) -> Result<Sent<'_>, UpstreamError> {
+        // Проба не ждёт: пока она не отправлена, выключатель отказывает всем.
+        if prio == Priority::Background && pass != Pass::Probe {
+            cancellable(
+                cancel,
+                self.unless_tripped(pass, self.background.until_ready()),
+            )
+            .await??;
+        }
         let slot = self
             .unless_tripped(pass, self.queue.acquire(prio, cancel))
             .await??;
@@ -780,6 +858,7 @@ impl Inner {
             }
         };
         let started = Instant::now();
+        self.note_dialogue(prio);
         let request = async {
             match self
                 .http
@@ -803,7 +882,9 @@ impl Inner {
                 Err(e) => Reply::Net(NetError::of(&e)),
             }
         };
-        match cancellable(cancel, request).await {
+        let reply = cancellable(cancel, request).await;
+        self.note_dialogue(prio);
+        match reply {
             Ok(reply) => Ok(Sent {
                 reply,
                 elapsed: started.elapsed(),
@@ -1067,9 +1148,11 @@ impl Inner {
             moved_is_not_found: false,
         };
         let interp = self.interp.ajax;
-        // Первая пауза опроса — она же наименьшая.
-        let min_pause = self.cfg.poll_initial;
-        let mut wait = min_pause;
+        // Первый опрос — к обычному времени готовности выдачи, следующие —
+        // чаще, с растущей паузой.
+        let min_pause = self.cfg.poll_initial.min(self.cfg.poll_step);
+        let mut wait = self.cfg.poll_initial;
+        let mut next = self.cfg.poll_step;
         // Срок ожидания считается от первого ответа «поиск принят».
         let mut deadline: Option<Instant> = None;
         loop {
@@ -1105,7 +1188,8 @@ impl Inner {
                         ))));
                     }
                     pause(cancel, wait.min(left)).await?;
-                    wait = next_poll_wait(wait).max(min_pause);
+                    wait = next;
+                    next = next_poll_wait(next).max(min_pause);
                 }
                 // Обычно не доходит: `exchange` уже вернул блокировку по классу
                 // `blocked`; повторный вызов срок паузы не удваивает.

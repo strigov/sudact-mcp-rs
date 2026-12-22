@@ -635,6 +635,12 @@ pub(crate) async fn reconnoitre(p: &JobParams, dicts: &Dicts, f: &mut Fetcher) -
         }
         tree.recon_pages += need;
         let ids = add_children(&mut tree, id, kids);
+        f.prefetch(
+            ids.iter()
+                .map(|&c| (tree.nodes[c].key.clone(), tree.nodes[c].query.clone()))
+                .collect(),
+        )
+        .await;
         for &c in &ids {
             fetch_node(&mut tree, c, f, false).await;
         }
@@ -1032,6 +1038,41 @@ mod tests {
         let leaf = tree.leaves()[10];
         assert!(matches!(tree.nodes[leaf].recon, Recon::NotFetched));
         assert!(tree.imputed(leaf).unwrap() > 0);
+    }
+
+    /// Окна плана запрашиваются по два: вдвое быстрее, а дерево то же, что и
+    /// при запросах по одному.
+    #[tokio::test]
+    async fn plan_recon_reads_two_windows_at_once() {
+        let stub = Arc::new(Stub {
+            delay: Duration::from_millis(40),
+            page: Box::new(|req| match window_of(req) {
+                None => (3000, vec![]),
+                Some(_) => (300, vec![]),
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let mut f = Fetcher::for_plan(
+            stub.clone(),
+            Section::Regular,
+            2,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            CancellationToken::new(),
+        );
+        let started = std::time::Instant::now();
+        let tree = reconnoitre(&params(), Dicts::embedded(), &mut f).await;
+        let took = started.elapsed();
+        assert_eq!(tree.nodes.len(), 12);
+        assert!(
+            tree.nodes
+                .iter()
+                .all(|n| matches!(n.recon, Recon::Known(_)))
+        );
+        // Корень и 11 окон: 40 мс + 6 пар по 40 мс, а подряд было бы 480 мс.
+        assert!(took < Duration::from_millis(420), "{took:?}");
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 12);
+        assert_eq!((f.fetched_now, f.requests_used), (12, 24));
     }
 
     #[tokio::test]

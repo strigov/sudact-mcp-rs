@@ -22,10 +22,12 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::Inner;
-use super::common::{Clock, with_cancel};
+use super::common::{Clock, shown, with_cancel};
 use super::markdown::{self, ActText};
 use crate::api::{DecisionInput, DecisionOutput, SOURCE, TextFragment, TextGap, View};
+use crate::domain::case_number::case_number_in;
 use crate::domain::ids::{DocLocator, parse_doc_locator};
+use crate::domain::words::{significant_words, stem};
 use crate::domain::{
     Decision, DocId, DocRef, ErrorCode, LawNav, LawTocEntry, Priority, Section, ToolError,
     UpstreamError,
@@ -128,7 +130,14 @@ pub(super) async fn read(inner: &Inner, refs: &[DocRef]) -> Result<(Decision, bo
             }
         }
     }
-    for r in refs {
+    // Раздел, где акт только что был в выдаче, — первым; остальные запасные.
+    let known = match (&inner.source, refs) {
+        (Some(src), [first, _, ..]) => src.known_section(&first.doc_id).await,
+        _ => None,
+    };
+    let mut ordered: Vec<&DocRef> = refs.iter().collect();
+    ordered.sort_by_key(|r| Some(r.section) != known);
+    for r in ordered {
         let result = match &inner.source {
             Some(src) => src.decision_with_origin(r, Priority::Interactive).await,
             None => inner
@@ -242,9 +251,33 @@ pub(super) fn locator_refs(
     })
 }
 
+/// Вместо ссылки передан номер дела: акт по нему находит другой инструмент.
+pub(super) fn case_number_instead(input: &str) -> Option<ToolError> {
+    if input.contains("://") || input.to_lowercase().contains("sudact.ru") {
+        return None;
+    }
+    let n = case_number_in(input)?;
+    Some(
+        ToolError::invalid(format!(
+            "«{}» — номер дела, а не ссылка на акт и не doc_id.",
+            shown(&n)
+        ))
+        .with_action(format!(
+            "Найдите акты дела: sudact_find_case с case_number = «{}»; в ответе будут их ссылки и doc_id.",
+            shown(&n)
+        )),
+    )
+}
+
 /// Какие ссылки пробовать: раздел из ссылки, из параметра или все по очереди.
 fn candidates(input: &DecisionInput, notes: &mut Vec<String>) -> Result<Vec<DocRef>, ToolError> {
     let locator = parse_doc_locator(&input.url_or_id).map_err(|e| {
+        if let Some(e) = case_number_instead(&input.url_or_id) {
+            return ToolError {
+                message: format!("url_or_id: {}", e.message),
+                ..e
+            };
+        }
         ToolError::invalid(format!("url_or_id: {e}.")).with_action(
             "Передайте ссылку на акт sudact.ru (https://sudact.ru/раздел/doc/ID/ или https://sudact.ru/law/путь/) или doc_id из выдачи.",
         )
@@ -268,6 +301,51 @@ fn unmarked_head_note() -> String {
     format!(
         "начало описательной части не размечено: шапкой считаются первые {HEAD_FALLBACK_CHARS} символов."
     )
+}
+
+/// Сколько слов `find` считается в примечании о пустом поиске.
+const FIND_WORDS: usize = 6;
+
+/// Почему `find` ничего не нашёл, если отдельные слова фразы в тексте есть:
+/// поиск буквальный, а падеж или порядок слов другой. Число вхождений считается
+/// по основам. `None` — в тексте нет ни одного слова: сказать больше нечего.
+fn literal_find_note(find: &str, whole_word: bool, text: &str) -> Option<String> {
+    let mut stems: Vec<String> = Vec::new();
+    for w in significant_words(find) {
+        let s = stem(w);
+        if stems.len() < FIND_WORDS && !stems.contains(&s) {
+            stems.push(s);
+        }
+    }
+    // Основа — начало слова: «иск» внутри «поиск» — не вхождение.
+    let folded = text.to_lowercase().replace('ё', "е");
+    let words = || {
+        folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+    };
+    let counts: Vec<(String, usize)> = stems
+        .into_iter()
+        .map(|s| {
+            let start = s.to_lowercase().replace('ё', "е");
+            let n = words().filter(|w| w.starts_with(&start)).count();
+            (s, n)
+        })
+        .collect();
+    let (rarest, _) = counts
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .min_by_key(|(_, n)| *n)?;
+    let listed: Vec<String> = counts
+        .iter()
+        .map(|(s, n)| format!("«{}» — {n}", shown(s)))
+        .collect();
+    let whole = if whole_word { " без whole_word" } else { "" };
+    Some(format!(
+        "в тексте акта совпадений с find нет: фраза ищется буквально, другой падеж или порядок слов — уже не совпадение. Вхождений по основам слов: {}. Повторите с find = «{}»{whole}.",
+        listed.join(", "),
+        shown(rarest)
+    ))
 }
 
 async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, ToolError> {
@@ -359,7 +437,13 @@ async fn get(inner: Arc<Inner>, input: DecisionInput) -> Result<DecisionOutput, 
                 "С позиции offset = {offset} совпадений с find в тексте нет."
             ));
         } else if fragments.is_empty() && d.law.as_ref().is_none_or(|n| n.contents_total == 0) {
-            notes.push("в тексте акта совпадений с find нет.".to_string());
+            notes.push(
+                input
+                    .find
+                    .as_deref()
+                    .and_then(|f| literal_find_note(f, input.whole_word, &d.text))
+                    .unwrap_or_else(|| "в тексте акта совпадений с find нет.".to_string()),
+            );
         }
     } else {
         match view {

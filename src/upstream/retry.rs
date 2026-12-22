@@ -8,8 +8,8 @@ const JITTER: f64 = 0.3;
 /// Предел паузы опроса `doc_ajax`.
 pub(crate) const POLL_CAP: Duration = Duration::from_secs(5);
 
-/// Множитель паузы опроса — как в скрипте сайта.
-const POLL_GROWTH: f64 = 1.2;
+/// Множитель паузы опроса: за 30 с ожидания — не больше десяти запросов.
+const POLL_GROWTH: f64 = 1.5;
 
 /// Маленький генератор xorshift64*: для разброса пауз криптостойкость не нужна.
 #[derive(Debug)]
@@ -66,7 +66,7 @@ pub(crate) fn with_jitter(base: Duration, unit: f64) -> Duration {
     base.saturating_add(extra)
 }
 
-/// Следующая пауза опроса: ×1,2, не больше `POLL_CAP`.
+/// Следующая пауза опроса: ×1,5, не больше `POLL_CAP`.
 pub(crate) fn next_poll_wait(current: Duration) -> Duration {
     Duration::try_from_secs_f64(current.as_secs_f64() * POLL_GROWTH)
         .unwrap_or(POLL_CAP)
@@ -116,13 +116,13 @@ mod tests {
 
     #[test]
     fn poll_wait_grows_to_cap() {
-        let mut w = Duration::from_secs(2);
+        let mut w = Duration::from_millis(800);
         let mut seen = vec![w];
         for _ in 0..8 {
             w = next_poll_wait(w);
             seen.push(w);
         }
-        assert_eq!(seen[1], Duration::from_millis(2400));
+        assert_eq!(seen[1], Duration::from_millis(1200));
         assert_eq!(*seen.last().unwrap(), POLL_CAP);
         assert!(seen.windows(2).all(|p| p[0] <= p[1]));
         assert_eq!(next_poll_wait(Duration::MAX), POLL_CAP);

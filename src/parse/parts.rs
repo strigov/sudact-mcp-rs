@@ -1,6 +1,7 @@
 //! Части текста акта (architecture.md, 6.2): шапка, описательная часть
 //! («УСТАНОВИЛ:»), резолютивная («РЕШИЛ:», «ПОСТАНОВИЛ:», «ОПРЕДЕЛИЛ:»,
-//! «ПРИГОВОРИЛ:», в том числе вразрядку). Чтение частями и поиск фрагментов.
+//! «ПРИГОВОРИЛ:», «ПРИКАЗЫВАЕТ:», в том числе вразрядку). Чтение частями и
+//! поиск фрагментов.
 //!
 //! **Все смещения — в символах, а не в байтах.**
 
@@ -36,8 +37,65 @@ fn marker_regex(words: &[&str]) -> Regex {
 }
 
 static REASONING: LazyLock<Regex> = LazyLock::new(|| marker_regex(&["УСТАНОВИЛ"]));
-static OPERATIVE: LazyLock<Regex> =
-    LazyLock::new(|| marker_regex(&["РЕШИЛ", "ПОСТАНОВИЛ", "ОПРЕДЕЛИЛ", "ПРИГОВОРИЛ"]));
+static OPERATIVE: LazyLock<Regex> = LazyLock::new(|| {
+    marker_regex(&[
+        "РЕШИЛ",
+        "ПОСТАНОВИЛ",
+        "ОПРЕДЕЛИЛ",
+        "ПРИГОВОРИЛ",
+        "ПРИКАЗАЛ",
+        "ПРИКАЗЫВАЕТ",
+        "ПРИКАЗЫВАЮ",
+    ])
+});
+
+/// На каком расстоянии (в символах) от своего резолютивного маркера ищется
+/// начало цитаты с чужим: «…изложить в редакции: «РЕШИЛ: …». Дальше непарная
+/// кавычка — скорее опечатка в мотивировке.
+const QUOTED_MARKER_CHARS: usize = 1500;
+
+/// Сколько чужих маркеров подряд пропускается: каждый шаг просматривает остаток
+/// текста, и без предела цена на враждебном тексте росла бы квадратично.
+const QUOTED_MARKERS_MAX: usize = 5;
+
+/// Перед чужим резолютивом: «…изложить в следующей редакции:». Кавычек тогда может не быть.
+static EDITION_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:редакции|содержания)\s*:\s*[«"„“]?\s*(?:руководствуясь[^\n]{0,300}\s+(?:суд\s+)?)?$"#)
+        .expect("regex")
+});
+
+/// Кавычка, которая открывается перед самым резолютивом: «вместо "РЕШИЛ:»,
+/// «читать: «Суд, руководствуясь ст. 194 ГПК РФ, РЕШИЛ:». Чётность кавычек во всём
+/// отрезке не годится: в «ООО "Торговый дом "Ромашка"» их обычно три.
+static QUOTE_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:[«„]|(?:^|[\s(])["“])\s?(?:[^\n«»„“”"]{0,60}\s+)?(?:руководствуясь[^\n]{0,300}\s+(?:суд\s+)?)?$"#)
+        .expect("regex")
+});
+
+/// Маркер резолютивной части: последний, но не внутри цитаты другого акта.
+/// Апелляция приводит решение в новой редакции, определение об опечатке —
+/// исправляемый резолютив; их «РЕШИЛ:» — не начало этого акта.
+fn operative_marker<'t>(text: &'t str) -> Option<Match<'t>> {
+    let mut ops: Vec<Match<'t>> = markers(&OPERATIVE, text).collect();
+    let mut last = ops.pop()?;
+    for _ in 0..QUOTED_MARKERS_MAX {
+        let Some(prev) = ops.pop() else {
+            break;
+        };
+        let between = &text[prev.end()..last.start()];
+        // Байтовый предел проверяется первым: цена шага ограничена.
+        if between.len() > QUOTED_MARKER_CHARS * 4
+            || between.chars().count() > QUOTED_MARKER_CHARS
+            || !(EDITION_BEFORE.is_match(between)
+                || (QUOTE_BEFORE.is_match(between)
+                    && text[last.end()..].contains(['»', '"', '“', '”'])))
+        {
+            break;
+        }
+        last = prev;
+    }
+    Some(last)
+}
 
 /// Пропускает пробелы до конца строки (перевод строки не пропускается).
 fn skip_inline_ws(s: &str) -> &str {
@@ -73,15 +131,13 @@ fn markers<'t>(re: &Regex, text: &'t str) -> impl Iterator<Item = Match<'t>> {
 }
 
 /// Размечает текст: первая «УСТАНОВИЛ:» — начало описательной части; **последний**
-/// резолютивный маркер — начало резолютивной; конец шапки — начало описательной
+/// резолютивный маркер вне цитаты — начало резолютивной; конец шапки — начало описательной
 /// части, иначе резолютивной, иначе первые 1500 символов.
 pub fn mark_parts(text: &str) -> TextParts {
     let reasoning_start = markers(&REASONING, text)
         .next()
         .map(|m| char_offset(text, m.start()));
-    let operative_start = markers(&OPERATIVE, text)
-        .last()
-        .map(|m| char_offset(text, m.start()));
+    let operative_start = operative_marker(text).map(|m| char_offset(text, m.start()));
     let head_end = reasoning_start
         .or(operative_start)
         .unwrap_or_else(|| text.chars().count().min(HEAD_FALLBACK_CHARS));
@@ -374,6 +430,80 @@ mod tests {
         let p = mark_parts(t);
         assert_eq!(at(t, p.operative_start.unwrap()), "ОПРЕДЕЛИЛА:\n");
         assert_eq!(at(t, p.reasoning_start.unwrap()), "УСТАНОВИЛА:\n");
+    }
+
+    #[test]
+    fn quoted_operative_of_another_act_is_not_ours() {
+        let t = "УСТАНОВИЛ:\nтекст\nПОСТАНОВИЛ:\nРешение изменить, изложив резолютивную часть \
+                 в следующей редакции:\n«РЕШИЛ:\nВзыскать 50 000 руб.»\nВ остальной части отказать.";
+        let p = mark_parts(t);
+        assert!(at(t, p.operative_start.unwrap()).starts_with("ПОСТАНОВИЛ:"));
+        let t = "УСТАНОВИЛ:\nопечатка\nОПРЕДЕЛИЛ:\nИсправить опечатку: вместо \"РЕШИЛ:\nВзыскать 5\" читать иначе.";
+        let p = mark_parts(t);
+        assert!(at(t, p.operative_start.unwrap()).starts_with("ОПРЕДЕЛИЛ:"));
+        // Пересказ решения в мотивировке: кавычки закрыты — свой резолютив ниже.
+        let t = "УСТАНОВИЛ:\nсуд «Ромашки» РЕШИЛ:\nвзыскать.\nПОСТАНОВИЛ:\nоставить без изменения.";
+        let p = mark_parts(t);
+        assert!(at(t, p.operative_start.unwrap()).starts_with("ПОСТАНОВИЛ:"));
+        // Новая редакция без кавычек.
+        let t = "УСТАНОВИЛ:\nтекст\nПОСТАНОВИЛ:\nРешение изменить, изложив в следующей редакции:\nРЕШИЛ:\nВзыскать.";
+        let p = mark_parts(t);
+        assert!(at(t, p.operative_start.unwrap()).starts_with("ПОСТАНОВИЛ:"));
+        // Вложенные кавычки названия закрыты одной: свой резолютив — последний.
+        let t = "УСТАНОВИЛ:\nсуд РЕШИЛ:\nвзыскать с ООО «ПКО «Феникс».\nПОСТАНОВИЛ:\nотменить.";
+        let p = mark_parts(t);
+        assert!(at(t, p.operative_start.unwrap()).starts_with("ПОСТАНОВИЛ:"));
+        // Прямые кавычки вложены, и их нечётное число: свой резолютив — последний.
+        let t = "УСТАНОВИЛ:\nсуд РЕШИЛ:\nвзыскать с ООО \"Торговый дом \"Ромашка\" 100 руб.\n\
+                 ПОСТАНОВИЛ:\nРешение отменить. В иске к ООО \"Торговый дом \"Ромашка\" отказать.";
+        let p = mark_parts(t);
+        assert!(at(t, p.operative_start.unwrap()).starts_with("ПОСТАНОВИЛ:"));
+        // Цитата с вводными словами.
+        let t = "УСТАНОВИЛ:\nописка\nОПРЕДЕЛИЛ:\nИсправить: читать «Суд, руководствуясь ст. 194 ГПК РФ, РЕШИЛ:\nвзыскать 5».";
+        let p = mark_parts(t);
+        assert!(at(t, p.operative_start.unwrap()).starts_with("ОПРЕДЕЛИЛ:"));
+        // Так выглядит разобранная страница: абзацы через пустую строку.
+        for (own, t) in [
+            (
+                "ПОСТАНОВИЛ:",
+                "УСТАНОВИЛ:\n\nтекст\n\nПОСТАНОВИЛ:\n\nРешение изменить, изложив в следующей \
+                 редакции:\n\n«Руководствуясь ст. 194-198 ГПК РФ, суд\n\nРЕШИЛ:\n\nВзыскать 50 000 руб.»",
+            ),
+            (
+                "ПОСТАНОВИЛ:",
+                "УСТАНОВИЛ:\n\nтекст\n\nПОСТАНОВИЛ:\n\nРешение изменить, изложив в следующей \
+                 редакции:\n\nРуководствуясь ст. 194-198 ГПК РФ,\n\nсуд\n\nРЕШИЛ:\n\nВзыскать 50 000 руб.",
+            ),
+            (
+                "ОПРЕДЕЛИЛ:",
+                "УСТАНОВИЛ:\n\nописка\n\nОПРЕДЕЛИЛ:\n\nИсправить описку, читать: «Суд, \
+                 руководствуясь ст. 194 ГПК РФ,\n\nРЕШИЛ:\n\nвзыскать 5».",
+            ),
+        ] {
+            let p = mark_parts(t);
+            assert!(at(t, p.operative_start.unwrap()).starts_with(own), "{t}");
+        }
+        // Непарная кавычка далеко от своего резолютива к цитате не уводит.
+        let t = format!(
+            "УСТАНОВИЛ:\nсуд РЕШИЛ:\nвзыскать с ООО «Ромашка {}\nПОСТАНОВИЛ:\nотменить.",
+            "довод ".repeat(400)
+        );
+        let p = mark_parts(&t);
+        assert!(at(&t, p.operative_start.unwrap()).starts_with("ПОСТАНОВИЛ:"));
+    }
+
+    #[test]
+    fn court_order_has_an_operative_part() {
+        for word in [
+            "ПРИКАЗЫВАЕТ:",
+            "П Р И К А З Ы В А Е Т :",
+            "ПРИКАЗАЛ:",
+            "ПРИКАЗЫВАЮ:",
+        ] {
+            let t = format!("СУДЕБНЫЙ ПРИКАЗ\nмировой судья\n{word}\nвзыскать 10 000 руб.");
+            let p = mark_parts(&t);
+            assert!(operative(&t, &p).unwrap().starts_with(word), "{word}");
+        }
     }
 
     #[test]

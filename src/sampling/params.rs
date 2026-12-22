@@ -6,12 +6,13 @@ use sha2::{Digest, Sha256};
 
 use super::SamplerConfig;
 use crate::api::{SampleMode, SampleQueryEcho, SampleStartInput};
+use crate::domain::article::{not_found_action, part_note};
 use crate::domain::court_name::{COURT_NOT_FOUND_ACTION, CourtPick};
 use crate::domain::dates::iso_date;
 use crate::domain::{
     Dicts, ErrorCode, FilterKind, RawFilters, Section, SiteQuery, ToolError, resolve_filters,
 };
-use crate::upstream::{Upstream, exact_court};
+use crate::upstream::{Upstream, article_options, exact_court};
 
 /// Параметры задания после проверки: всё, что нужно, чтобы собрать выборку
 /// и продолжить её после перезапуска. Хранятся в `jobs.params_json` и
@@ -105,7 +106,7 @@ async fn canonical_article(
     if looks_canonical(article) {
         return Ok(article.to_string());
     }
-    let variants = upstream.article_variants(section, article).await?;
+    let variants = article_options(upstream, section, article).await?;
     if variants.iter().any(|v| v == article) {
         return Ok(article.to_string());
     }
@@ -114,7 +115,7 @@ async fn canonical_article(
             ErrorCode::UnknownFilterValue,
             format!("article: статья «{article}» не найдена в автодополнении sudact."),
         )
-        .with_action("Уточните номер статьи и кодекс, например «333 ГК», и повторите.")),
+        .with_action(not_found_action(article))),
         1 => Ok(variants.into_iter().next().unwrap_or_default()),
         _ => Err(ToolError::invalid(format!(
             "article: «{article}» соответствует нескольким статьям; выборка по неоднозначной статье не собирается."
@@ -247,6 +248,7 @@ pub(crate) async fn validate(
         .with_action("Уберите эти фильтры или выберите раздел, который их поддерживает."));
     }
     let mut query = resolve_filters(section, &raw, dicts)?;
+    let article_note = query.article.as_deref().and_then(part_note);
     if let Some(a) = query.article.clone() {
         query.article = Some(canonical_article(upstream, section, &a).await?);
     }
@@ -266,7 +268,7 @@ pub(crate) async fn validate(
     let requested = input.max_requests.unwrap_or(u32::MAX);
     let owner = cfg.job_max_requests.min(requested);
     let budget = owner.min(daily_remaining);
-    let mut notes: Vec<String> = court_note.into_iter().collect();
+    let mut notes: Vec<String> = court_note.into_iter().chain(article_note).collect();
     let daily_limited = daily_remaining < owner;
     if daily_limited {
         notes.push(format!(

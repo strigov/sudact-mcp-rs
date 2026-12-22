@@ -149,6 +149,14 @@ pub(crate) fn build(
             labels(&incomplete)
         ));
     }
+    let hollow: usize = coll.parts.iter().map(|pt| pt.hollow.len()).sum();
+    if hollow > 0 {
+        let fetched: u32 = coll.parts.iter().map(|pt| pt.fetched).sum();
+        caveats.push(format!(
+            "Пустых страниц выдачи — {hollow} из {fetched} полученных: sudact считает найденными и акты, которых \
+             не показывает. Число найденного поэтому завышено, а выборка относится к видимой части выдачи."
+        ));
+    }
     if !suspect.is_empty() {
         caveats.push(format!(
             "Исключены из отбора окна с подозрением на сбой фильтра дат: {}. Сайт, вероятно, проигнорировал \

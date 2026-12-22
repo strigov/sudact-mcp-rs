@@ -293,7 +293,27 @@ fn split_host(input: &str) -> Result<Option<&str>, LocatorError> {
     }
 }
 
-/// Разбирает ссылку на акт или голый идентификатор.
+/// Начало адреса ресурса MCP с актом целиком: `sudact://act/раздел/doc_id`.
+pub const ACT_URI_PREFIX: &str = "sudact://act/";
+
+/// Адрес ресурса акта — та же ссылка: раздел и `doc_id`, у законодательства —
+/// путь, в котором косые бывают записаны как `%2F`.
+fn parse_act_uri(rest: &str) -> Result<DocRef, LocatorError> {
+    let (section, id) = rest.split_once('/').ok_or(LocatorError::NotADocument)?;
+    let section =
+        Section::parse(section).ok_or_else(|| LocatorError::UnknownSection(section.to_string()))?;
+    if section == Section::Law {
+        let path = id.replace("%2F", "/").replace("%2f", "/");
+        return law_path(&format!("/law/{path}"))?
+            .map(|id| DocRef::new(Section::Law, id))
+            .ok_or(LocatorError::NotADocument);
+    }
+    DocId::parse(id.trim_end_matches('/'))
+        .map(|id| DocRef::new(section, id))
+        .ok_or(LocatorError::BadId)
+}
+
+/// Разбирает ссылку на акт, адрес его ресурса или голый идентификатор.
 pub fn parse_doc_locator(input: &str) -> Result<DocLocator, LocatorError> {
     // Путь акта законодательства без раздела: `gk-rf-chast1/…/statia-330`
     // или `law/gk-rf-chast1/…`. Не путь закона: идентификатор суда, адрес с
@@ -301,6 +321,9 @@ pub fn parse_doc_locator(input: &str) -> Result<DocLocator, LocatorError> {
     // первый сегмент без латинской буквы (номер дела `2-12729/2025`): у всех
     // актов на сайте в первом сегменте буква есть.
     let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix(ACT_URI_PREFIX) {
+        return parse_act_uri(rest).map(DocLocator::Ref);
+    }
     if let Some(rest) = trimmed.strip_prefix("law/") {
         return law_path(&format!("/law/{rest}"))?
             .map(|id| DocLocator::Ref(DocRef::new(Section::Law, id)))
@@ -315,6 +338,25 @@ pub fn parse_doc_locator(input: &str) -> Result<DocLocator, LocatorError> {
         && first.bytes().any(|b| b.is_ascii_lowercase())
     {
         return Ok(DocLocator::Ref(DocRef::new(Section::Law, id)));
+    }
+    // Ссылка без хоста: `regular/doc/ID/`.
+    if let Some(section) = trimmed.split('/').next().and_then(Section::parse)
+        && section != Section::Law
+        && trimmed.contains('/')
+    {
+        let (section, id) = parse_path(trimmed, "doc")?;
+        let id = DocId::parse(&id).ok_or(LocatorError::BadId)?;
+        return Ok(DocLocator::Ref(DocRef::new(section, id)));
+    }
+    // «doc_id: ID», «ID.» — идентификатор, списанный вместе с подписью и знаком.
+    let bare = trimmed
+        .strip_prefix("doc_id")
+        .map_or(trimmed, |r| r.trim_start_matches([':', '=', ' ', '"', '«']))
+        .trim_end_matches(['.', ',', ';', ')', '/', '"', '»']);
+    if bare != trimmed
+        && let Some(id) = DocId::parse(bare)
+    {
+        return Ok(DocLocator::BareId(id));
     }
     match split_host(input)? {
         Some(path) => {
@@ -384,6 +426,57 @@ mod tests {
         assert!(matches!(l, DocLocator::Ref(r) if r.section == Section::Arbitral));
         let l = parse_doc_locator("/regular/doc/print/T13cdsfA411P/").unwrap();
         assert!(matches!(l, DocLocator::Ref(_)));
+    }
+
+    /// Идентификатор, списанный с подписью или знаком, и ссылка без хоста.
+    #[test]
+    fn locator_copied_loosely() {
+        let bare = Ok(DocLocator::BareId(DocId::parse("T13cdsfA411P").unwrap()));
+        for s in [
+            "doc_id: T13cdsfA411P",
+            "T13cdsfA411P.",
+            "T13cdsfA411P/",
+            "doc_id=\"T13cdsfA411P\"",
+        ] {
+            assert_eq!(parse_doc_locator(s), bare, "{s}");
+        }
+        let court = DocRef::new(Section::Regular, DocId::parse("T13cdsfA411P").unwrap());
+        assert_eq!(
+            parse_doc_locator("regular/doc/T13cdsfA411P"),
+            Ok(DocLocator::Ref(court))
+        );
+        assert!(parse_doc_locator("regular/court/T13cdsfA411P").is_err());
+    }
+
+    /// Адрес ресурса из ответа (`resource_link`) принимается там же, где ссылка.
+    #[test]
+    fn locator_act_uri() {
+        let court = DocRef::new(Section::Regular, DocId::parse("T13cdsfA411P").unwrap());
+        assert_eq!(
+            parse_doc_locator(" sudact://act/regular/T13cdsfA411P "),
+            Ok(DocLocator::Ref(court))
+        );
+        let law = DocRef::new(
+            Section::Law,
+            DocId::parse_law("gk-rf-chast1/glava-23/statia-330").unwrap(),
+        );
+        for uri in [
+            "sudact://act/law/gk-rf-chast1/glava-23/statia-330",
+            "sudact://act/law/gk-rf-chast1%2Fglava-23%2Fstatia-330",
+        ] {
+            assert_eq!(parse_doc_locator(uri), Ok(DocLocator::Ref(law.clone())));
+        }
+        assert!(matches!(
+            parse_doc_locator("sudact://act/moon/T13cdsfA411P"),
+            Err(LocatorError::UnknownSection(_))
+        ));
+        for bad in ["sudact://act/regular/x", "sudact://act/regular/"] {
+            assert_eq!(parse_doc_locator(bad), Err(LocatorError::BadId), "{bad}");
+        }
+        assert_eq!(
+            parse_doc_locator("sudact://act/regular"),
+            Err(LocatorError::NotADocument)
+        );
     }
 
     #[test]
@@ -464,9 +557,10 @@ mod tests {
             parse_doc_locator("/law/doc/abcdef12/"),
             Err(LocatorError::NotADocument)
         );
+        // Путь раздела судов без хоста — ссылка на акт, а не закон.
         assert!(matches!(
             parse_doc_locator("regular/doc/abcdef12"),
-            Err(LocatorError::ForeignHost)
+            Ok(DocLocator::Ref(r)) if r.section == Section::Regular
         ));
         assert!(DocId::parse_law("a/").is_some());
         assert!(DocId::parse_law("a//b").is_none());

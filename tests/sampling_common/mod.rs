@@ -84,6 +84,8 @@ pub struct Quirks {
     pub ignore_dates: Vec<DateWindow>,
     /// Добавка к числу найденного для окна (суммы детей не сходятся с родителем).
     pub count_delta: Vec<(DateWindow, i64)>,
+    /// Страницы, которые сайт отдаёт пустыми, хотя считает их акты найденными.
+    pub hollow_pages: Vec<u32>,
     /// Больше этого — «более N» (нижняя граница).
     pub lower_bound_above: Option<u64>,
     /// Сбои страниц: окно (`None` — любое), номер страницы, сколько раз сбоить.
@@ -98,6 +100,9 @@ pub struct Quirks {
     pub article_variants: Vec<String>,
     /// Акты, текст которых не получить.
     pub failing_texts: Vec<String>,
+    /// После стольких запросов идёт проба выключателя: пока она не удалась,
+    /// соседнему запросу отказывают, не обращаясь к сайту.
+    pub probe_after: Option<usize>,
     /// Задержка ответа поиска.
     pub search_delay: Option<Duration>,
     /// Задержка ответа текста акта.
@@ -114,6 +119,8 @@ struct State {
     /// Все запрошенные ключи страниц.
     keys: Vec<String>,
     fails: HashMap<String, usize>,
+    /// Идёт проба ([`Quirks::probe_after`]); `Some(false)` — удалась.
+    probing: Option<bool>,
 }
 
 /// Подделка источника.
@@ -298,6 +305,18 @@ impl Upstream for FakeUpstream {
                 retry_after: Duration::from_secs(900),
             });
         }
+        if self.quirks.probe_after.is_some_and(|k| n > k) {
+            let mut st = self.state.lock().unwrap();
+            match st.probing {
+                Some(true) => {
+                    return Err(UpstreamError::Blocked {
+                        retry_after: Duration::from_secs(10),
+                    });
+                }
+                Some(false) => {}
+                None => st.probing = Some(true),
+            }
+        }
         if let Some(k) = self.quirks.daily_cap_after
             && n + self.decision_calls() > k
         {
@@ -321,7 +340,8 @@ impl Upstream for FakeUpstream {
             _ => TotalFound::exact(count),
         };
         let start = (req.page as usize - 1) * 10;
-        let mut cards: Vec<Card> = if req.page > 50 {
+        let hollow = self.quirks.hollow_pages.contains(&req.page);
+        let mut cards: Vec<Card> = if req.page > 50 || hollow {
             Vec::new()
         } else {
             docs.iter()
@@ -340,7 +360,13 @@ impl Upstream for FakeUpstream {
             }
             cards.swap(0, (r * 7) % len);
         }
-        self.state.lock().unwrap().ok_keys.push(key);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.ok_keys.push(key);
+            if st.probing.is_some() {
+                st.probing = Some(false);
+            }
+        }
         Ok(SearchPage {
             section: req.section,
             page: req.page,

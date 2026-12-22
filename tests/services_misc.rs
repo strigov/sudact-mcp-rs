@@ -67,6 +67,32 @@ async fn find_court_autocomplete_first() {
     assert!(fake.searches().is_empty(), "трёх вариантов достаточно");
 }
 
+/// Одного точного названия достаточно: полнотекстовый поиск его не уточнит.
+/// Арбитражный суд спрашивается только в арбитражном разделе.
+#[tokio::test]
+async fn find_court_single_variant_needs_no_search() {
+    let fake = FakeUpstream::empty();
+    let name = "9 ААС (Девятый арбитражный апелляционный суд)";
+    fake.with_courts(Section::Arbitral, "9 ААС", &[name]);
+    let out = services(&fake, Profile::None)
+        .find_court(
+            FindCourtInput {
+                name: "9ААС".into(),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.courts.len(), 1);
+    assert_eq!(out.courts[0].name, name);
+    assert!(fake.searches().is_empty(), "поиск по выдаче не нужен");
+    assert_eq!(
+        fake.court_calls(),
+        vec![(Section::Arbitral, "9 ААС".to_string())]
+    );
+}
+
 #[tokio::test]
 async fn find_court_directory_then_site() {
     let fake = FakeUpstream::new(|r| {
@@ -846,4 +872,69 @@ fn guide_topics() {
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidArgument);
     assert!(e.suggestions.contains(&"overview".to_string()));
+}
+
+/// Пустые страницы внутри выдачи проходятся из остатка бюджета вызова, а не
+/// сверх него.
+#[tokio::test]
+async fn empty_pages_do_not_exceed_the_call_budget() {
+    for (queries, scope, pages) in [
+        // 8 × 2 = 16 по плану, 4 страницы запаса.
+        (
+            &["а1", "а2", "а3", "а4", "а5", "а6", "а7", "а8"][..],
+            Scope::Regular,
+            20,
+        ),
+        // Одна пара: 2 по плану и не больше двух пустых сверх.
+        (&["а1"][..], Scope::Regular, 4),
+    ] {
+        let fake = FakeUpstream::new(|r| Ok(page(r.section, r.page, 0, 800, true)));
+        let out = services(&fake, Profile::None)
+            .find_candidates(
+                FindCandidatesInput {
+                    scope: Some(scope),
+                    ..cand_input(queries)
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.requests_used, pages, "{queries:?}");
+        assert_eq!(fake.searches().len(), pages as usize);
+    }
+}
+
+/// Запас страниц достаётся той формулировке, которой он нужен.
+#[tokio::test]
+async fn spare_pages_go_to_the_query_with_gaps() {
+    let queries = ["б1", "б2", "б3", "б4", "б5", "б6", "б7", "пропуски"];
+    let fake = FakeUpstream::new(|r| {
+        let hollow = r.query.text.as_deref() == Some("пропуски") && matches!(r.page, 2 | 3);
+        Ok(page(
+            r.section,
+            r.page,
+            if hollow { 0 } else { 8 },
+            800,
+            true,
+        ))
+    });
+    let out = services(&fake, Profile::None)
+        .find_candidates(
+            FindCandidatesInput {
+                scope: Some(Scope::Regular),
+                ..cand_input(&queries)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    // 8 × 2 по плану и две страницы за пустые 2-ю и 3-ю.
+    assert_eq!(out.requests_used, 18);
+    let pages: Vec<u32> = fake
+        .searches()
+        .iter()
+        .filter(|r| r.query.text.as_deref() == Some("пропуски"))
+        .map(|r| r.page)
+        .collect();
+    assert_eq!(pages, [1, 2, 3, 4]);
 }

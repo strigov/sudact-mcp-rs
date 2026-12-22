@@ -24,21 +24,22 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{
-    Article, Clock, CollectSpec, Collected, Listing, MAX_PAGE, PAGE_SIZE, Pos, brief, call_timeout,
-    canonical_article, clean, collect_pages, date_suspect, params, resolve_courts,
-    resolve_sections, scope_sections, search_companion, shown, strict_sections, trim_card,
-    with_cancel,
+    Article, Clock, CollectSpec, Collected, GAP_PAGES, Listing, MAX_PAGE, PAGE_SIZE, Pos, brief,
+    call_timeout, canonical_article, clean, collect_pages, date_suspect, gap_note, params,
+    resolve_courts, resolve_sections, scope_sections, search_companion, shown, strict_sections,
+    trim_card, with_cancel,
 };
 use crate::api::{
     EVIDENCE_RAW_SNIPPET, Proceeding, SOURCE, Scope, SearchInput, SearchOutput, SectionResult,
     SectionStatus, Series, SkippedSection, Twin,
 };
+use crate::domain::article::{part_note, split_article};
 use crate::domain::ids::{LocatorError, parse_entity_url};
 use crate::domain::resolve::{DateRange, parse_date_range};
 use crate::domain::words::{significant_words, stem};
 use crate::domain::{
-    Card, EntityKind, EntityRef, FilterKind, RawFilters, SearchPath, Section, ToolError,
-    normalize_case_number,
+    Card, EntityKind, EntityRef, ErrorCode, FilterKind, RawFilters, SearchPath, Section, ToolError,
+    user_case_number,
 };
 use crate::parse::text::ellipsize;
 
@@ -48,8 +49,9 @@ pub(crate) const DEFAULT_LIMIT: u32 = 10;
 /// Предел карточек на раздел.
 pub(crate) const MAX_LIMIT: u32 = 50;
 
-/// Версия формата курсора.
-const CURSOR_VERSION: u32 = 1;
+/// Версия курсора. Растёт и тогда, когда меняется смысл позиций: курсоры 0.4.0
+/// теряли разделы с пустой страницей внутри выдачи и считали их исчерпанными.
+const CURSOR_VERSION: u32 = 2;
 
 /// Содержимое курсора: версия, отпечаток параметров, позиции разделов.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,7 +87,10 @@ fn decode_cursor(cursor: &str, fp: &str) -> Result<CursorData, ToolError> {
     let bytes = hex::decode(cursor.trim()).map_err(|_| bad())?;
     let data: CursorData = serde_json::from_slice(&bytes).map_err(|_| bad())?;
     if data.v != CURSOR_VERSION {
-        return Err(bad());
+        return Err(ToolError::invalid(
+            "cursor получен от другой версии сервера: продолжить по нему нельзя.",
+        )
+        .with_action("Повторите запрос без cursor."));
     }
     if data.fp != fp {
         return Err(ToolError::invalid(
@@ -355,10 +360,7 @@ fn query_hints(refined: &Refined, article_ref_in_query: bool) -> Vec<String> {
 fn proceeding_hint(article: Option<&str>, sections: &[SectionResult]) -> Option<String> {
     let p = article.and_then(article_proceeding)?;
     let cards: Vec<&Card> = sections.iter().flat_map(|s| s.results.iter()).collect();
-    let fit = cards
-        .iter()
-        .filter(|c| p.matches(c.category.as_deref()))
-        .count();
+    let fit = cards.iter().filter(|c| p.fits(c)).count();
     if cards.len() < 3 || fit * 2 >= cards.len() {
         return None;
     }
@@ -374,11 +376,15 @@ fn proceeding_hint(article: Option<&str>, sections: &[SectionResult]) -> Option<
 /// вероятной. Запросы к сайту для проверки правок не делаются.
 fn next_steps(
     input: &SearchInput,
+    moved: Option<&str>,
     refined: &Refined,
     sections: &[SectionResult],
     has_more: bool,
 ) -> Vec<String> {
     let set = |o: &Option<String>| clean(o).is_some();
+    // Статью из query перенёс сервер: в исходном вызове article нет, и совет
+    // без неё привёл бы к ошибке или к другому поиску.
+    let with_article = moved.map_or_else(String::new, |a| format!(", article: «{}»", shown(a)));
     let mut steps: Vec<String> = Vec::new();
     if let Some(p) = input.proceeding {
         let scanned: u32 = sections.iter().filter_map(|s| s.scanned).sum();
@@ -393,11 +399,14 @@ fn next_steps(
             ));
         }
     }
+    if input.proceeding.is_none() && has_more {
+        steps.push("продолжить просмотр: cursor (сайт сообщает о найденном, но первые страницы отдал пустыми)".to_string());
+    }
     if refined.words >= 3
         && let Some(t) = &refined.text
     {
         steps.push(format!(
-            "query короче: два самых характерных слова из «{}»",
+            "query короче: два самых характерных слова из «{}»{with_article}",
             shown(t)
         ));
     }
@@ -419,8 +428,10 @@ fn next_steps(
         (false, true) => steps.push("без date_to".to_string()),
         (false, false) => {}
     }
-    if set(&input.article) && refined.text.is_some() {
-        steps.push("без query: все акты с упоминанием статьи".to_string());
+    if (moved.is_some() || set(&input.article)) && refined.text.is_some() {
+        steps.push(format!(
+            "без query{with_article}: все акты с упоминанием статьи"
+        ));
     }
     if let Some(s) = input.scope.and_then(Scope::section)
         && s != Section::Law
@@ -462,6 +473,13 @@ pub(crate) fn section_result(
             "раздел {s}: даты в заголовках большинства карточек лежат вне окна date_from–date_to (раньше больше чем на неделю или позже больше чем на полгода) — sudact мог проигнорировать фильтр дат; даты проверяйте по шапке акта."
         ));
     }
+    if c.unlabelled > 0 {
+        notes.push(format!(
+            "раздел {s}: у актов без категории ({}) вид производства sudact не указал; они показаны вместе с гражданскими, вид дела проверяйте по тексту.",
+            c.unlabelled
+        ));
+    }
+    notes.extend(gap_note(&c, " Дальше — next_cursor."));
     if c.stopped && c.first.is_some() {
         notes.push(format!(
             "раздел {s}: до срока ответа успели просмотреть {} карточек. Продолжение — next_cursor.",
@@ -547,15 +565,36 @@ fn output(
 pub(super) async fn run(
     inner: &Arc<Inner>,
     input: SearchInput,
+    room: Option<usize>,
     cancel: CancellationToken,
 ) -> Result<SearchOutput, ToolError> {
     let clock = Clock::start(inner.cfg.deadline);
-    with_cancel(&cancel, search(inner.clone(), input, clock)).await
+    with_cancel(&cancel, search(inner.clone(), input, room, clock)).await
+}
+
+/// Символов на карточку выдачи с фрагментом (замер: 599 в среднем на 40
+/// карточек) и без него (без текста запроса фрагментов нет; в замере до 255),
+/// запас ответа на заголовки разделов и примечания.
+const CARD_CHARS: usize = 620;
+const BARE_CARD_CHARS: usize = 290;
+const RESPONSE_RESERVE: usize = 2_000;
+
+/// Сколько карточек на раздел помещается в ответ из `room` символов, если
+/// опрашиваются `sections` разделов; не меньше обычных [`DEFAULT_LIMIT`].
+fn cards_that_fit(room: usize, sections: usize, snippets: bool) -> usize {
+    let usual = usize::try_from(DEFAULT_LIMIT).unwrap_or(10);
+    let card = if snippets {
+        CARD_CHARS
+    } else {
+        BARE_CARD_CHARS
+    };
+    (room.saturating_sub(RESPONSE_RESERVE) / card / sections.max(1)).max(usual)
 }
 
 async fn search(
     inner: Arc<Inner>,
     input: SearchInput,
+    room: Option<usize>,
     clock: Clock,
 ) -> Result<SearchOutput, ToolError> {
     let mut notes: Vec<String> = Vec::new();
@@ -564,10 +603,10 @@ async fn search(
         .map(|c| decode_cursor(&c, &fp))
         .transpose()?;
 
-    let query = clean(&input.query);
-    let article_in = clean(&input.article);
+    let mut query = clean(&input.query);
+    let mut article_in = clean(&input.article);
     // Номер дела — в нормализованном виде (кириллическая «А», без пробелов).
-    let case_number = clean(&input.case_number).map(|c| normalize_case_number(&c).unwrap_or(c));
+    let case_number = clean(&input.case_number).map(|c| user_case_number(&c).unwrap_or(c));
     let judge = clean(&input.judge);
     let court = clean(&input.court);
     if [&query, &article_in, &case_number, &judge, &court]
@@ -581,7 +620,23 @@ async fn search(
             "Добавьте query (2–4 слова) или article; даты, регион и инстанция только сужают поиск.",
         ));
     }
-    let limit = effective_limit(input.limit, DEFAULT_LIMIT, "limit", &mut notes)?;
+    // Законодательство: только текст запроса; подсказок про article нет — там
+    // номер статьи в запросе уместен.
+    let law = input.scope.and_then(Scope::section) == Some(Section::Law);
+    // Статья с кодексом в тексте запроса даёт пустую выдачу: сайт ищет её как
+    // слова. Она переносится в фильтр до сборки запросов разделов.
+    let as_given = query.clone();
+    let mut moved: Option<String> = None;
+    if !law
+        && article_in.is_none()
+        && !judge.as_deref().is_some_and(looks_like_url)
+        && let Some((rest, article)) = query.as_deref().and_then(split_article)
+    {
+        query = (!rest.is_empty()).then_some(rest);
+        article_in = Some(article.clone());
+        moved = Some(article);
+    }
+    let mut limit = effective_limit(input.limit, DEFAULT_LIMIT, "limit", &mut notes)?;
     let dates = parse_date_range(&input.date_from, &input.date_to)?;
     let raw = RawFilters {
         query: query.clone(),
@@ -600,11 +655,8 @@ async fn search(
         _ => None,
     };
 
-    // Законодательство: только текст запроса; подсказок про article нет — там
-    // номер статьи в запросе уместен.
-    let law = input.scope.and_then(Scope::section) == Some(Section::Law);
     // Ссылка на статью в тексте запроса при пустом article.
-    let article_ref_in_query =
+    let mut article_ref_in_query =
         !law && article_in.is_none() && query.as_deref().is_some_and(|q| ARTICLE_REF.is_match(q));
     let mut refined = Refined::default();
 
@@ -643,10 +695,28 @@ async fn search(
                         canonical_article(&inner.upstream, *first, a),
                     )
                     .await
-                    .map_err(|_| call_timeout("Автодополнение статьи", &clock))??;
+                    .map_err(|_| call_timeout("Автодополнение статьи", &clock))?;
                     match found {
-                        Article::Canonical(c) => Some(c),
-                        Article::Ambiguous(variants) => {
+                        // Статью из текста запроса сайт не узнал или узнал
+                        // неоднозначно: ищется запрос, каким его передали.
+                        Err(ToolError {
+                            code: ErrorCode::UnknownFilterValue,
+                            ..
+                        })
+                        | Ok(Article::Ambiguous(_))
+                            if moved.is_some() =>
+                        {
+                            moved = None;
+                            query.clone_from(&as_given);
+                            article_ref_in_query = true;
+                            None
+                        }
+                        Err(e) => return Err(e),
+                        Ok(Article::Canonical(c)) => {
+                            notes.extend(part_note(a));
+                            Some(c)
+                        }
+                        Ok(Article::Ambiguous(variants)) => {
                             notes.push(
                                 "поиск не выполнялся: автодополнение sudact дало несколько вариантов статьи; передайте один из них в article без изменений.".to_string(),
                             );
@@ -659,7 +729,12 @@ async fn search(
                 _ => None,
             };
             if article_in.is_some() {
-                refined = refine_query(query.as_deref(), article.as_deref(), false, law)?;
+                refined = refine_query(
+                    query.as_deref(),
+                    article.as_deref(),
+                    article_ref_in_query,
+                    law,
+                )?;
             }
             for (_, q) in &mut queries {
                 q.article.clone_from(&article);
@@ -673,7 +748,21 @@ async fn search(
         }
     };
 
+    // Сколько разделов ещё не исчерпано: между ними делится место в ответе.
+    let active = jobs
+        .iter()
+        .filter(|(s, _)| cursor.as_ref().is_none_or(|c| c.next.contains_key(s)))
+        .count();
+    let fit = room.map(|room| cards_that_fit(room, active, refined.text.is_some()));
+    if let Some(fit) = fit.filter(|fit| limit > *fit) {
+        notes.push(format!(
+            "limit = {limit} при {active} разделах не помещается в один ответ: взято по {fit} актов на раздел; дальше — cursor с теми же параметрами или один раздел (scope)."
+        ));
+        limit = fit;
+    }
+
     // Позиции разделов: с первой страницы или из курсора.
+    let page_size = usize::try_from(PAGE_SIZE).unwrap_or(10);
     let mut specs = Vec::with_capacity(jobs.len());
     let mut exhausted: Vec<&str> = Vec::new();
     for (section, listing) in jobs {
@@ -697,7 +786,21 @@ async fn search(
             listing,
             start,
             want: limit,
+            // Обзор — по странице от раздела. У мировых судей страницы неполные,
+            // и ради пары карточек весь ответ ждал бы ещё полторы-три секунды.
+            enough: if active > 1
+                && limit <= page_size
+                && start.skip == 0
+                && input.proceeding.is_none()
+            {
+                1
+            } else {
+                limit
+            },
             max_pages: max_pages(limit, start).saturating_add(extra).min(MAX_PAGE),
+            // В обзоре нескольких разделов лишняя пауза задерживает все.
+            gap_pages: if active > 1 { 1 } else { GAP_PAGES },
+            gap_pool: None,
             proceeding: input.proceeding,
             collapse: true,
         });
@@ -748,12 +851,31 @@ async fn search(
             .all(|s| s.status == SectionStatus::Empty);
     // Ссылка на статью в запросе — причина пустой выдачи; при найденном она не мешает.
     out.hints = query_hints(&refined, article_ref_in_query && all_empty);
+    if let Some(a) = &moved {
+        let searched = match &refined.text {
+            Some(t) => format!("искалось «{}»", shown(t)),
+            None => "поиск выполнен только по article".to_string(),
+        };
+        out.hints.insert(
+            0,
+            format!(
+                "Статья «{}» перенесена из query в article; {searched}.",
+                shown(a)
+            ),
+        );
+    }
     if input.proceeding.is_none() {
         out.hints
             .extend(proceeding_hint(out.article.as_deref(), &out.sections));
     }
     if all_empty {
-        out.next_steps = next_steps(&input, &refined, &out.sections, !next.is_empty());
+        out.next_steps = next_steps(
+            &input,
+            moved.as_deref(),
+            &refined,
+            &out.sections,
+            !next.is_empty(),
+        );
     }
     let cards: Vec<&Card> = out.sections.iter().flat_map(|s| s.results.iter()).collect();
     out.companion_hint = search_companion(

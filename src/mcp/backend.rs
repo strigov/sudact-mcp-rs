@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+use super::MAX_RESPONSE_CHARS;
 use crate::api::*;
 use crate::domain::{DocId, Section, ToolError};
 use crate::sampling::Sampler;
@@ -101,7 +102,9 @@ impl Backend for Facades {
         input: SearchInput,
         cancel: CancellationToken,
     ) -> Result<SearchOutput, ToolError> {
-        self.services.search(input, cancel).await
+        self.services
+            .search_within(input, Some(MAX_RESPONSE_CHARS), cancel)
+            .await
     }
 
     async fn get_decision(
