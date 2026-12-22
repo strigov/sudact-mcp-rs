@@ -81,7 +81,7 @@ fn another_code(code: &str, after: &str) -> bool {
 /// бывают и в названии статьи: «ст. 264 нарушение правил УК РФ».
 static ANOTHER_LAW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)^[\s,]*(?:{PART_TEXT}[\s,]*)*(?:федеральн[а-яё]+\s+)?(?:(?:конституционн[а-яё]+\s+)?закон(?:а|у|ом|е)?|фз|зозпп|зпп|зоб|осаго|правил|пленума|постановлени[яюе]|конституции|устава|положения|приказа|инструкции|регламента)\b"
+        r"(?i)^[\s,\-]*(?:{PART_TEXT}[\s,]*)*(?:федеральн[а-яё]+\s+)?(?:(?:конституционн[а-яё]+\s+)?закон(?:а|у|ом|е)?|фз|зозпп|зпп|зоб|осаго|правил|пленума|постановлени[яюе]|конституции|устава|положения|приказа|инструкции|регламента)\b"
     ))
     .expect("regex")
 });
@@ -143,17 +143,15 @@ pub fn article_term(input: &str) -> Option<ArticleTerm> {
         .captures_iter(input)
         .filter_map(|c| c.get(1).map(|m| m.start()))
         .collect();
-    // Номер статьи другого закона, названного рядом, не берётся; если после
-    // «ст.» только такие, статьи кодекса в записи нет.
-    let of_code = |m: &&regex::Match| !ANOTHER_LAW.is_match(&input[m.end()..]);
-    let found = if numbers.iter().any(|m| after_word.contains(&m.start())) {
-        numbers
-            .iter()
-            .filter(|m| after_word.contains(&m.start()))
-            .find(of_code)?
-    } else {
-        numbers.iter().find(of_code)?
-    };
+    // Номер статьи другого закона, названного рядом, не берётся.
+    let of_code: Vec<&regex::Match> = numbers
+        .iter()
+        .filter(|m| !ANOTHER_LAW.is_match(&input[m.end()..]))
+        .collect();
+    let found = of_code
+        .iter()
+        .find(|m| after_word.contains(&m.start()))
+        .or_else(|| of_code.first())?;
     let others_dropped = numbers.len() > 1;
     let number = found.as_str();
     let term = match code.as_str() {
@@ -597,6 +595,7 @@ mod tests {
                 "333 ГК РФ",
             ),
             ("ст. 13 ЗоЗПП и ст. 333 ГК РФ", "333 ГК РФ"),
+            ("ст. 13 ЗоЗПП, 333 ГК РФ", "333 ГК РФ"),
             ("ст. 14 Закона об ОСАГО, ст. 1081 ГК РФ", "1081 ГК РФ"),
             (
                 "ст. 333 ГК РФ, ст. 13 Закона о защите прав потребителей",
