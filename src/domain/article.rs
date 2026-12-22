@@ -76,15 +76,109 @@ fn another_code(code: &str, after: &str) -> bool {
     SOVIET.is_match(after) || code.to_lowercase() == "коап" && REGIONAL.is_match(after)
 }
 
-/// Сразу после номера статьи назван другой закон: «ст. 13 Закона о защите прав
-/// потребителей, ст. 333 ГК РФ» — 13 не из ГК. Дальше в тексте те же слова
-/// бывают и в названии статьи: «ст. 264 нарушение правил УК РФ».
-static ANOTHER_LAW: LazyLock<Regex> = LazyLock::new(|| {
+/// Другой закон вместе с его номером: «Закона РФ от 07.02.1992 № 2300-1»,
+/// «214-ФЗ», «ФЗ-214», «ЗоЗПП».
+static LAW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:федеральн[а-яё]+\s+)?(?:конституционн[а-яё]+\s+)?\bзакон(?:а|у|ом|е)?\b(?:[^\d№]{0,80}?(?:от\s+\d{1,2}\.\d{1,2}\.\d{4}[^\d№]{0,10}?)?(?:№|\bN)\s*\d+(?:-\d+)?(?:\s*-\s*фз\b)?)?|\b\d+\s*[-–—]\s*фз\b|\bфз\b(?:[\s\-–—]*(?:№|N)?\s*\d+(?:-\d+)?)?|\b(?:зозпп|зпп|зоб|осаго|пленума)\b",
+    )
+    .expect("regex")
+});
+
+/// Прочие акты. Те же слова бывают в названии статьи («ст. 264 нарушение правил
+/// УК РФ»), поэтому считаются только сразу после номера: «п. 5 Правил».
+static LESSER_ACT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:правил|постановлени[яюе]|конституции|устава|положения|приказа|инструкции|регламента)\b",
+    )
+    .expect("regex")
+});
+
+/// Между номером статьи и названием закона — только другие номера: «ст. 18, 23
+/// ЗоЗПП», «п. 5 ст. 28, п. 6 ст. 13 ЗоЗПП».
+static LIST_ONLY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)^[\s,\-]*(?:{PART_TEXT}[\s,]*)*(?:федеральн[а-яё]+\s+)?(?:(?:конституционн[а-яё]+\s+)?закон(?:а|у|ом|е)?|фз|зозпп|зпп|зоб|осаго|правил|пленума|постановлени[яюе]|конституции|устава|положения|приказа|инструкции|регламента)\b"
+        r"(?i)^(?:[\s,;\-–—]|\bи\b|{PART_TEXT}|{WORD}|{NUM})*$"
     ))
     .expect("regex")
 });
+
+/// Кодекс сразу после номера: «333 ГК», «159 ч. 4 УК».
+static CODE_NEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i)^(?:\s|{PART_TEXT})*\b(?:{CODES})\b")).expect("regex")
+});
+
+/// Номер сразу после кодекса: «ГК РФ ст. 333».
+static NUMBER_NEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)^\s*(?:рф|российской\s+федерации)?\s*:?\s*(?:{PART_TEXT}[\s,]*)*(?:{WORD}\s*)?\d"
+    ))
+    .expect("regex")
+});
+
+/// Места в записи, где назван другой закон.
+fn other_laws(input: &str) -> Vec<std::ops::Range<usize>> {
+    LAW.find_iter(input)
+        .map(|m| {
+            // «ст. 28 ФЗ 333 ГК РФ»: 333 — статья кодекса, а не номер закона.
+            let bare = "фз".len();
+            let own_number = m.as_str().to_lowercase().starts_with("фз")
+                && m.len() > bare
+                && CODE_NEXT.is_match(&input[m.end()..]);
+            m.start()..if own_number {
+                m.start() + bare
+            } else {
+                m.end()
+            }
+        })
+        .collect()
+}
+
+/// Номера статей кодекса `codes`, без статей других законов. Закон называют и после
+/// статьи («ст. 13 ЗоЗПП, ст. 333 ГК РФ»), и до неё («ЗоЗПП ст. 13, ГК РФ ст. 333»):
+/// порядок виден по тому, что в записи стоит первым.
+fn numbers_of_code<'a>(
+    input: &str,
+    numbers: &[regex::Match<'a>],
+    codes: &[regex::Match<'_>],
+) -> Vec<regex::Match<'a>> {
+    let laws = other_laws(input);
+    let free: Vec<regex::Match<'a>> = numbers
+        .iter()
+        .filter(|m| !laws.iter().any(|l| l.contains(&m.start())))
+        .copied()
+        .collect();
+    let first_name = codes
+        .iter()
+        .map(regex::Match::start)
+        .chain(laws.iter().map(|l| l.start))
+        .min();
+    let name_first = free
+        .first()
+        .is_some_and(|n| first_name.is_some_and(|f| f < n.start()));
+    let last_before = |ends: &mut dyn Iterator<Item = usize>, at: usize| {
+        ends.filter(|e| *e <= at).max().unwrap_or(0)
+    };
+    free.into_iter()
+        .filter(|m| {
+            if name_first {
+                let next_code = codes.iter().find(|c| c.start() >= m.end());
+                let own = CODE_NEXT.is_match(&input[m.end()..])
+                    && next_code.is_some_and(|c| !NUMBER_NEXT.is_match(&input[c.end()..]));
+                own || last_before(&mut codes.iter().map(regex::Match::end), m.start())
+                    > last_before(&mut laws.iter().map(|l| l.end), m.start())
+            } else {
+                let lesser = LESSER_ACT.find_iter(input).map(|l| l.start());
+                !laws
+                    .iter()
+                    .map(|l| l.start)
+                    .chain(lesser)
+                    .filter(|l| *l >= m.end())
+                    .any(|l| LIST_ONLY.is_match(&input[m.end()..l]))
+            }
+        })
+        .collect()
+}
 
 /// Дата, а не номер статьи.
 static DATE: LazyLock<Regex> =
@@ -144,10 +238,7 @@ pub fn article_term(input: &str) -> Option<ArticleTerm> {
         .filter_map(|c| c.get(1).map(|m| m.start()))
         .collect();
     // Номер статьи другого закона, названного рядом, не берётся.
-    let of_code: Vec<&regex::Match> = numbers
-        .iter()
-        .filter(|m| !ANOTHER_LAW.is_match(&input[m.end()..]))
-        .collect();
+    let of_code = numbers_of_code(input, &numbers, &codes);
     let found = of_code
         .iter()
         .find(|m| after_word.contains(&m.start()))
@@ -601,6 +692,40 @@ mod tests {
                 "ст. 333 ГК РФ, ст. 13 Закона о защите прав потребителей",
                 "333 ГК РФ",
             ),
+            // Закон назван номером.
+            ("ч. 2 ст. 6 214-ФЗ, ст. 333 ГК РФ", "333 ГК РФ"),
+            ("ст. 9 152-ФЗ, ст. 13.11 КоАП РФ", "13.11 КОАП"),
+            ("ст. 90 229-ФЗ, 446 ГПК РФ", "446 ГПК РФ"),
+            ("ст. 6 ФЗ-214 и 333 ГК РФ", "333 ГК РФ"),
+            ("ст. 6 ФЗ 214, 333 ГК РФ", "333 ГК РФ"),
+            ("ст. 28 ФЗ 333 ГК РФ", "333 ГК РФ"),
+            (
+                "ст. 13 Закона РФ от 07.02.1992 N 2300-1, 333 ГК РФ",
+                "333 ГК РФ",
+            ),
+            (
+                "ст. 13 Закона о защите прав потребителей № 2300-1, 333 ГК РФ",
+                "333 ГК РФ",
+            ),
+            // Несколько статей другого закона.
+            ("ст. 18, 23 ЗоЗПП; ст. 333 ГК РФ", "333 ГК РФ"),
+            (
+                "ст. 13 и 15 Закона о защите прав потребителей, ст. 333 ГК РФ",
+                "333 ГК РФ",
+            ),
+            ("п. 5 ст. 28, п. 6 ст. 13 ЗоЗПП, ст. 333 ГК РФ", "333 ГК РФ"),
+            ("ст. 12, 16.1 Закона об ОСАГО, ст. 333 ГК РФ", "333 ГК РФ"),
+            ("13, 15 ЗоЗПП, 333 ГК РФ", "333 ГК РФ"),
+            // Закон назван раньше статьи.
+            ("ГК РФ ст. 333, ЗоЗПП ст. 13", "333 ГК РФ"),
+            ("ЗоЗПП ст. 13, ГК РФ ст. 333", "333 ГК РФ"),
+            ("214-ФЗ ст. 6, 333 ГК РФ", "333 ГК РФ"),
+            (
+                "ГК РФ ст. 333 - Закон о защите прав потребителей ст. 13",
+                "333 ГК РФ",
+            ),
+            ("ГК РФ ст. 333 - постановление Пленума 7", "333 ГК РФ"),
+            ("ст. 13 ЗоЗПП, ГК РФ ст. 333", "333 ГК РФ"),
         ] {
             let t = article_term(input).unwrap();
             assert_eq!(t.term, term, "{input}");
@@ -631,6 +756,9 @@ mod tests {
                 "12.15 КОАП",
             ),
             ("ГПК РФ ст. 121 судебный приказ", "121 ГПК РФ"),
+            ("нарушение правил ст. 264 УК РФ", "264 УК РФ"),
+            ("УК РФ нарушение правил ст. 264", "264 УК РФ"),
+            ("ГК РФ, 2024, ст. 333", "333 ГК РФ"),
             (
                 "НК РФ ст. 169 счет-фактура, постановление 1137",
                 "169 НК РФ",
