@@ -9,7 +9,7 @@ use super::section::Section;
 
 /// Версия разбора. Увеличивается при любом изменении функций `parse::*`,
 /// влияющем на результат: акты из кэша после этого перечитываются (architecture.md, 6).
-pub const PARSER_VERSION: u32 = 5;
+pub const PARSER_VERSION: u32 = 6;
 
 /// Число найденного по запросу. «Более 100 000» — нижняя граница, а не точное число.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -80,6 +80,13 @@ pub struct Card {
     pub title_date: Option<NaiveDate>,
 }
 
+impl TotalFound {
+    /// По числу найденного выдача идёт дальше `pages` полных страниц.
+    pub fn reaches(self, pages: u32) -> bool {
+        self.lower_bound || self.count > u64::from(pages) * SearchPage::SIZE
+    }
+}
+
 /// Страница выдачи (поиск, страница судьи или суда).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchPage {
@@ -101,6 +108,20 @@ pub struct SearchPage {
 }
 
 impl SearchPage {
+    /// Карточек на полной странице выдачи.
+    pub const SIZE: u64 = 10;
+
+    /// Пропуск: карточек нет, хотя по числу найденного страница не за пределами
+    /// выдачи. Сайт считает найденными и акты, которых не показывает, и отдаёт
+    /// вместо них неполные и пустые страницы: конец выдачи — не здесь.
+    pub fn is_gap(&self) -> bool {
+        self.cards.is_empty()
+            && !self.relaxed_fallback
+            && self
+                .total
+                .is_some_and(|t| t.reaches(self.page.saturating_sub(1)))
+    }
+
     /// Класс ответа: `ok` — есть карточки по точному запросу, иначе `empty`.
     pub fn class(&self) -> super::error::ResponseClass {
         if self.cards.is_empty() || self.relaxed_fallback {
@@ -140,8 +161,8 @@ pub struct TextParts {
     pub head_end: usize,
     /// Начало описательной части («УСТАНОВИЛ:»), если найдено.
     pub reasoning_start: Option<usize>,
-    /// Начало **последней** резолютивной части («РЕШИЛ:», «ПОСТАНОВИЛ:», «ОПРЕДЕЛИЛ:»,
-    /// «ПРИГОВОРИЛ:», в том числе вразрядку), если найдено.
+    /// Начало **последней** резолютивной части вне цитаты («РЕШИЛ:», «ПОСТАНОВИЛ:»,
+    /// «ОПРЕДЕЛИЛ:», «ПРИГОВОРИЛ:», «ПРИКАЗЫВАЕТ:», в том числе вразрядку), если найдено.
     pub operative_start: Option<usize>,
 }
 
@@ -189,6 +210,19 @@ pub struct LawTocEntry {
     pub level: u8,
     #[serde(default)]
     pub has_children: bool,
+}
+
+/// Как назвать акты блока «документы по делу» ([`Decision::related`]). Номер
+/// арбитражного дела один на страну. Номер общей юрисдикции повторяется в каждом
+/// суде, а сайт собирает в блок одинаковые номера разных судов региона
+/// (research.md, 7.1з): называть их актами того же дела нельзя.
+pub fn related_title(section: Section) -> &'static str {
+    match section {
+        Section::Regular | Section::Magistrate => {
+            "Акты региона с тем же номером дела — суд может быть другим, тогда это другое дело"
+        }
+        Section::Arbitral | Section::Vsrf | Section::Law => "Другие акты этого дела",
+    }
 }
 
 /// Навигация страницы законодательства.
@@ -265,6 +299,8 @@ pub struct Decision {
     pub text: String,
     pub parts: TextParts,
     pub header: Header,
+    /// Блок «документы по делу». Сайт сводит его по номеру дела в пределах
+    /// региона: см. [`related_title`].
     pub related: Vec<RelatedDoc>,
     pub links: PageLinks,
     pub parser_version: u32,

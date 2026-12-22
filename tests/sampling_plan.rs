@@ -60,11 +60,22 @@ async fn article_is_canonicalized() {
         article_variants: vec![canon.clone(), "Статья 333.1. Другое(НК РФ)".into()],
         ..Quirks::default()
     };
-    let h = harness(FakeUpstream::new(corpus(&[(2025, 100)]), q));
-    let e = h.sampler.start(i.clone(), token()).await.unwrap_err();
+    let h = harness(FakeUpstream::new(corpus(&[(2025, 100)]), q.clone()));
+    let mut vague = i.clone();
+    vague.article = Some("333".into());
+    let e = h.sampler.start(vague, token()).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidArgument);
     assert_eq!(e.suggestions.len(), 2);
     assert_eq!(h.fake.search_calls(), 0);
+    // номер и кодекс совпали у одного варианта из нескольких — берётся он
+    let h = harness(FakeUpstream::new(corpus(&[(2025, 100)]), q));
+    let mut j = i.clone();
+    j.n = Some(4);
+    let (_, st) = run(&h.sampler, j).await;
+    assert_eq!(
+        st.report.unwrap().query.article.as_deref(),
+        Some(canon.as_str())
+    );
     // один вариант — канонический вид уходит на сайт и в отчёт
     let q = Quirks {
         article_variants: vec![canon.clone()],
@@ -451,4 +462,34 @@ async fn by_region_cascade_uses_all_instances() {
         let w = p.found.unwrap() as f64 / p.selected as f64;
         assert!((p.weight.unwrap() - w).abs() < 1e-9);
     }
+}
+
+/// После блокировки первый запрос — проба, и второму окну отказывают, не
+/// спрашивая сайт. План дожидается пробы и повторяет окно, а не отвечает
+/// «sudact ограничил доступ» при исправном сайте.
+#[tokio::test]
+async fn refusal_during_the_probe_does_not_stop_the_plan() {
+    let docs = corpus(&[(2022, 450), (2023, 450), (2024, 450)]);
+    let plan = |quirks: Quirks| {
+        let h = harness(FakeUpstream::new(docs.clone(), quirks));
+        async move {
+            let out = h.sampler.start(dry(input()), token()).await.unwrap();
+            (out.plan, h.fake.search_calls())
+        }
+    };
+    let slow = Quirks {
+        search_delay: Some(std::time::Duration::from_millis(20)),
+        ..Quirks::default()
+    };
+    let (usual, calls) = plan(slow.clone()).await;
+    let (probed, probed_calls) = plan(Quirks {
+        probe_after: Some(1),
+        ..slow
+    })
+    .await;
+    assert_eq!(probed_calls, calls + 1, "повторено одно окно");
+    assert_eq!(
+        serde_json::to_value(&probed).unwrap(),
+        serde_json::to_value(&usual).unwrap()
+    );
 }

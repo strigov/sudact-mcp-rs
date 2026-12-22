@@ -13,7 +13,7 @@
 
 use std::sync::LazyLock;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 
 use super::parts::mark_parts;
@@ -49,6 +49,10 @@ static COURT_COMPOSITION: LazyLock<Regex> = LazyLock::new(|| {
         .expect("regex")
 });
 
+/// Строка о составе суда: её разбирает [`COURT_COMPOSITION`], отдельным названием она не бывает.
+static IN_COMPOSITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bв\s+составе\b").expect("regex"));
+
 static COURT_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:суд|суда|коллегия|президиум)\b").expect("regex"));
 
@@ -70,7 +74,7 @@ static FULL_TEXT_KEY: LazyLock<Regex> = LazyLock::new(|| {
 /// Ссылка на другой акт с датой: «на решение Арбитражного суда … от 05.05.2025».
 static OTHER_ACT_REF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:решени|определени|постановлени|приговор)[а-яё]*\b[^\n]{0,300}?\bот\s+[«"]?\d"#,
+        r#"(?i)\b(?:решени|определени|постановлени|приговор)[а-яё]*\b[^\n]{0,300}?\bот\s+[«“„"]?\s*\d"#,
     )
     .expect("regex")
 });
@@ -92,9 +96,90 @@ static FULL_VERB_FIRST: LazyLock<Regex> = LazyLock::new(|| {
     .expect("regex")
 });
 
+/// «Дата изготовления решения в полном объеме 18 мая 2026 г.», «Дата изготовления
+/// полного текста решения: 18.05.2026», «Дата составления мотивированного решения …».
+static FULL_DATE_OF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bдата\s+(?:изготовления|составления|принятия)\b[^.\n\d]{0,60}?(?:в\s+полном\s+объ?[её]ме|в\s+окончательной\s+форме|мотивированного|полного\s+текста)(?:[\p{Zs}\t]+(?:решени|постановлени|определени|приговор|судебн|акт)[а-яё]*){0,2}[\p{Zs}\t]*[:\-–—]?[\p{Zs}\t]*",
+    )
+    .expect("regex")
+});
+
+/// «Дата объявления резолютивной части решения: 29 апреля 2026 г.».
+static RESOLUTIVE_DATE_OF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bдата\s+(?:объявления|оглашения|принятия|вынесения|подписания|изготовления)\s+резолютивной\s+части(?:[\p{Zs}\t]+(?:решени|постановлени|определени|приговор|судебн|акт)[а-яё]*){0,2}[\p{Zs}\t]*[:\-–—]?[\p{Zs}\t]*",
+    )
+    .expect("regex")
+});
+
 /// «года», «г.» после даты — для цитаты.
 static YEAR_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\p{Zs}\t]*(?:года|год|г\.)").expect("regex"));
+
+/// «Резолютивная часть решения от 29 апреля 2026 года», «Резолютивная часть: 29.04.2026».
+static RESOLUTIVE_DATED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[\p{Zs}\t(]*резолютивная[\p{Zs}\t]+часть(?:[\p{Zs}\t]+(?:решения|постановления|определения))?[\p{Zs}\t]*(?:от[\p{Zs}\t]+)?[:\-–—]?[\p{Zs}\t]*",
+    )
+    .expect("regex")
+});
+
+/// С этих слов шапка переходит к составу суда и делу.
+static NARRATIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bв\s+составе\b|\bрассмотре(?:в|л[аи]?)\b|\bзаслуша(?:в|л[аи]?)\b|\bмиров(?:ой|ая)\s+судья\b",
+    )
+    .expect("regex")
+});
+
+/// После слов о составе и деле датой акта бывает дата заседания («рассмотрев 15 мая»,
+/// «в судебном заседании в г. Пензе 15 мая») или дата в начале строки.
+static HEARING_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:заседани[а-яё]*(?:\s+в\s+(?:г\.|гор\.|город|помещени|зал|здани)[^,;\n]{0,30})?\s*|рассмотре(?:в|л[аи]?)\s*|\n[\p{Zs}\t]*)$").expect("regex")
+});
+
+/// Строка «г. Самара 15 января 2026 года»: город перед датой. Она о заседании,
+/// только если после даты в строке ничего нет ([`LINE_END`]): «уроженца ⏎ г. Ухта
+/// 12 марта 2026 года задержанного» — рассказ о деле.
+static CITY_LINE_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\n[\p{Zs}\t]*(?i:г\.|гор\.|город)[\p{Zs}\t]*[А-ЯЁ][^\n,;]{0,30},?[\p{Zs}\t]*$")
+        .expect("regex")
+});
+
+static LINE_END: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\p{Zs}\t]*(?:года|г\.?)?[\p{Zs}\t.,]*(?:\n|$)").expect("regex")
+});
+
+/// «12 марта 1985 года рождения», «12.03.1985 г.р.».
+static BIRTH_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\p{Zs}\t]*(?:(?:года|г\.)[\p{Zs}\t]*)?(?:рожд|р\.)").expect("regex")
+});
+
+/// Начала слов перед датой события, а не акта: «родившегося 12.03.1985»,
+/// «произошедшего 03.02.2024», «ОГРН: 01.07.2021».
+const LIFE_EVENT_PREFIX: &[&str] = &[
+    "родив",
+    "рожд",
+    "произош",
+    "соверш",
+    "выдан",
+    "огрн",
+    "регистрац",
+];
+
+/// Год дела из нормализованного номера: «2-1/2025» → 2025, «А40-1/26-14-437» → 2026.
+fn case_year(number: &str) -> Option<i32> {
+    static YEAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"-\d+(?:/\d{1,3})?/(\d{4}|\d{2})(?:\D|$)").expect("regex"));
+    let y = YEAR.captures(number)?.get(1)?.as_str();
+    let n: i32 = y.parse().ok()?;
+    Some(match (y.len(), n) {
+        (2, 90..) => 1900 + n,
+        (2, _) => 2000 + n,
+        _ => n,
+    })
+}
 
 /// Слова перед датой, которые указывают на другой документ или срок («договор от …»).
 const NOT_ACT_DATE_PREFIX: &[&str] = &["от", "с", "со", "по", "до", "за"];
@@ -125,10 +210,11 @@ pub fn extract_header(text: &str) -> Header {
         date_resolutive = None;
         date_full = None;
     }
+    let (kind_pos, act_kind) = find_act_kind(head.as_str()).unzip();
     Header {
         court: find_court(head.as_str()),
-        case_number: find_case_number(head.as_str()),
-        act_kind: find_act_kind(head.as_str()),
+        case_number: find_case_number(head.as_str(), kind_pos),
+        act_kind,
         date_resolutive,
         date_full,
     }
@@ -156,31 +242,192 @@ fn quoted<T>(value: T, quote: &str) -> Quoted<T> {
     }
 }
 
+/// Начала слов, из которых суд не узнать: «Арбитражный суд в составе», «Судебная
+/// коллегия по гражданским делам в составе», «суд апелляционной инстанции».
+const GENERIC_COURT_STEMS: &[&str] = &[
+    "суд",
+    "арбитражн",
+    "федеральн",
+    "верховн",
+    "районн",
+    "городск",
+    "областн",
+    "краев",
+    "военн",
+    "гарнизонн",
+    "миров",
+    "участ",
+    "апелляционн",
+    "кассационн",
+    "надзорн",
+    "инстанц",
+    "общ",
+    "юрисдикц",
+    "коллеги",
+    "президиум",
+    "гражданск",
+    "уголовн",
+    "административн",
+    "экономическ",
+    "спор",
+    "дел",
+];
+
+/// Строка о судье, а не о суде: «Судья суда первой инстанции …».
+static JUDGE_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:судья|судьи|председательствующ|докладчик)").expect("regex")
+});
+
+static IN_THE_NAME_OF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^именем\s+российской\s+федерации\b").expect("regex"));
+
+/// Название суда без города, даты и формулы перед ним в той же строке:
+/// «г. Самара 15 мая 2026 года Кировский районный суд г. Самары».
+fn court_without_preamble(s: &str) -> &str {
+    // «<» не трогаем: в обезличенном тексте название начинается с «<адрес>».
+    let sign = |c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '-' | '–' | '—');
+    let dates = find_dates(s);
+    let s = match (dates.first(), dates.last()) {
+        (Some(first), Some(last)) => {
+            let rest = &s[last.end..];
+            let rest = &rest[YEAR_WORD.find(rest).map_or(0, |m| m.end())..];
+            if COURT_WORD.is_match(rest) {
+                let rest = rest.trim_start_matches(sign);
+                after_city(rest)
+                    .filter(|r| COURT_WORD.is_match(r) && names_a_court(r))
+                    .unwrap_or(rest)
+            } else {
+                &s[..first.start]
+            }
+        }
+        _ => s,
+    };
+    let s = s.trim_start_matches(sign);
+    let s = IN_THE_NAME_OF.find(s).map_or(s, |m| &s[m.end()..]);
+    s.trim_start_matches(sign)
+        .trim_end_matches(|c: char| sign(c) && c != '.')
+}
+
+/// Строка после города: «г. Самара Кировский районный суд …», «г. Нижний
+/// Новгород Советский районный суд …». Второе слово — часть города, если и после
+/// него стоит собственное имя суда, а не «районный суд». Номер — часть названия
+/// суда: «г. Москва 2-й Западный окружной военный суд».
+fn after_city(s: &str) -> Option<&str> {
+    let one = &s[CITY.find(s)?.end()..];
+    let two = one
+        .split_once(char::is_whitespace)
+        .map(|(_, r)| r.trim_start())
+        .filter(|r| {
+            r.starts_with(char::is_uppercase)
+                && r.split_whitespace().next().is_some_and(names_a_court)
+        });
+    let second = one.split_whitespace().next().unwrap_or_default();
+    Some(match two {
+        Some(two)
+            if second.starts_with(char::is_alphabetic)
+                && names_a_court(second)
+                && COURT_WORD.is_match(two) =>
+        {
+            two
+        }
+        _ => one,
+    })
+}
+
+static CITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:г\.|гор\.|город)[\p{Zs}\t]*[А-ЯЁ][А-Яа-яЁё-]+[\p{Zs}\t,]+").expect("regex")
+});
+
+/// Есть ли в названии слово, по которому суд узнаётся: место, номер, порядковое
+/// числительное. «Первой инстанции» — не название, «Первый кассационный суд» — название.
+fn names_a_court(name: &str) -> bool {
+    // Обезличенное место — не название: «<адрес> районный суд».
+    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| Regex::new("<[^>]*>").expect("regex"));
+    let lower = HIDDEN.replace_all(name, " ").to_lowercase();
+    let instance = lower.contains("инстанц");
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3 || w.bytes().any(|b| b.is_ascii_digit()))
+        .any(|w| {
+            !(GENERIC_COURT_STEMS.iter().any(|s| w.starts_with(s))
+                || instance && w.starts_with("перв"))
+        })
+}
+
+/// Суд из шапки: «<суд> в составе», иначе отдельная строка с названием. Общее
+/// обозначение без названия суда («Арбитражный суд в составе») значением не
+/// считается: полное название обычно стоит строкой выше, а если его нет — пусто.
 fn find_court(head: &str) -> Option<Quoted<String>> {
     for c in COURT_COMPOSITION.captures_iter(head) {
         let (Some(all), Some(court)) = (c.get(0), c.name("court")) else {
             continue;
         };
-        let name = court.as_str().trim();
-        if COURT_WORD.is_match(name) {
+        let name = court_without_preamble(court.as_str());
+        if COURT_WORD.is_match(name) && !JUDGE_LINE.is_match(name) && names_a_court(name) {
             return Some(quoted(name.to_string(), all.as_str()));
+        }
+        // «Судебная коллегия … Верховного Суда <адрес> в составе»: суд назван, но
+        // скрыт. Другая строка шапки назвала бы суд первой инстанции.
+        if COURT_WORD.is_match(name) && !JUDGE_LINE.is_match(name) && name.contains('<') {
+            return None;
         }
     }
     // Отдельная строка с названием суда: «АРБИТРАЖНЫЙ СУД СВЕРДЛОВСКОЙ ОБЛАСТИ».
     head.split('\n').map(str::trim).find_map(|line| {
         let words = line.split_whitespace().count();
         let starts_upper = line.chars().next().is_some_and(char::is_uppercase);
-        let plain = !line.contains(['.', ',', ';', ':', '«', '»', '"']);
+        // «АРБИТРАЖНЫЙ СУД Г. МОСКВЫ»: точка сокращения строку не портит.
+        let bare = line.replace(" г. ", " г ").replace(" Г. ", " Г ");
+        let plain = !bare.contains(['.', ',', ';', ':', '«', '»', '"']);
         (starts_upper
             && plain
             && (2..=20).contains(&words)
             && line.chars().count() <= QUOTE_MAX_CHARS
-            && COURT_WORD.is_match(line))
+            && COURT_WORD.is_match(line)
+            && !IN_COMPOSITION.is_match(line)
+            && !JUDGE_LINE.is_match(line)
+            && names_a_court(line))
         .then(|| quoted(line.to_string(), line))
     })
 }
 
-fn find_case_number(head: &str) -> Option<Quoted<String>> {
+/// Вид номера дела: индекс, порядковый номер и год — «2-10624/2025»,
+/// «3/1-55/2026», «А40-49326/26-14-437», «17АП-11424/2025-ГК»; номера ВС РФ —
+/// «5-КГ25-12-К2», «АКПИ25-123». Число из даты, обрывок скрытого номера
+/// («2-<данные изъяты>/2025» → «2»), УИД и номер договора сюда не подходят.
+static CASE_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[А-ЯЁ]{0,2}\d{1,3}(?:/\d{1,2})?[А-ЯЁ]{0,3}(?:-\d+){1,4}(?:/\d{1,3})?/\d{2,4}(?:\D.*)?|\d{1,3}[А-ЯЁ]{0,3}(?:-\d+){1,3}-(?:19|20)\d{2}|А\d{1,2}-[А-ЯЁ]{1,3}\d{0,2}-\d+/\d{2,4}(?:\D.*)?|\d{1,3}-[А-ЯЁ]{1,4}\d{2}-\d+(?:-[А-ЯЁ]\d+)?|[А-ЯЁ]{2,5}\d{2}-\d+)$",
+    )
+    .expect("regex")
+});
+
+/// Номер без года: «Дело № 2-1234». Годится только после слова «дело».
+static CASE_WITHOUT_YEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{1,3}[А-ЯЁ]{0,2}-\d+$").expect("regex"));
+
+/// Индексы дел апелляции и кассации общей юрисдикции: «33-46765/2025», «88А-1/2025».
+static HIGHER_COURT_INDEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:16|22|33|44|55|66|77|88)[А-ЯЁ]?-").expect("regex"));
+
+/// Слова перед «№», после которых номер — не дела.
+const NOT_CASE_PREFIX: &[&str] = &[
+    "договор",
+    "контракт",
+    "соглашени",
+    "полис",
+    "протокол",
+    "доверенност",
+    "счет",
+    "счёт",
+    "уид",
+];
+
+/// Номер дела из шапки. Номер самого акта апелляции и кассации общей юрисдикции
+/// стоит над видом акта, а номер дела первой инстанции — ниже, в пересказе: если
+/// над видом акта номер есть, решает он. У арбитража номер дела один во всех
+/// инстанциях и берётся из строки «Дело №».
+fn find_case_number(head: &str, kind_pos: Option<usize>) -> Option<Quoted<String>> {
     struct Hit<'a> {
         value: String,
         key: String,
@@ -189,8 +436,12 @@ fn find_case_number(head: &str) -> Option<Quoted<String>> {
     let hit = |m: regex::Captures<'_>| -> Option<(usize, Hit<'_>)> {
         let all = m.get(0)?;
         let value = normalize_case_number(m.name("num")?.as_str())?;
-        let key = case_number_key(&value)?;
         let quote = &head[all.start()..all.end()];
+        let after_delo = !quote.starts_with('№');
+        if !CASE_SHAPE.is_match(&value) && !(after_delo && CASE_WITHOUT_YEAR.is_match(&value)) {
+            return None;
+        }
+        let key = case_number_key(&value)?;
         Some((all.start(), Hit { value, key, quote }))
     };
     let at_line_start = |pos: usize| {
@@ -203,11 +454,63 @@ fn find_case_number(head: &str) -> Option<Quoted<String>> {
     // Ступени: «Дело №» в начале строки; любое «дело №»; «№ X», где X похож на номер дела.
     let delo: Vec<(usize, Hit<'_>)> = DELO.captures_iter(head).filter_map(hit).collect();
     let (top, rest): (Vec<_>, Vec<_>) = delo.into_iter().partition(|(pos, _)| at_line_start(*pos));
+    let of_other_document = |pos: usize| {
+        let word = head[..pos]
+            .trim_end()
+            .rsplit(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        NOT_CASE_PREFIX.iter().any(|p| word.starts_with(p))
+    };
     let numbered: Vec<(usize, Hit<'_>)> = NUMBER
         .captures_iter(head)
         .filter_map(hit)
-        .filter(|(_, h)| h.value.contains(['-', '/']))
+        .filter(|(pos, _)| !of_other_document(*pos))
         .collect();
+    let arbitral = top.iter().chain(&rest).any(|(_, h)| {
+        let mut c = h.value.chars();
+        c.next() == Some('А') && c.next().is_some_and(|c| c.is_ascii_digit())
+    });
+    if let Some(kind_pos) = kind_pos.filter(|_| !arbitral) {
+        let own: Vec<&Hit<'_>> = top
+            .iter()
+            .chain(&rest)
+            .chain(&numbered)
+            .filter(|(pos, _)| *pos < kind_pos)
+            .map(|(_, h)| h)
+            .collect();
+        if let Some(first) = own.first() {
+            let one = |hits: &[&Hit<'_>]| {
+                let h = hits.first()?;
+                hits.iter()
+                    .all(|x| x.key == h.key)
+                    .then(|| quoted(h.value.clone(), h.quote))
+            };
+            if own.iter().all(|h| h.key == first.key) {
+                return one(&own);
+            }
+            let higher: Vec<&Hit<'_>> = own
+                .iter()
+                .copied()
+                .filter(|h| HIGHER_COURT_INDEX.is_match(&h.value))
+                .collect();
+            if !higher.is_empty() {
+                return one(&higher);
+            }
+            // Своего вышестоящего номера нет: прежний порядок ступеней над видом акта.
+            let tier = [&top, &rest, &numbered]
+                .into_iter()
+                .map(|t| {
+                    t.iter()
+                        .filter(|(pos, _)| *pos < kind_pos)
+                        .map(|(_, h)| h)
+                        .collect::<Vec<_>>()
+                })
+                .find(|t| !t.is_empty())?;
+            return one(&tier);
+        }
+    }
     let tier = [top, rest, numbered].into_iter().find(|t| !t.is_empty())?;
     let first = &tier[0].1;
     tier.iter()
@@ -255,8 +558,13 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn find_act_kind(head: &str) -> Option<Quoted<String>> {
-    head.split('\n').map(str::trim).find_map(|line| {
+/// Вид акта и байтовое начало его строки.
+fn find_act_kind(head: &str) -> Option<(usize, Quoted<String>)> {
+    let mut next = 0;
+    head.split('\n').find_map(|raw| {
+        let start = next;
+        next += raw.len() + 1;
+        let line = raw.trim();
         let letters: Vec<char> = line.chars().filter(|c| c.is_alphabetic()).collect();
         if letters.len() < 5 || !letters.iter().all(|c| c.is_uppercase()) {
             return None;
@@ -266,7 +574,7 @@ fn find_act_kind(head: &str) -> Option<Quoted<String>> {
         ACT_KINDS
             .iter()
             .find(|(k, _)| k == c)
-            .map(|(_, display)| quoted(display.clone(), line))
+            .map(|(_, display)| (start, quoted(display.clone(), line)))
     })
 }
 
@@ -289,6 +597,17 @@ struct Phrase<'a> {
     end: usize,
 }
 
+/// Слово перед позицией `pos` в нижнем регистре; пробелы, двоеточие и
+/// открывающая кавычка между ними не мешают.
+fn word_before(s: &str, pos: usize) -> String {
+    s[..pos]
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '«' | '"' | '„' | '“' | ':'))
+        .rsplit(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+}
+
 /// Стоит ли перед позицией `pos` в той же строке ссылка на другой акт с датой.
 fn refers_to_other_act(s: &str, pos: usize) -> bool {
     let line_start = s[..pos].rfind('\n').map_or(0, |i| i + 1);
@@ -307,7 +626,10 @@ fn own_phrases<'a>(
         let s = region.as_str();
         for re in patterns {
             for m in re.find_iter(s) {
-                if reject(m.as_str()) || refers_to_other_act(s, m.start()) {
+                if reject(m.as_str())
+                    || PLANNED_BEFORE.is_match(&s[..m.start()])
+                    || refers_to_other_act(s, m.start())
+                {
                     continue;
                 }
                 found.push(Phrase {
@@ -337,11 +659,20 @@ fn phrase_date(phrases: &[Phrase<'_>]) -> Option<Quoted<NaiveDate>> {
         .then(|| quoted(first_date, first_quote))
 }
 
+/// Обещание, а не событие: «мотивированное решение будет изготовлено 29 мая».
+/// По этой дате срок обжалования не считается.
+static PLANNED_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bбуд(?:ет|ут)|\bподлеж[а-яё]*|\bдолжн[а-яё]*(?:\s+быть)?)\s+$")
+        .expect("regex")
+});
+static PLANNED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bбуд(?:ет|ут)\b|\bподлеж|\bдолжн").expect("regex"));
+
 fn find_date_full(head: &Region<'_>, tail: &Region<'_>) -> Option<Quoted<NaiveDate>> {
     phrase_date(&own_phrases(
         &[head, tail],
-        &[&FULL_KEY_FIRST, &FULL_VERB_FIRST],
-        |_| false,
+        &[&FULL_KEY_FIRST, &FULL_VERB_FIRST, &FULL_DATE_OF],
+        |m| PLANNED.is_match(m),
     ))
 }
 
@@ -349,17 +680,34 @@ fn find_date_resolutive(head: &Region<'_>, tail: &Region<'_>) -> Option<Quoted<N
     // «Резолютивная часть … объявлена DATE»: если такая фраза этого акта есть, дата —
     // только из неё; без даты сразу после глагола или с разными датами — пусто, а не
     // первая дата шапки (у арбитража это дата полного текста).
-    let phrases = own_phrases(&[head, tail], &[&RESOLUTIVE_ANNOUNCED], |m| {
-        FULL_TEXT_KEY.is_match(m)
-    });
+    let phrases = own_phrases(
+        &[head, tail],
+        &[&RESOLUTIVE_ANNOUNCED, &RESOLUTIVE_DATE_OF],
+        |m| FULL_TEXT_KEY.is_match(m),
+    );
     if !phrases.is_empty() {
         return phrase_date(&phrases);
     }
+    // «Резолютивная часть решения от 29 апреля 2026 года» — без глагола.
+    let dated = own_phrases(&[head], &[&RESOLUTIVE_DATED], |_| false);
+    if let Some(d) = phrase_date(&dated) {
+        return Some(d);
+    }
     // Иначе — первая дата шапки, кроме дат других документов и сроков («договор от …»),
     // дат в строке после ссылки на другой акт («на решение … от …») и дат сразу после
-    // фразы о полном тексте («мотивированное решение изготовлено …»).
+    // фразы о полном тексте («мотивированное решение изготовлено …»). После слов о
+    // составе суда и рассмотренном деле идут события дела — рождение подсудимого,
+    // ДТП, выдача ОГРН: там датой акта бывает только дата заседания.
     let s = head.as_str();
-    let full_text_dates: Vec<usize> = [&*FULL_KEY_FIRST, &*FULL_VERB_FIRST]
+    let kind = find_act_kind(s).map(|(pos, _)| pos);
+    // «Мировой судья …» бывает и строкой выше вида акта: под видом акта рассказ о
+    // деле начинается заново, а между ними — тоже рассказ («Решение принято 3 марта
+    // 2026 года» у апелляции на решение мирового судьи).
+    let story_from = |from: usize| NARRATIVE.find_at(s, from).map_or(s.len(), |m| m.start());
+    let (above, below) = (story_from(0), story_from(kind.unwrap_or(0)));
+    let in_story = |at: usize| at > below || (at > above && kind.is_some_and(|k| at < k));
+    let case_year = find_case_number(s, kind).and_then(|n| case_year(&n.value));
+    let full_text_dates: Vec<usize> = [&*FULL_KEY_FIRST, &*FULL_VERB_FIRST, &*FULL_DATE_OF]
         .iter()
         .flat_map(|re| re.find_iter(s).map(|m| m.end()))
         .collect();
@@ -367,14 +715,16 @@ fn find_date_resolutive(head: &Region<'_>, tail: &Region<'_>) -> Option<Quoted<N
         if full_text_dates.contains(&d.start) || refers_to_other_act(s, d.start) {
             return None;
         }
-        let before =
-            s[..d.start].trim_end_matches(|c: char| c.is_whitespace() || c == '«' || c == '"');
-        let word = before
-            .rsplit(|c: char| !c.is_alphabetic())
-            .next()
-            .unwrap_or("")
-            .to_lowercase();
-        if NOT_ACT_DATE_PREFIX.contains(&word.as_str()) {
+        let word = word_before(s, d.start);
+        if NOT_ACT_DATE_PREFIX.contains(&word.as_str())
+            || LIFE_EVENT_PREFIX.iter().any(|p| word.starts_with(p))
+            || BIRTH_AFTER.is_match(&s[d.end..])
+            || (in_story(d.start)
+                && !HEARING_BEFORE.is_match(&s[..d.start])
+                && !(CITY_LINE_BEFORE.is_match(&s[..d.start]) && LINE_END.is_match(&s[d.end..])))
+            // Акт не бывает старше дела.
+            || case_year.is_some_and(|y| d.date.year() < y)
+        {
             return None;
         }
         let line_start = s[..d.start].rfind('\n').map_or(0, |i| i + 1);
@@ -458,6 +808,397 @@ mod tests {
             f.quote,
             "Полный текст решения изготовлен 17 декабря 2025 года"
         );
+    }
+
+    /// Обезличенное место — не название суда; город из двух слов и запятая перед
+    /// датой названия не портят.
+    #[test]
+    fn court_next_to_a_city_date_or_mask() {
+        for (line, court) in [
+            (
+                "<адрес> районный суд <адрес> в составе председательствующего судьи ФИО1",
+                None,
+            ),
+            (
+                "15 мая 2026 года г. Нижний Новгород Советский районный суд г. Нижний Новгород в составе судьи",
+                Some("Советский районный суд г. Нижний Новгород"),
+            ),
+            (
+                "15 мая 2026 года г. Самара Кировский районный суд г. Самары в составе судьи",
+                Some("Кировский районный суд г. Самары"),
+            ),
+            (
+                "15 мая 2026 года г. Грозный Ленинский районный суд г. Грозного в составе судьи",
+                Some("Ленинский районный суд г. Грозного"),
+            ),
+            (
+                "15 мая 2026 года г. Казань Верховный Суд Республики Татарстан в составе судьи",
+                Some("Верховный Суд Республики Татарстан"),
+            ),
+            (
+                "Кировский районный суд г. Самары, 15 мая 2026 года в составе судьи",
+                Some("Кировский районный суд г. Самары"),
+            ),
+            (
+                "15 мая 2026 года г. Москва 2-й Западный окружной военный суд в составе судьи",
+                Some("2-й Западный окружной военный суд"),
+            ),
+        ] {
+            let h = extract_header(&format!("РЕШЕНИЕ\n{line}\nУСТАНОВИЛ:\nтекст"));
+            assert_eq!(h.court.map(|c| c.value).as_deref(), court, "{line}");
+        }
+        // Суд апелляции скрыт: суд первой инстанции из строки выше — не он.
+        for first in ["<адрес>", "г. Махачкалы"] {
+            let h = extract_header(&format!(
+                "Советский районный суд {first}\n\nСудья Магомедов М.М.\n\nАПЕЛЛЯЦИОННОЕ ОПРЕДЕЛЕНИЕ\n\n\
+                 Судебная коллегия по гражданским делам Верховного Суда <адрес> в составе:\n\n\
+                 УСТАНОВИЛА:\n\nтекст"
+            ));
+            assert_eq!(h.court, None, "{first}");
+        }
+    }
+
+    /// «Мировой судья» выше вида акта и город перед датой даты не прячут.
+    #[test]
+    fn date_after_the_judge_line() {
+        for t in [
+            "Дело № 5-123/2026\nМировой судья судебного участка № 1 Ленинского района г. Оренбурга Иванова И.И.\n\
+             ПОСТАНОВЛЕНИЕ\nпо делу об административном правонарушении\nг. Оренбург 15 января 2026 года\nУСТАНОВИЛ:\nтекст",
+            "Дело № 2-1/2026\nРЕШЕНИЕ\nСоветский районный суд г. Казани в составе судьи Иванова,\n\
+             г. Казань, 15 января 2026 года\nУСТАНОВИЛ:\nтекст",
+        ] {
+            let h = extract_header(t);
+            assert_eq!(
+                h.date_resolutive.map(|d| d.value),
+                Some(ymd(2026, 1, 15)),
+                "{t}"
+            );
+        }
+    }
+
+    /// Апелляция на решение мирового судьи: дата над видом акта — обжалуемого
+    /// решения, если это не строка с городом.
+    #[test]
+    fn date_of_the_magistrate_decision_is_not_ours() {
+        let rest = "АПЕЛЛЯЦИОННОЕ ОПРЕДЕЛЕНИЕ\n\n15 мая 2026 года г. Самара\n\n\
+                    Советский районный суд г. Самары в составе судьи\n\nУСТАНОВИЛ:\n\nтекст";
+        for t in [
+            format!("Мировой судья Иванова Е.В. Решение принято 3 марта 2026 года\n\nДело № 11-15/2026\n\n{rest}"),
+            format!("Мировой судья Иванова Е.В. Дело поступило 3 марта 2026 года\n\n{rest}"),
+            "Мировой судья Иванова Е.В.\n\nг. Самара 15 мая 2026 года\n\nАПЕЛЛЯЦИОННОЕ ОПРЕДЕЛЕНИЕ\n\nУСТАНОВИЛ:\n\nтекст".to_string(),
+        ] {
+            let h = extract_header(&t);
+            assert_eq!(h.date_resolutive.map(|d| d.value), Some(ymd(2026, 5, 15)), "{t}");
+        }
+    }
+
+    /// Акты из issue 16: шапки r71VZifckXQU и WX36d6crsp5f.
+    #[test]
+    fn date_of_full_text_as_a_noun() {
+        let t = "АРБИТРАЖНЫЙ СУД ГОРОДА МОСКВЫ\n\nИменем Российской Федерации\n\nРЕШЕНИЕ\n\n\
+                 Дело № А40- 49326/26-14-437\nг. Москва\n18 мая 2026 года\n\
+                 Резолютивная часть объявлена 29 апреля 2026 г.\n\n\
+                 Дата изготовления решения в полном объеме 18 мая 2026 г.\n\n\
+                 Арбитражный суд города Москвы в составе: Судьи Лихачевой О.В.\nУСТАНОВИЛ:\nтекст";
+        let h = extract_header(t);
+        assert_eq!(h.date_resolutive.unwrap().value, ymd(2026, 4, 29));
+        let f = h.date_full.unwrap();
+        assert_eq!(f.value, ymd(2026, 5, 18));
+        assert_eq!(
+            f.quote,
+            "Дата изготовления решения в полном объеме 18 мая 2026 г."
+        );
+        for (line, full) in [
+            ("Дата изготовления полного текста решения: 18.05.2026", true),
+            (
+                "Дата составления мотивированного решения — 18 мая 2026 года",
+                true,
+            ),
+            (
+                "Дата принятия решения в окончательной форме 18.05.2026",
+                true,
+            ),
+            (
+                "Дата объявления резолютивной части решения: 18.05.2026",
+                false,
+            ),
+            // Дата не сразу после фразы, договор — не этот акт.
+            (
+                "Дата изготовления полного текста договора от 18.05.2026",
+                false,
+            ),
+        ] {
+            let h = extract_header(&format!("РЕШЕНИЕ\n{line}\nУСТАНОВИЛ:\nтекст"));
+            assert_eq!(
+                h.date_full.map(|q| q.value),
+                full.then(|| ymd(2026, 5, 18)),
+                "{line}"
+            );
+        }
+        let h = extract_header(
+            "РЕШЕНИЕ\n20 мая 2026 года\nДата объявления резолютивной части решения: 18.05.2026\nУСТАНОВИЛ:",
+        );
+        assert_eq!(h.date_resolutive.unwrap().value, ymd(2026, 5, 18));
+    }
+
+    #[test]
+    fn generic_court_gives_way_to_the_name() {
+        let t = "АРБИТРАЖНЫЙ СУД ГОРОДА МОСКВЫ\n\n115225, г.Москва, ул. Большая Тульская, д. 17\n\n\
+                 РЕШЕНИЕ\n\nАрбитражный суд в составе:\n\nПредседательствующий: судья Л.С. Фролова,\nУСТАНОВИЛ:";
+        let c = extract_header(t).court.unwrap();
+        assert_eq!(c.value, "АРБИТРАЖНЫЙ СУД ГОРОДА МОСКВЫ");
+        assert_eq!(c.quote, "АРБИТРАЖНЫЙ СУД ГОРОДА МОСКВЫ");
+        for (head, court) in [
+            (
+                "САНКТ-ПЕТЕРБУРГСКИЙ ГОРОДСКОЙ СУД\nСудебная коллегия по гражданским делам в составе",
+                Some("САНКТ-ПЕТЕРБУРГСКИЙ ГОРОДСКОЙ СУД"),
+            ),
+            (
+                "АРБИТРАЖНЫЙ СУД Г. МОСКВЫ\nСуд в составе судьи",
+                Some("АРБИТРАЖНЫЙ СУД Г. МОСКВЫ"),
+            ),
+            (
+                "СУДЕБНАЯ КОЛЛЕГИЯ ПО ГРАЖДАНСКИМ ДЕЛАМ\nПЕРВЫЙ КАССАЦИОННЫЙ СУД ОБЩЕЙ ЮРИСДИКЦИИ\n",
+                Some("ПЕРВЫЙ КАССАЦИОННЫЙ СУД ОБЩЕЙ ЮРИСДИКЦИИ"),
+            ),
+            (
+                "Судебная коллегия по уголовным делам Московского городского суда в составе",
+                Some("Судебная коллегия по уголовным делам Московского городского суда"),
+            ),
+            (
+                "9 ААС\nДевятый арбитражный апелляционный суд в составе",
+                Some("Девятый арбитражный апелляционный суд"),
+            ),
+            // Названия нет: общее обозначение за суд не выдаётся.
+            ("РЕШЕНИЕ\nАрбитражный суд в составе судьи", None),
+            ("РЕШЕНИЕ\nАрбитражный суд в составе судьи Иванова", None),
+            ("Арбитражный суд апелляционной инстанции в составе", None),
+            ("Суд первой инстанции в составе", None),
+        ] {
+            let t = format!("{head}\nУСТАНОВИЛ:\nтекст");
+            assert_eq!(
+                extract_header(&t).court.map(|c| c.value).as_deref(),
+                court,
+                "{head}"
+            );
+        }
+    }
+
+    fn number(head: &str) -> Option<String> {
+        extract_header(&format!("{head}\nУСТАНОВИЛ:\nтекст"))
+            .case_number
+            .map(|n| n.value)
+    }
+
+    fn resolutive(head: &str) -> Option<NaiveDate> {
+        extract_header(&format!("{head}\nУСТАНОВИЛ:\nтекст"))
+            .date_resolutive
+            .map(|d| d.value)
+    }
+
+    /// Скрытая дата шапки не заменяется датой рождения, ДТП или ОГРН.
+    #[test]
+    fn dates_of_events_are_not_the_act_date() {
+        for head in [
+            "Дело № 1-55/2026\nПРИГОВОР\nДД.ММ.ГГГГ г. Ухта\nФИО1, 12 марта 1985 года рождения",
+            "ПОСТАНОВЛЕНИЕ\n<дата> г. Ухта\nв отношении ФИО1, родившегося 12.03.1985 в г. Ухте",
+            "ПРИГОВОР\nУхтинский городской суд в составе судьи ФИО\nФИО1, 12.03.1985 г.р., ранее судимого",
+            "РЕШЕНИЕ\n<дата>\nРайонный суд, рассмотрев иск о возмещении ущерба от ДТП, произошедшего 03.02.2024",
+            "РЕШЕНИЕ\nпо иску ООО (дата присвоения ОГРН: 01.07.2021)",
+            // Дело 2025 года не могло быть решено в 2024-м.
+            "Дело № 2-1/2025\nРЕШЕНИЕ\nКарта 5 мая 2024 года",
+        ] {
+            assert_eq!(resolutive(head), None, "{head}");
+        }
+        assert_eq!(
+            resolutive(
+                "РЕШЕНИЕ\n16 апреля 2026 года\nСуд в составе судьи рассмотрел ДТП 03.02.2026"
+            ),
+            Some(ymd(2026, 4, 16))
+        );
+    }
+
+    /// После состава суда датой акта остаётся дата заседания.
+    #[test]
+    fn hearing_date_after_the_composition() {
+        for head in [
+            "РЕШЕНИЕ\nСуд в составе судьи ФИО, рассмотрев 15 мая 2026 года дело",
+            "РЕШЕНИЕ\nСуд в составе судьи ФИО в судебном заседании в г. Пензе 15 мая 2026 года",
+            "РЕШЕНИЕ\nСуд в составе судьи ФИО\n15 мая 2026 года",
+            // Год дела — 2026, а 77 — номер участка.
+            "Дело № 05-0330/77/2026\nПОСТАНОВЛЕНИЕ\n15 мая 2026 года",
+        ] {
+            assert_eq!(resolutive(head), Some(ymd(2026, 5, 15)), "{head}");
+        }
+        // Город и дата посреди рассказа о деле.
+        assert_eq!(
+            resolutive(
+                "ПОСТАНОВЛЕНИЕ\nмировой судья рассмотрел дело в отношении ФИО, уроженца\nг. Ухта 12 марта 2026 года задержанного"
+            ),
+            None
+        );
+        // Дата исправляемого решения — не дата определения.
+        assert_eq!(
+            resolutive(
+                "ОПРЕДЕЛЕНИЕ\nоб исправлении опечатки в резолютивной части решения от “05” мая 2025 года"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn handwritten_date_forms() {
+        for date in [
+            "« 16 » апреля 2026",
+            "“16” апреля 2026",
+            "„16“ апреля 2026",
+            "«16»апреля 2026",
+            "16апреля 2026",
+            "\"16\" апреля 2026",
+        ] {
+            assert_eq!(
+                resolutive(&format!("РЕШЕНИЕ\n{date} года г. Ухта")),
+                Some(ymd(2026, 4, 16)),
+                "{date}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolutive_date_without_a_verb() {
+        assert_eq!(
+            resolutive(
+                "РЕШЕНИЕ\n18 мая 2026 года Дело № А40-1/2026\nРезолютивная часть решения от 29 апреля 2026 года"
+            ),
+            Some(ymd(2026, 4, 29))
+        );
+    }
+
+    /// Плановая дата — не дата изготовления: по ней считают срок обжалования.
+    #[test]
+    fn planned_full_text_is_not_made_yet() {
+        let base = "РЕШЕНИЕ\n25 мая 2026 года\nУСТАНОВИЛ:\nтекст\nРЕШИЛ:\nотказать.\n";
+        for planned in [
+            "Мотивированное решение будет изготовлено 29 мая 2026 года.",
+            "Решение в окончательной форме будет принято 29 мая 2026 года.",
+            "Решение будет изготовлено в полном объёме 29 мая 2026 года.",
+            "Решение должно быть изготовлено в окончательной форме 29 мая 2026 года.",
+            "Решение подлежит изготовлению в полном объёме 29 мая 2026 года.",
+        ] {
+            let h = extract_header(&format!("{base}{planned}"));
+            assert_eq!(h.date_full, None, "{planned}");
+            let h = extract_header(&format!(
+                "{base}{planned}\nМотивированное решение изготовлено 02.06.2026"
+            ));
+            assert_eq!(h.date_full.unwrap().value, ymd(2026, 6, 2), "{planned}");
+        }
+    }
+
+    #[test]
+    fn case_number_must_look_like_one() {
+        for head in [
+            "Дело №\n15 мая 2026 года\nРЕШЕНИЕ",
+            "Дело № 2-<данные изъяты>/2025\nРЕШЕНИЕ",
+            "Дело № 5-\nПОСТАНОВЛЕНИЕ",
+            "Дело №\n05RS0031-01-2025-001234-56\nРЕШЕНИЕ",
+            "УИД № 05RS0031-01-2025-001234-56\nРЕШЕНИЕ",
+            "РЕШЕНИЕ\nпо кредитному договору № 455-ДЗ/2023",
+            "РЕШЕНИЕ\nпо договору № 12-34/2023",
+        ] {
+            assert_eq!(number(head), None, "{head}");
+        }
+        for n in [
+            "А40-49326/26-14-437",
+            "05-0330/104/2026",
+            "3/1-55/2026",
+            "2-1-1234/2025",
+            "2-1234-05-422/2025",
+            "3А-1/2025",
+            "2-567/2025-1",
+            "05-0330/4/2026",
+            "5-123-2025",
+            "А41-К2-1234/05",
+            "5-КГ25-12-К2",
+            "305-ЭС25-1234",
+            "АКПИ25-123",
+            "2-1234",
+        ] {
+            assert_eq!(
+                number(&format!("Дело № {n}\nРЕШЕНИЕ")).as_deref(),
+                Some(n),
+                "{n}"
+            );
+        }
+        // «г.» и год из двух цифр — тот же номер.
+        assert_eq!(
+            number("Гр. дело № 2-1234/2025г.\nтекст, гражданское дело № 2-1234/2025").as_deref(),
+            Some("2-1234/2025")
+        );
+        assert_eq!(
+            number("Гр. дело № 2-6793/2025\nтекст, гражданское дело № 2-6793/25").as_deref(),
+            Some("2-6793/2025")
+        );
+    }
+
+    /// Апелляция и кассация общей юрисдикции: свой номер — над видом акта.
+    #[test]
+    fn higher_court_keeps_its_own_number() {
+        for (head, n) in [
+            (
+                "Судья: фио гр. дело № 33-46765/2025\nАПЕЛЛЯЦИОННОЕ ОПРЕДЕЛЕНИЕ\nгражданское дело № 2-1234/2025 по апелляционной жалобе",
+                Some("33-46765/2025"),
+            ),
+            (
+                "Судья Иванова И.И. Дело № 2-1234/2025\n№ 33-1234/2026\nАПЕЛЛЯЦИОННОЕ ОПРЕДЕЛЕНИЕ",
+                Some("33-1234/2026"),
+            ),
+            (
+                "№ 88-12345/2025, № 2-1234/2024\nОПРЕДЕЛЕНИЕ\nгражданское дело № 2-1234/2024",
+                Some("88-12345/2025"),
+            ),
+            ("№ 88-1/2025\n№ 88-2/2025\nОПРЕДЕЛЕНИЕ", None),
+        ] {
+            assert_eq!(number(head).as_deref(), n, "{head}");
+        }
+    }
+
+    #[test]
+    fn court_name_without_date_and_judge() {
+        for (head, court) in [
+            (
+                "РЕШЕНИЕ\n15 мая 2026 года Кировский районный суд г. Самары в составе судьи",
+                Some("Кировский районный суд г. Самары"),
+            ),
+            (
+                "РЕШЕНИЕ\nгор. Самара 15 мая 2026 года суд в составе судьи",
+                None,
+            ),
+            (
+                "РЕШЕНИЕ\nКировский районный суд г. Самары 15 мая 2026 года в составе судьи",
+                Some("Кировский районный суд г. Самары"),
+            ),
+            (
+                "РЕШЕНИЕ\n15 мая 2026 года г. Самара Кировский районный суд г. Самары в составе судьи",
+                Some("Кировский районный суд г. Самары"),
+            ),
+            (
+                "Именем Российской Федерации Кировский районный суд г. Самары в составе судьи",
+                Some("Кировский районный суд г. Самары"),
+            ),
+            (
+                "Судья суда первой инстанции фио\nСудебная коллегия по гражданским делам Московского городского суда\nв составе",
+                Some("Судебная коллегия по гражданским делам Московского городского суда"),
+            ),
+        ] {
+            assert_eq!(
+                extract_header(&format!("{head}\nУСТАНОВИЛ:\nтекст"))
+                    .court
+                    .map(|c| c.value)
+                    .as_deref(),
+                court,
+                "{head}"
+            );
+        }
     }
 
     #[test]

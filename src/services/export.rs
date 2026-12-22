@@ -28,13 +28,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{Clock, brief, call_timeout, with_cancel};
-use super::decision::{locator_refs, read};
+use super::decision::{case_number_instead, locator_refs, read};
 use crate::api::{
     EXPORT_MAX_ITEMS, EXPORT_MAX_JOB_ROWS, ExportDelivery, ExportFailure, ExportFile, ExportInput,
     ExportOutput, ExportText, JobRows,
 };
 use crate::domain::ids::{DocLocator, parse_doc_locator};
-use crate::domain::{DocRef, ErrorCode, Section, ToolError};
+use crate::domain::{Decision, DocRef, ErrorCode, Section, ToolError};
 use crate::export::bundle::{self, ZIP_FILE};
 use crate::export::{ActEntry, BundleSpec, ExportConfig, JobBound, JobMeta, files};
 
@@ -159,7 +159,21 @@ async fn export(
     let total = plan.targets.len() + plan.failed.len();
     let mut acts: Vec<ActEntry> = Vec::with_capacity(plan.targets.len());
     let mut failed = plan.failed;
-    for t in plan.targets {
+    // Кэш — до первого обращения к сайту: зависшая ссылка в начале списка не
+    // должна отнять время у актов, которые уже есть.
+    let mut ready = Vec::with_capacity(plan.targets.len());
+    for t in &plan.targets {
+        ready.push(from_cache(&inner, &t.refs).await);
+    }
+    for (t, ready) in plan.targets.into_iter().zip(ready) {
+        if let Some(decision) = ready {
+            acts.push(ActEntry {
+                decision,
+                part: t.part,
+                weight: t.weight,
+            });
+            continue;
+        }
         if Instant::now() >= stop_new {
             failed.push(Failed::of(&t, late(&clock, false, cache_on)));
             continue;
@@ -216,6 +230,17 @@ async fn export(
         notes,
         truncated: plan.truncated,
     })
+}
+
+/// Акт из кэша, если он там есть; сайт не спрашивается.
+async fn from_cache(inner: &Inner, refs: &[DocRef]) -> Option<Decision> {
+    let source = inner.source.as_ref()?;
+    for r in refs {
+        if let Some(d) = source.decision_cached(r).await {
+            return Some(d);
+        }
+    }
+    None
 }
 
 /// Акт не получен к сроку вызова: `started` — запрос был начат; `cache_on` —
@@ -394,7 +419,9 @@ fn item_plan(items: &[String], section: Option<Section>) -> Result<Plan, ToolErr
                 failed.push(Failed {
                     out: ExportFailure {
                         item,
-                        error: ToolError::invalid(format!("{e}.")).with_action(BAD_ITEM_ACTION),
+                        error: case_number_instead(raw).unwrap_or_else(|| {
+                            ToolError::invalid(format!("{e}.")).with_action(BAD_ITEM_ACTION)
+                        }),
                     },
                     // Ни элемента, ни сообщения разбора (в нём бывает кусок
                     // элемента): только номер в списке.

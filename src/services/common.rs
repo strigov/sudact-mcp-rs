@@ -7,6 +7,7 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use futures::future::try_join_all;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -14,14 +15,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{CompanionHint, Proceeding, Scope, SkippedSection};
 use crate::assets::Profile;
-use crate::domain::court_name::{COURT_NOT_FOUND_ACTION, CourtPick, MAX_COURT_VARIANTS};
+use crate::domain::article::not_found_action;
+use crate::domain::court_name::{
+    COURT_NOT_FOUND_ACTION, CourtPick, MAX_COURT_VARIANTS, court_fits_section,
+};
 use crate::domain::resolve::DateRange;
 use crate::domain::{
     Card, Dicts, EntityRef, ErrorCode, FilterKind, Priority, RawFilters, SearchPage, SearchPath,
     SearchRequest, Section, SiteQuery, ToolError, TotalFound, UpstreamError, resolve_filters,
 };
 use crate::parse::text::ellipsize;
-use crate::upstream::{Upstream, exact_court};
+use crate::upstream::{Upstream, article_options, exact_court};
 
 /// Предел длины фрагмента в карточках ответов (casuslegal-synergy.md, 3.3).
 pub(crate) const SNIPPET_CHARS: usize = 300;
@@ -194,9 +198,14 @@ pub(crate) fn resolve_sections(
         match resolve_filters(s, raw, dicts) {
             Ok(q) => out.push((s, q)),
             Err(e) if e.code == ErrorCode::UnknownFilterValue => {
+                // У арбитража вместо региона округ: сказать надо и о том, как спросить.
+                let how = match (&e.action, s) {
+                    (Some(a), Section::Arbitral) => format!(" {a}"),
+                    _ => String::new(),
+                };
                 plan.skipped.push(SkippedSection {
                     section: s,
-                    reason: format!("{} Раздел не опрашивался.", e.message.trim()),
+                    reason: format!("{} Раздел не опрашивался.{how}", e.message.trim()),
                     unsupported_filters: Vec::new(),
                 });
                 first_err.get_or_insert(e);
@@ -245,8 +254,7 @@ pub(crate) async fn canonical_article(
     if looks_canonical_article(article) {
         return Ok(Article::Canonical(article.trim().to_string()));
     }
-    let mut variants = upstream
-        .article_variants(section, article)
+    let mut variants = article_options(upstream.as_ref(), section, article)
         .await
         .map_err(ToolError::from)?;
     match variants.len() {
@@ -257,7 +265,7 @@ pub(crate) async fn canonical_article(
                 shown(article)
             ),
         )
-        .with_action("Уточните номер и кодекс, например «333 ГК»; в query статью не переносите.")),
+        .with_action(not_found_action(article))),
         1 => Ok(Article::Canonical(variants.remove(0))),
         _ => {
             variants.truncate(MAX_ARTICLE_VARIANTS);
@@ -279,12 +287,24 @@ pub(crate) async fn resolve_courts(
     let Some(court) = queries.iter().find_map(|(_, q)| q.court.clone()) else {
         return Ok(());
     };
-    let mut picks: Vec<(Section, CourtPick)> = Vec::with_capacity(queries.len());
-    for (s, q) in queries.iter() {
-        if q.court.is_some() {
-            picks.push((*s, exact_court(upstream, *s, &court).await?));
-        }
-    }
+    // Раздел, где такого суда быть не может, сайт не спрашивается. Единственный
+    // раздел задан явно: о нём отвечает сайт.
+    let several = queries.len() > 1;
+    let picks: Vec<(Section, CourtPick)> = try_join_all(
+        queries
+            .iter()
+            .filter(|(_, q)| q.court.is_some())
+            .map(|(s, _)| {
+                let (s, court) = (*s, court.as_str());
+                async move {
+                    if several && !court_fits_section(court, s) {
+                        return Ok((s, CourtPick::NotFound));
+                    }
+                    exact_court(upstream, s, court).await.map(|p| (s, p))
+                }
+            }),
+    )
+    .await?;
     if !picks.iter().any(|(_, p)| matches!(p, CourtPick::Found(_))) {
         let mut variants: Vec<String> = Vec::new();
         let tag = picks.len() > 1;
@@ -296,6 +316,26 @@ pub(crate) async fn resolve_courts(
                     },
                 ));
             }
+        }
+        // Раздел, где суд мог быть, отпал раньше — из-за региона: сказать надо
+        // об этом, а не о суде.
+        if variants.is_empty()
+            && !picks.iter().any(|(s, _)| court_fits_section(&court, *s))
+            && let Some(lost) = plan
+                .skipped
+                .iter()
+                .find(|x| court_fits_section(&court, x.section) && x.unsupported_filters.is_empty())
+        {
+            return Err(ToolError::new(
+                ErrorCode::UnknownFilterValue,
+                format!(
+                    "court: суд «{}» ищется в разделе {}, а он не опрашивался. {}",
+                    shown(&court),
+                    lost.section,
+                    lost.reason
+                ),
+            )
+            .with_action("Уберите area: суд уже задаёт место."));
         }
         if variants.is_empty() {
             return Err(ToolError::new(
@@ -472,6 +512,8 @@ pub(crate) struct Collected {
     pub twins: Vec<(usize, Card)>,
     /// Сколько карточек просмотрено: взятые, акты серий и отсеянные.
     pub scanned: u32,
+    /// Взятые карточки арбитража, категории которых sudact не указал.
+    pub unlabelled: u32,
     /// Категории карточек, отсеянных по виду производства, и их число.
     pub rejected: BTreeMap<String, u32>,
     pub first: Option<PageMeta>,
@@ -489,7 +531,27 @@ pub(crate) struct Collected {
     pub stopped: bool,
     /// Сколько страниц запрошено.
     pub pages_requested: u32,
+    /// Пустые страницы внутри выдачи ([`SearchPage::is_gap`]).
+    pub gaps: Vec<u32>,
 }
+
+/// Примечание о пустых страницах внутри выдачи: без него «найдено 251; показано
+/// 1» читается как ошибка, а пустая первая страница — как «ничего нет».
+pub(crate) fn gap_note(c: &Collected, resume: &str) -> Option<String> {
+    if c.gaps.is_empty() {
+        return None;
+    }
+    let pages: Vec<String> = c.gaps.iter().map(u32::to_string).collect();
+    Some(format!(
+        "раздел {}: страницы выдачи без единого акта — {}. sudact считает найденными и акты, которых не показывает: «найдено» — верхняя граница, а пустая страница — не конец выдачи.{}",
+        c.section,
+        pages.join(", "),
+        if c.next.is_some() { resume } else { "" }
+    ))
+}
+
+/// Пустых страниц выдачи, которые листание проходит сверх обычного числа страниц.
+pub(crate) const GAP_PAGES: u32 = 2;
 
 /// Параметры листания раздела.
 #[derive(Debug, Clone)]
@@ -499,8 +561,13 @@ pub(crate) struct CollectSpec {
     pub start: Pos,
     /// Сколько карточек набрать.
     pub want: usize,
+    /// Набрано столько — следующая страница не запрашивается, хотя `want` ещё
+    /// не достигнут. Равно `want`, если добирать нужно до конца.
+    pub enough: usize,
     /// Не больше стольких страниц за вызов.
     pub max_pages: u32,
+    /// Столько пустых страниц внутри выдачи в `max_pages` не входят.
+    pub gap_pages: u32,
     /// Брать только карточки этого вида производства; остальные в `want` не входят.
     pub proceeding: Option<Proceeding>,
     /// Сводить серии однотипных актов: акт того же суда с почти тем же
@@ -522,7 +589,9 @@ impl CollectSpec {
             listing,
             start,
             want,
+            enough: want,
             max_pages,
+            gap_pages: GAP_PAGES,
             proceeding: None,
             collapse: false,
         }
@@ -564,6 +633,27 @@ impl SeriesKey {
     }
 }
 
+/// Карточка арбитража без категории при отборе гражданских дел. Апелляцию и
+/// кассацию арбитража sudact чаще всего не размечает (16 карточек из 31 в
+/// замере), и строгий отбор показывал бы одни решения первой инстанции. В
+/// разделе ВС так считаются только акты с арбитражным номером. Показываются с
+/// примечанием: среди них бывают споры с органами власти.
+fn unlabelled_commercial(proceeding: Option<Proceeding>, card: &Card) -> bool {
+    let commercial = || {
+        card.case_number.as_deref().is_some_and(|n| {
+            let mut c = n.chars();
+            c.next() == Some('А') && c.next().is_some_and(|c| c.is_ascii_digit())
+        })
+    };
+    proceeding == Some(Proceeding::Civil)
+        && card.category.is_none()
+        && match card.section {
+            Section::Arbitral => true,
+            Section::Vsrf => commercial(),
+            Section::Regular | Section::Magistrate | Section::Law => false,
+        }
+}
+
 /// Категория карточки для счёта отсеянных.
 fn category_label(c: &Card) -> String {
     c.category
@@ -592,8 +682,8 @@ async fn fetch_page(
     }
 }
 
-/// Листает страницы раздела строго по порядку, пока не набрано `want`
-/// карточек, выдача не кончилась, не исчерпан предел страниц или не
+/// Листает страницы раздела строго по порядку, пока не набрано `enough`
+/// карточек (на странице — не больше `want`), выдача не кончилась, не исчерпан предел страниц или не
 /// наступил срок. Страница по ослабленному запросу останавливает листание:
 /// её карточки — не результат. Карточки, отсеянные по виду производства, и
 /// акты серий в `want` не входят: вместо них листание берёт следующие.
@@ -609,6 +699,7 @@ pub(crate) async fn collect_pages(
         cards: Vec::new(),
         twins: Vec::new(),
         scanned: 0,
+        unlabelled: 0,
         rejected: BTreeMap::new(),
         first: None,
         relaxed: false,
@@ -618,13 +709,16 @@ pub(crate) async fn collect_pages(
         timed_out: false,
         stopped: false,
         pages_requested: 0,
+        gaps: Vec::new(),
     };
     let mut pos = spec.start;
     let mut exhausted = false;
     // Признаки взятых карточек, в том же порядке, что `out.cards`.
     let mut keys: Vec<Option<SeriesKey>> = Vec::new();
     loop {
-        if out.cards.len() >= spec.want || out.pages_requested >= spec.max_pages {
+        let gaps = u32::try_from(out.gaps.len()).unwrap_or(u32::MAX);
+        let allowed = spec.max_pages.saturating_add(gaps.min(spec.gap_pages));
+        if out.cards.len() >= spec.want.min(spec.enough) || out.pages_requested >= allowed {
             break;
         }
         if pos.page > MAX_PAGE {
@@ -683,13 +777,18 @@ pub(crate) async fn collect_pages(
             exhausted = true;
             break;
         }
+        if page.is_gap() {
+            out.gaps.push(pos.page);
+        }
         let avail = page.cards.len();
         let skip = usize::try_from(pos.skip).unwrap_or(usize::MAX).min(avail);
         // Сколько карточек страницы разобрано, считая пропущенные по позиции.
         let mut used = skip;
         for card in page.cards.into_iter().skip(skip) {
+            let unlabelled = unlabelled_commercial(spec.proceeding, &card);
             if let Some(p) = spec.proceeding
-                && !p.matches(card.category.as_deref())
+                && !unlabelled
+                && !p.fits(&card)
             {
                 *out.rejected.entry(category_label(&card)).or_default() += 1;
             } else {
@@ -708,6 +807,7 @@ pub(crate) async fn collect_pages(
                     None if out.cards.len() >= spec.want => break,
                     None => {
                         keys.push(key);
+                        out.unlabelled += u32::from(unlabelled);
                         out.cards.push(card);
                     }
                 }

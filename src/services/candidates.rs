@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::Inner;
 use super::common::{
     Article, Clock, CollectSpec, Listing, PAGE_SIZE, Pos, brief, call_timeout, canonical_article,
-    clean, collect_pages, date_suspect, resolve_courts, resolve_sections, scope_sections,
+    clean, collect_pages, date_suspect, gap_note, resolve_courts, resolve_sections, scope_sections,
     strict_sections, trim_card, with_cancel,
 };
 use super::search::effective_limit;
@@ -25,6 +25,7 @@ use crate::api::{
     Candidate, EVIDENCE_RAW_SNIPPET, FindCandidatesInput, FindCandidatesOutput, QuerySectionStat,
     QueryStat, SOURCE, Scope, SectionStatus,
 };
+use crate::domain::article::part_note;
 use crate::domain::resolve::{MAX_FILTER_CHARS, parse_date_range};
 use crate::domain::{DocId, ErrorCode, RawFilters, Section, SiteQuery, ToolError};
 
@@ -127,7 +128,10 @@ async fn find(
                 .await
                 .map_err(|_| call_timeout("Автодополнение статьи", &clock))??;
         let canonical = match found {
-            Article::Canonical(c) => c,
+            Article::Canonical(c) => {
+                notes.extend(part_note(a));
+                c
+            }
             Article::Ambiguous(variants) => {
                 return Err(ToolError::new(
                     ErrorCode::UnknownFilterValue,
@@ -240,6 +244,7 @@ async fn find(
                 "{lbl}: по точному запросу не найдено; выдача sudact по ослабленному запросу не учтена."
             ));
         }
+        notes.extend(gap_note(&c, "").map(|n| format!("{lbl}: {n}")));
         if date_suspect(&c.cards, &dates) {
             notes.push(format!(
                 "{lbl}: даты в заголовках карточек выходят за окно дат — sudact мог проигнорировать фильтр дат."

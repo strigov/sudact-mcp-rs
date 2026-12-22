@@ -40,6 +40,7 @@ use crate::domain::{Dicts, DocId, Section, ToolError};
 use crate::store::Store;
 use crate::upstream::Upstream;
 
+pub(crate) use common::trim_card;
 pub use source::SudactSource;
 
 /// Настройки сценариев.
@@ -150,8 +151,20 @@ impl Services {
         input: SearchInput,
         cancel: CancellationToken,
     ) -> Result<SearchOutput, ToolError> {
+        self.search_within(input, None, cancel).await
+    }
+
+    /// `sudact_search`, ответ которого обязан уместиться в `room` символов:
+    /// карточек на раздел берётся не больше, чем поместится, и `next_cursor`
+    /// ведёт ровно к следующей.
+    pub async fn search_within(
+        &self,
+        input: SearchInput,
+        room: Option<usize>,
+        cancel: CancellationToken,
+    ) -> Result<SearchOutput, ToolError> {
         let started = std::time::Instant::now();
-        let r = search::run(&self.inner, input, cancel).await;
+        let r = search::run(&self.inner, input, room, cancel).await;
         log_call("sudact_search", started, &r);
         r
     }

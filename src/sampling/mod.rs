@@ -123,6 +123,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::*;
 use crate::domain::{Card, Dicts, ErrorCode, Header, ToolError};
+use crate::services::trim_card;
 use crate::store::jobs::{self, JobRecord, PageRecord};
 use crate::store::{Store, db_time, from_db_time};
 use crate::upstream::Upstream;
@@ -472,7 +473,7 @@ fn status_output(rec: &JobRecord, with_report: bool) -> SampleStatusOutput {
 /// резолютива, но с причиной, по которой текста нет (`text_error`): она
 /// короткая, а по ней считают строки, исключённые из кодирования.
 fn row_output(r: jobs::RowRecord, with_text: bool) -> Option<SampleRow> {
-    let card: Card = serde_json::from_str(&r.card_json).ok()?;
+    let card: Card = trim_card(serde_json::from_str(&r.card_json).ok()?);
     let (header, text_excerpt) = if with_text {
         (
             r.header_json

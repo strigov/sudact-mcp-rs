@@ -283,16 +283,88 @@ pub async fn read_act(
     })
 }
 
-/// Разбирает аргументы; без аргументов — пустой объект.
+/// Разбирает аргументы; без аргументов — пустой объект. Если строгий разбор не
+/// прошёл, запись приводится к схеме инструмента ([`fit_to_schema`]) и
+/// разбирается ещё раз: клиенты и модели присылают `null` вместо пропуска и
+/// `"10"` вместо `10`.
 pub fn parse_args<I: DeserializeOwned>(
     kind: ToolKind,
     args: Option<JsonObject>,
 ) -> Result<I, ToolError> {
-    serde_json::from_value(Value::Object(args.unwrap_or_default())).map_err(|e| {
-        ToolError::invalid(format!("Неверные аргументы {}: {e}.", kind.name())).with_action(
+    let args = args.unwrap_or_default();
+    if let Ok(i) = from_args(&args) {
+        return Ok(i);
+    }
+    from_args(&fit_to_schema(args, &kind.input_schema())).map_err(|(param, e)| {
+        let param = param.map(|p| format!("{p}: ")).unwrap_or_default();
+        ToolError::invalid(format!("Неверные аргументы {}: {param}{e}.", kind.name())).with_action(
             "Исправьте аргументы по схеме инструмента (inputSchema) и повторите вызов.",
         )
     })
+}
+
+/// Строгий разбор; при ошибке — имя параметра, если ошибка в значении.
+fn from_args<I: DeserializeOwned>(args: &JsonObject) -> Result<I, (Option<String>, String)> {
+    serde_path_to_error::deserialize(Value::Object(args.clone())).map_err(|e| {
+        let path = e.path().to_string();
+        // Имя лишнего поля уже есть в самом сообщении.
+        let named = path != "." && args.contains_key(path.split(['.', '[']).next().unwrap_or(""));
+        let e = e.into_inner().to_string();
+        let param = (named && !e.starts_with("unknown field")).then_some(path);
+        (param, e)
+    })
+}
+
+/// Приводит запись аргументов к схеме, не меняя смысла: `null` у
+/// необязательного параметра — пропуск, строка с числом, `true`/`false` или
+/// списком — само значение, целое с нулевой дробью — целое. Число вместо строки
+/// (например, номер задания) не приводится: это ошибка вызова. Незнакомые
+/// параметры остаются и дают ошибку.
+fn fit_to_schema(args: JsonObject, schema: &JsonObject) -> JsonObject {
+    let props = schema.get("properties").and_then(Value::as_object);
+    let required = |k: &str| {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|x| x.as_str() == Some(k)))
+    };
+    args.into_iter()
+        .filter_map(|(k, v)| {
+            let Some(prop) = props.and_then(|p| p.get(&k)) else {
+                return Some((k, v));
+            };
+            if v.is_null() && !required(&k) {
+                return None;
+            }
+            let v = fit_value(v, prop);
+            Some((k, v))
+        })
+        .collect()
+}
+
+fn fit_value(v: Value, prop: &Value) -> Value {
+    let ty = prop.get("type").and_then(Value::as_str).unwrap_or_default();
+    match (ty, &v) {
+        ("integer", Value::String(s)) => s.trim().parse::<i64>().map_or(v, Value::from),
+        ("integer", Value::Number(n)) => match n.as_f64() {
+            Some(x) if n.is_f64() && x.fract() == 0.0 && x.abs() < 1e15 => Value::from(x as i64),
+            _ => v,
+        },
+        ("boolean", Value::String(s)) => s.trim().parse::<bool>().map_or(v, Value::from),
+        ("array", Value::String(s)) => {
+            match serde_json::from_str::<Value>(s) {
+                Ok(list @ Value::Array(_)) => list,
+                // Одно значение вместо списка из одного.
+                _ if prop.pointer("/items/type").and_then(Value::as_str) == Some("string")
+                    && !s.trim().is_empty() =>
+                {
+                    Value::Array(vec![v])
+                }
+                _ => v,
+            }
+        }
+        _ => v,
+    }
 }
 
 /// Ошибка истечения срока диалога.
@@ -419,4 +491,73 @@ pub fn error_result(tool: &str, e: &ToolError) -> CallToolResult {
         r.meta = Some(MetaObject::from(meta));
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::{DecisionInput, FindCandidatesInput, SampleRowsInput, SearchInput};
+
+    fn parse<I: DeserializeOwned>(kind: ToolKind, v: Value) -> Result<I, ToolError> {
+        let Value::Object(o) = v else {
+            panic!("не объект")
+        };
+        parse_args(kind, Some(o))
+    }
+
+    #[test]
+    fn loose_values_are_fitted_to_the_schema() {
+        let i: SearchInput = parse(
+            ToolKind::Search,
+            json!({"query": "неустойка", "limit": "15", "area": null, "scope": null}),
+        )
+        .unwrap();
+        assert_eq!((i.limit, i.area, i.scope), (Some(15), None, None));
+        let i: SearchInput = parse(ToolKind::Search, json!({"query": "q", "limit": 10.0})).unwrap();
+        assert_eq!(i.limit, Some(10));
+        let i: DecisionInput = parse(
+            ToolKind::GetDecision,
+            json!({"url_or_id": "T13cdsfA411P", "whole_word": null, "offset": " 30000 "}),
+        )
+        .unwrap();
+        assert!(!i.whole_word);
+        assert_eq!(i.offset, Some(30000));
+        let i: DecisionInput = parse(
+            ToolKind::GetDecision,
+            json!({"url_or_id": "T13cdsfA411P", "find": "иск", "whole_word": "true"}),
+        )
+        .unwrap();
+        assert!(i.whole_word);
+        for queries in [json!("[\"а\", \"б\"]"), json!(["а", "б"])] {
+            let i: FindCandidatesInput =
+                parse(ToolKind::FindCandidates, json!({"queries": queries})).unwrap();
+            assert_eq!(i.queries, vec!["а", "б"]);
+        }
+        let i: FindCandidatesInput =
+            parse(ToolKind::FindCandidates, json!({"queries": "неустойка"})).unwrap();
+        assert_eq!(i.queries, vec!["неустойка"]);
+    }
+
+    #[test]
+    fn wrong_values_stay_errors_and_name_the_parameter() {
+        let e = parse::<SearchInput>(ToolKind::Search, json!({"limit": "десять"})).unwrap_err();
+        assert!(
+            e.message.contains("sudact_search: limit: "),
+            "{}",
+            e.message
+        );
+        let e = parse::<SampleRowsInput>(ToolKind::SampleRows, json!({"job_id": 5})).unwrap_err();
+        assert!(e.message.contains("job_id: "), "{}", e.message);
+        // Обязательный параметр со значением null — ошибка, а не пропуск.
+        let e =
+            parse::<DecisionInput>(ToolKind::GetDecision, json!({"url_or_id": null})).unwrap_err();
+        assert!(e.message.contains("url_or_id"), "{}", e.message);
+        // Незнакомый параметр не выбрасывается и при null.
+        let e =
+            parse::<SearchInput>(ToolKind::Search, json!({"query": "q", "max": null})).unwrap_err();
+        assert!(e.message.contains("unknown field `max`"), "{}", e.message);
+        assert!(!e.message.contains("max: unknown"), "{}", e.message);
+    }
 }

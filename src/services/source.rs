@@ -26,8 +26,8 @@ use moka::future::Cache;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
-    CourtPage, Decision, DocRef, EntityKind, EntityRef, PARSER_VERSION, Priority, ResponseClass,
-    SearchPage, SearchRequest, Section, UpstreamError,
+    CourtPage, Decision, DocId, DocRef, EntityKind, EntityRef, PARSER_VERSION, Priority,
+    ResponseClass, SearchPage, SearchRequest, Section, UpstreamError,
 };
 use crate::parse;
 use crate::store::{CourtSighting, Store};
@@ -42,6 +42,9 @@ const PAGE_CACHE_CAPACITY: u64 = 2_000;
 /// Предел числа ответов автодополнения в памяти.
 const AUTOCOMPLETE_CAPACITY: u64 = 2_000;
 
+/// Предел числа актов, о которых известен раздел.
+const SECTIONS_CAPACITY: u64 = 20_000;
+
 /// Пауза, о которой сообщается при капче, если выключатель не назвал срок
 /// (architecture.md, 5.5: первая блокировка — 15 минут).
 const BLOCK_FALLBACK: Duration = Duration::from_secs(15 * 60);
@@ -55,6 +58,9 @@ pub struct SudactSource {
     decisions: Arc<Flights<(Arc<Decision>, bool)>>,
     /// Страницы выдачи и списков судьи: ключ — хэш раздела и параметров.
     pages: Cache<String, SearchPage>,
+    /// Раздел акта, встреченного в выдаче: `doc_id` без раздела читается сразу
+    /// в нём, а не перебором разделов. Только в памяти, как и сама выдача.
+    sections: Cache<String, Section>,
     /// Варианты статей: ключ — раздел и нормализованный ввод.
     articles: Cache<(Section, String), Vec<String>>,
     /// Варианты фамилий судей: ключ — раздел, ввод, регион и суд.
@@ -119,6 +125,10 @@ impl SudactSource {
                 .max_capacity(PAGE_CACHE_CAPACITY)
                 .time_to_live(page_cache_ttl)
                 .build(),
+            sections: Cache::builder()
+                .max_capacity(SECTIONS_CAPACITY)
+                .time_to_live(AUTOCOMPLETE_TTL)
+                .build(),
             articles: Cache::builder()
                 .max_capacity(AUTOCOMPLETE_CAPACITY)
                 .time_to_live(AUTOCOMPLETE_TTL)
@@ -180,9 +190,24 @@ impl SudactSource {
         doc: &DocRef,
         prio: Priority,
     ) -> Result<(Decision, bool), UpstreamError> {
+        let key = doc.url();
+        if prio == Priority::Background {
+            if let Some(d) = self.decision_cached(doc).await {
+                self.sections
+                    .insert(doc.doc_id.as_str().to_string(), doc.section)
+                    .await;
+                return Ok((d, true));
+            }
+            // Такой же акт уже читается: ждать нечего, результат будет общий.
+            if !self.decisions.running(&key) {
+                self.client
+                    .yield_to_dialogue(prio, &CancellationToken::new())
+                    .await?;
+            }
+        }
         let (decision, from_cache) = self
             .decisions
-            .run(&doc.url(), &CancellationToken::new(), || async {
+            .run(&key, &CancellationToken::new(), || async {
                 if let Some(d) = self.decision_cached(doc).await {
                     return Ok((Arc::new(d), true));
                 }
@@ -191,6 +216,11 @@ impl SudactSource {
                 Ok((Arc::new(d), false))
             })
             .await?;
+        // И без постоянного кэша актов повторное чтение по `doc_id` пойдёт
+        // сразу в нужный раздел.
+        self.sections
+            .insert(doc.doc_id.as_str().to_string(), doc.section)
+            .await;
         Ok((Arc::unwrap_or_clone(decision), from_cache))
     }
 
@@ -232,8 +262,30 @@ impl SudactSource {
         Ok(html)
     }
 
-    /// Записывает суды из карточек страницы. Сбой записи только в журнал.
+    /// Фоновый запрос страницы выдачи уступает диалогу; страница из памяти —
+    /// без ожидания.
+    async fn yield_unless_cached(&self, key: &str, prio: Priority) -> Result<(), UpstreamError> {
+        if prio == Priority::Background && self.pages.get(key).await.is_none() {
+            self.client
+                .yield_to_dialogue(prio, &CancellationToken::new())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Раздел, в выдаче которого недавно встречался акт.
+    pub(super) async fn known_section(&self, id: &DocId) -> Option<Section> {
+        self.sections.get(id.as_str()).await
+    }
+
+    /// Записывает разделы актов и суды из карточек страницы. Сбой записи
+    /// судов — только в журнал.
     async fn record_cards(&self, page: &SearchPage) {
+        for c in &page.cards {
+            self.sections
+                .insert(c.doc_id.as_str().to_string(), c.section)
+                .await;
+        }
         let sightings: Vec<CourtSighting> = page
             .cards
             .iter()
@@ -331,7 +383,12 @@ impl Upstream for SudactSource {
         req: &SearchRequest,
         prio: Priority,
     ) -> Result<SearchPage, UpstreamError> {
-        cached(&self.pages, req.cache_key(), req.section, "выдача", async {
+        let key = req.cache_key();
+        // Такая же страница уже запрошена: ждать нечего, результат будет общий.
+        if !self.client.search_running(&key) {
+            self.yield_unless_cached(&key, prio).await?;
+        }
+        cached(&self.pages, key, req.section, "выдача", async {
             let page = self
                 .client
                 .search_page(req, prio, &CancellationToken::new())
@@ -426,6 +483,7 @@ impl Upstream for SudactSource {
             judge.section.as_str(),
             judge.id.as_str()
         );
+        self.yield_unless_cached(&key, prio).await?;
         cached(
             &self.pages,
             key,

@@ -115,6 +115,11 @@ impl<V: Clone> Flights<V> {
         }
     }
 
+    /// Идёт ли сейчас работа с этим ключом.
+    pub(crate) fn running(&self, key: &str) -> bool {
+        lock(&self.map).contains_key(key)
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         lock(&self.map).len()

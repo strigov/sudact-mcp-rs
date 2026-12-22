@@ -304,6 +304,7 @@ fn config(mock: &Mock) -> UpstreamConfig {
         request_timeout: ms(3000),
         connect_timeout: ms(1000),
         poll_initial: ms(10),
+        poll_step: ms(10),
         poll_max_wait: ms(1000),
         daily_cap: 1000,
         breaker_failures: 5,
@@ -620,6 +621,7 @@ async fn poll_pause_is_never_shorter_than_initial() {
     let mock = Mock::start(|_, _| Reply::json(fixture("doc_ajax_regular_status_new.json"))).await;
     let c = client(UpstreamConfig {
         poll_initial: ms(40),
+        poll_step: ms(40),
         poll_max_wait: ms(100),
         ..config(&mock)
     });
@@ -1674,6 +1676,63 @@ async fn background_waits_while_interactive_pending() {
         order,
         vec![doc_path("AAAAAA"), doc_path("CCCCCC"), doc_path("BBBBBB")]
     );
+}
+
+/// Задание, читающее акты подряд, не тратит всплеск: диалог, пришедший во время
+/// сбора, отправляет свои запросы сразу. Средняя частота при этом общая.
+#[tokio::test]
+async fn background_leaves_the_burst_to_the_dialogue() {
+    let mock = Mock::start(|_, _| Reply::html("<html></html>").delayed(ms(5))).await;
+    let c = client(UpstreamConfig {
+        rate_per_sec: 10.0,
+        burst: 5,
+        ..config(&mock)
+    });
+    let stop = CancellationToken::new();
+    let job = {
+        let (c, stop) = (c.clone(), stop.clone());
+        spawn(async move {
+            let mut done = 0;
+            let prio = Priority::Background;
+            while c.yield_to_dialogue(prio, &stop).await.is_ok()
+                && c.fetch_html(&doc(&format!("Job{done:05}")), prio, &stop)
+                    .await
+                    .is_ok()
+            {
+                done += 1;
+            }
+            done
+        })
+    };
+    tokio::time::sleep(ms(1000)).await;
+    let before = mock.count();
+    assert!((8..=12).contains(&before), "фон — 10 в секунду: {before}");
+    let started = Instant::now();
+    let asks: Vec<_> = (0..4)
+        .map(|i| {
+            let c = c.clone();
+            spawn(async move {
+                c.fetch_html(&doc(&format!("Ask{i:05}")), Priority::Interactive, &never())
+                    .await
+            })
+        })
+        .collect();
+    for a in asks {
+        a.await.unwrap().unwrap();
+    }
+    let took = started.elapsed();
+    assert!(
+        took < ms(200),
+        "без всплеска было бы 400 мс, а прошло {took:?}"
+    );
+
+    // После диалога фон ждёт, пока всплеск восстановится, и продолжает.
+    let quiet = mock.count();
+    tokio::time::sleep(ms(300)).await;
+    assert!(mock.count() <= quiet + 1, "фон уступает диалогу");
+    wait_until("фон продолжил", || mock.count() > quiet + 2).await;
+    stop.cancel();
+    assert!(job.await.unwrap() > 0);
 }
 
 #[tokio::test]

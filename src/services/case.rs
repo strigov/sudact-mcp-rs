@@ -14,8 +14,17 @@
 //!
 //! Арбитражный номер сравнивается без суффикса после года и с годом из
 //! четырёх цифр: `А40-251346/19-45-1234` и `А40-251346/2019` — одно дело.
-//! Номера общей юрисдикции так не сворачиваются: группа после косой черты у
-//! них — не обязательно год (`05-0300/15/2026`).
+//! У номеров общей юрисдикции до четырёх цифр дополняется только последняя
+//! группа (`2-6793/25` — `02-6793/2025`), хвост не отбрасывается: группа
+//! после косой черты у них — не обязательно год (`05-0300/15/2026`).
+//!
+//! Номер общей юрисдикции уникален только внутри суда: «2-413/2026» есть у
+//! десятков дел, и даже блок «документы по делу» сайт собирает из одинаковых
+//! номеров разных судов региона (research.md, 7.1з). Поэтому с `court` номер
+//! ищется фильтром сайта в этом суде и среди апелляций его региона; актами
+//! дела считаются акты этого суда и акты с тем же УИД, остальные —
+//! `other_courts`. Если среди актов заведомо разные дела
+//! ([`different_cases`]), ответ помечается `ambiguous`.
 
 use std::sync::{Arc, LazyLock};
 
@@ -27,18 +36,26 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{
-    Clock, CollectSpec, Collected, Listing, Pos, brief, clean, collect_pages, norm_name,
-    scope_sections, strict_sections, trim_card, with_cancel,
+    Clock, CollectSpec, Collected, Listing, Pos, brief, clean, collect_pages, gap_note, norm_name,
+    scope_sections, shown, strict_sections, trim_card, with_cancel,
 };
-use crate::api::{CaseAct, CompanionHint, FindCaseInput, FindCaseOutput, MatchedBy, SOURCE};
+use crate::api::{
+    CaseAct, CompanionHint, FindCaseInput, FindCaseOutput, MatchedBy, SOURCE, Scope, SkippedSection,
+};
 use crate::assets::Profile;
-use crate::domain::case_number::find_case_numbers;
+use crate::domain::case_number::{
+    case_uid, find_case_numbers, is_general_number, number_index, other_numbers,
+};
+use crate::domain::court_name::{
+    CourtPick, court_name_matches, court_region, is_first_instance, is_magistrate,
+};
 use crate::domain::dates::{first_date, parse_user_date};
 use crate::domain::{
-    Card, Decision, DocRef, Priority, RawFilters, RelatedDoc, Section, SiteQuery, ToolError,
-    UpstreamError, case_number_key, normalize_case_number,
+    Card, Decision, Dicts, DocRef, Lookup, Priority, RawFilters, RelatedDoc, Section, SiteQuery,
+    ToolError, UpstreamError, case_number_key, normalize_case_number, user_case_number,
 };
 use crate::parse::parts::head;
+use crate::upstream::source::exact_court;
 
 /// Страниц выдачи на раздел.
 const PAGES: u32 = 2;
@@ -52,7 +69,7 @@ const READ_FOR_REQUISITES: usize = 5;
 /// Сколько шапок карточек без номера дела читать за вызов.
 const READ_UNNUMBERED: usize = 3;
 
-/// Предел списка похожих номеров.
+/// Предел списка похожих номеров и списка других судов.
 const MAX_SIMILAR: usize = 20;
 
 /// Формулировка пустого ответа (casuslegal-synergy.md, 4.2).
@@ -86,6 +103,53 @@ struct Sorted {
     pending: Vec<Card>,
     /// Карточки без номера дела, шапка которых не проверена.
     unchecked: Vec<Card>,
+    /// Искомые дата и суд: по ним выбирается, что читать первым.
+    date: Option<NaiveDate>,
+    court: Option<String>,
+    /// Номер общей юрисдикции: одинаков у дел разных судов.
+    general: bool,
+    cn: String,
+}
+
+impl Sorted {
+    /// Суд назван, а номер есть в каждом суде.
+    fn one_court(&self) -> bool {
+        self.general && self.court.is_some()
+    }
+
+    /// Районный суд — апелляция на участок; для вышестоящего суда — первая
+    /// инстанция его региона.
+    fn may_be_ours(&self, card: &Card) -> bool {
+        let Some(court) = self.court.as_deref() else {
+            return false;
+        };
+        let region = court_region(court);
+        if region.is_none() || region != card_court(card).and_then(court_region) {
+            return false;
+        }
+        if is_magistrate(court) {
+            reviews(card, &self.cn)
+        } else {
+            !is_first_instance(court)
+        }
+    }
+
+    /// Место акта в очереди чтения: названный суд, неизвестный, другой.
+    /// `None` — читать незачем: дело с тем же номером в другом суде.
+    fn queue(&self, act: &CaseAct) -> Option<(u8, i64)> {
+        let rank = match self.court.as_deref().map(|c| court_check(act, c)) {
+            None | Some(Some(true)) => 0,
+            Some(None) => 1,
+            Some(Some(false)) => {
+                let first = act.card.court.as_deref().is_some_and(is_first_instance);
+                if self.general && first && !self.may_be_ours(&act.card) {
+                    return None;
+                }
+                2
+            }
+        };
+        Some((rank, days_from(self.date, &act.card)))
+    }
 }
 
 /// Арбитражный номер: код суда, номер, год из двух или четырёх цифр и
@@ -97,7 +161,8 @@ static ARBITRAL_PARTS: LazyLock<Regex> =
 /// Ключ сравнения номеров дела: ключ домена (кириллица, без пробелов и
 /// ведущих нулей); у арбитражного номера, кроме того, год из четырёх цифр и
 /// без хвоста после года. Код суда, номер и год остаются, так что разные
-/// дела не совпадают. Номера общей юрисдикции не сворачиваются.
+/// дела не совпадают. У номеров общей юрисдикции хвост не отбрасывается:
+/// «05-0300/15/2026» и «2-567/2025-1» остаются целыми.
 fn case_key(n: &str) -> Option<String> {
     let norm = normalize_case_number(n)?;
     let canon = match ARBITRAL_PARTS.captures(&norm) {
@@ -219,6 +284,18 @@ fn related_card(r: &RelatedDoc) -> Card {
     }
 }
 
+/// Акт дела до чтения текста.
+fn new_act(card: Card, matched_by: MatchedBy) -> CaseAct {
+    CaseAct {
+        uid: case_uid(&card.snippet),
+        card,
+        matched_by,
+        header: None,
+        requisite_match: None,
+        related_from: None,
+    }
+}
+
 fn same_doc(a: &Card, section: Section, id: &crate::domain::DocId) -> bool {
     a.section == section && &a.doc_id == id
 }
@@ -226,11 +303,15 @@ fn same_doc(a: &Card, section: Section, id: &crate::domain::DocId) -> bool {
 /// Учитывает прочитанный акт: шапку, номер дела в ней, другие акты дела.
 fn apply(s: &mut Sorted, i: usize, d: Decision, cn: &str) {
     let other_case = header_matches(&d, cn) == Some(false);
+    // Акты названного суда нашёл фильтр сайта; в блоке документов у таких
+    // номеров — дела других судов региона.
+    let skip_related = s.one_court();
     let Sorted {
         entries,
         similar,
         pending,
         unchecked,
+        ..
     } = s;
     let Some(e) = entries.get_mut(i) else {
         return;
@@ -256,8 +337,11 @@ fn apply(s: &mut Sorted, i: usize, d: Decision, cn: &str) {
     if card.category.is_none() {
         card.category = d.category.clone();
     }
+    if e.act.uid.is_none() {
+        e.act.uid = case_uid(head(&d.text, &d.parts));
+    }
     e.act.header = Some(d.header);
-    if other_case {
+    if other_case || skip_related {
         // Блок документов чужого дела к этому делу не относится.
         return;
     }
@@ -295,11 +379,11 @@ fn apply(s: &mut Sorted, i: usize, d: Decision, cn: &str) {
         });
         entries.push(Entry {
             act: CaseAct {
-                card: unnumbered.unwrap_or_else(|| related_card(r)),
-                matched_by: MatchedBy::Related,
-                header: None,
-                requisite_match: None,
                 related_from: Some(src_id.clone()),
+                ..new_act(
+                    unnumbered.unwrap_or_else(|| related_card(r)),
+                    MatchedBy::Related,
+                )
             },
             read: false,
             other_case: false,
@@ -352,6 +436,16 @@ fn unchecked_note(cards: &[Card]) -> String {
     )
 }
 
+/// На сколько дней дата заголовка отстоит от искомой. Без искомой даты или
+/// даты заголовка — предел: сортировка устойчивая, порядок сайта сохраняется.
+/// Для совпадения реквизитов дата заголовка не годится, только для очереди.
+fn days_from(date: Option<NaiveDate>, card: &Card) -> i64 {
+    match (date, card.title_date) {
+        (Some(d), Some(t)) => (t - d).num_days().abs(),
+        _ => i64::MAX,
+    }
+}
+
 /// Читает до `budget` ещё не прочитанных актов. Возвращает число попыток.
 async fn read_round(
     inner: &Arc<Inner>,
@@ -361,14 +455,18 @@ async fn read_round(
     clock: &Clock,
     notes: &mut Vec<String>,
 ) -> usize {
-    let targets: Vec<usize> = s
+    // Порядок выбирается в каждом круге заново: блок «документы по делу»
+    // дописывает акты в конец списка уже после первого.
+    let mut queue: Vec<((u8, i64), usize)> = s
         .entries
         .iter()
         .enumerate()
         .filter(|(_, e)| !e.read)
-        .map(|(i, _)| i)
-        .take(budget)
+        .filter_map(|(i, e)| Some((s.queue(&e.act)?, i)))
         .collect();
+    queue.sort_by_key(|(place, _)| *place);
+    queue.truncate(budget);
+    let targets: Vec<usize> = queue.into_iter().map(|(_, i)| i).collect();
     if targets.is_empty() {
         return 0;
     }
@@ -462,13 +560,7 @@ async fn read_unnumbered(
             apply(s, i, d, cn);
         } else if header_matches(&d, cn) == Some(true) {
             s.entries.push(Entry {
-                act: CaseAct {
-                    card,
-                    matched_by: MatchedBy::Header,
-                    header: None,
-                    requisite_match: None,
-                    related_from: None,
-                },
+                act: new_act(card, MatchedBy::Header),
                 read: true,
                 other_case: false,
             });
@@ -482,35 +574,25 @@ async fn read_unnumbered(
     s.unchecked.append(&mut s.pending);
 }
 
-/// Совпадение названия суда: каждое слово переданного названия — начало
-/// какого-то слова названия суда акта (окончания не учитываются).
-fn court_matches(act_court: &str, wanted: &str) -> bool {
-    let stem = |w: &str| -> String {
-        let n = w.chars().count();
-        let keep = n.saturating_sub(2).max(4).min(n);
-        w.chars().take(keep).collect()
-    };
-    let act = norm_name(act_court);
-    let act_words: Vec<&str> = act.split_whitespace().collect();
-    let wanted = norm_name(wanted);
-    let mut checked = false;
-    for word in wanted.split_whitespace() {
-        // «9 ААС» и «19 ААС», участки № 2 и № 20 — разные суды.
-        if word.bytes().all(|c| c.is_ascii_digit()) {
-            if !act_words.contains(&word) {
-                return false;
-            }
-        } else if word.chars().count() >= 2 {
-            let stem = stem(word);
-            if !act_words.iter().any(|a| a.starts_with(&stem)) {
-                return false;
-            }
-        } else {
-            continue;
-        }
-        checked = true;
+/// Тот ли суд у акта — по шапке и карточке; `None` — сравнить не с чем.
+fn court_check(act: &CaseAct, court: &str) -> Option<bool> {
+    let header = act.header.as_ref().and_then(|h| h.court.as_ref());
+    let same: Vec<Option<bool>> = [
+        header.map(|q| q.value.as_str()),
+        act.card.court_canonical.as_deref(),
+        act.card.court.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|n| court_name_matches(n, court))
+    .collect();
+    if same.contains(&Some(true)) {
+        Some(true)
+    } else if same.contains(&None) {
+        None
+    } else {
+        (!same.is_empty()).then_some(false)
     }
-    checked
 }
 
 /// Сверка с переданными судом и датой по шапке: `None` — сравнить не с чем.
@@ -526,15 +608,7 @@ fn requisite_match(act: &CaseAct, date: Option<NaiveDate>, court: Option<&str>) 
         checks.push((!dates.is_empty()).then(|| dates.contains(&date)));
     }
     if let Some(court) = court {
-        let names: Vec<&str> = [
-            header.court.as_ref().map(|q| q.value.as_str()),
-            act.card.court_canonical.as_deref(),
-            act.card.court.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        checks.push((!names.is_empty()).then(|| names.iter().any(|n| court_matches(n, court))));
+        checks.push(court_check(act, court));
     }
     if checks.contains(&Some(false)) {
         Some(false)
@@ -582,12 +656,197 @@ fn companion(profile: Profile, cn: &str) -> Option<CompanionHint> {
     })
 }
 
+fn card_court(card: &Card) -> Option<&str> {
+    card.court_canonical.as_deref().or(card.court.as_deref())
+}
+
+/// Районный суд пересматривает решение мирового судьи: апелляция или
+/// собственный номер 10-, 11-, 12- при искомом номере другого вида.
+fn reviews(card: &Card, cn: &str) -> bool {
+    if card.sudact_title.to_lowercase().starts_with("апелляц") {
+        return !card
+            .case_number
+            .as_deref()
+            .is_some_and(|n| same_case(n, cn))
+            && !find_case_numbers(&card.sudact_title)
+                .iter()
+                .any(|n| same_case(n, cn) && number_index(n) == own_index(card));
+    }
+    card.section == Section::Regular
+        && own_index(card).is_some_and(|i| {
+            matches!(i.0.as_str(), "10" | "11" | "12") && Some(i) != number_index(cn)
+        })
+}
+
+fn own_index(card: &Card) -> Option<(String, String)> {
+    card.case_number
+        .clone()
+        .or_else(|| find_case_numbers(&card.sudact_title).into_iter().next())
+        .and_then(|n| number_index(&n))
+}
+
+/// Заведомо ли это акты разных дел с одним номером.
+fn different_cases(a: &CaseAct, b: &CaseAct, cn: &str) -> bool {
+    let court = |x: &CaseAct| card_court(&x.card).map(norm_name);
+    let first =
+        |x: &CaseAct| card_court(&x.card).is_some_and(is_first_instance) && !reviews(&x.card, cn);
+    if let (Some(x), Some(y)) = (court(a), court(b))
+        && x == y
+        && first(a)
+        && first(b)
+    {
+        return false; // номер уникален внутри суда
+    }
+    if let (Some(x), Some(y)) = (&a.uid, &b.uid) {
+        return x != y;
+    }
+    let (Some(x), Some(y)) = (card_court(&a.card), card_court(&b.card)) else {
+        return false;
+    };
+    if first(a) && first(b) {
+        return norm_name(x) != norm_name(y);
+    }
+    // У судов с номером («Второй кассационный суд …») регион — место суда.
+    let wide = |c: &str| norm_name(c).contains("общей юрисдикции");
+    !wide(x)
+        && !wide(y)
+        && matches!((court_region(x), court_region(y)), (Some(p), Some(q)) if norm_name(p) != norm_name(q))
+}
+
+fn mixed_cases(acts: &[&CaseAct], cn: &str) -> bool {
+    acts.iter()
+        .enumerate()
+        .any(|(i, a)| acts[i + 1..].iter().any(|b| different_cases(a, b, cn)))
+}
+
+/// Ищет номер общей юрисдикции в названном суде и среди апелляций его региона.
+/// Общая выдача по такому номеру — десятки судов, и нужного может не быть на
+/// первых страницах. `None` — суд не удалось уточнить (причина в `notes`) или
+/// его раздел не опрашивается: поиск идёт по всем судам. Вместе с выдачей —
+/// раздел и точное название суда: с ним и сверяются акты.
+async fn search_in_court(
+    inner: &Arc<Inner>,
+    cn: &str,
+    court: &str,
+    sections: &[Section],
+    clock: Clock,
+    notes: &mut Vec<String>,
+) -> Option<(Section, String, Vec<Collected>)> {
+    let section = if is_magistrate(court) {
+        Section::Magistrate
+    } else {
+        Section::Regular
+    };
+    if !sections.contains(&section) {
+        return None;
+    }
+    let given = shown(court);
+    let pick = tokio::time::timeout_at(
+        clock.hard,
+        exact_court(inner.upstream.as_ref(), section, court),
+    )
+    .await;
+    let name = match pick {
+        Ok(Ok(CourtPick::Found(name))) => name,
+        Ok(Ok(CourtPick::NotFound)) => {
+            notes.push(format!(
+                "court: суд «{given}» не найден в автодополнении sudact; номер искался во всех судах."
+            ));
+            return None;
+        }
+        Ok(Ok(CourtPick::Ambiguous(names))) => {
+            notes.push(format!(
+                "court: «{given}» подходит к нескольким судам ({}); номер искался во всех. Передайте в court одно из этих названий.",
+                names.join("; ")
+            ));
+            return None;
+        }
+        Ok(Err(e)) => {
+            notes.push(format!(
+                "court: название суда не уточнено ({}); номер искался во всех судах.",
+                brief(&ToolError::from(e))
+            ));
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let dicts = Dicts::embedded();
+    let region = court_region(&name);
+    let area = region.and_then(|r| match dicts.lookup_area(Section::Regular, r) {
+        Lookup::Found(e) => Some(e.code),
+        Lookup::NotFound { .. } => None,
+    });
+    let numbered = SiteQuery {
+        case_number: Some(cn.to_string()),
+        ..Default::default()
+    };
+    let mut queries = vec![(
+        section,
+        SiteQuery {
+            court: Some(name.clone()),
+            ..numbered.clone()
+        },
+    )];
+    if area.is_some() && sections.contains(&Section::Regular) {
+        // Вышестоящему суду нужны и акты первой инстанции его региона.
+        let appeal = match dicts.lookup_instance(Section::Regular, "апелляция") {
+            Lookup::Found(e) if is_first_instance(&name) => Some(e.code),
+            _ => None,
+        };
+        notes.push(format!(
+            "номер искался в суде «{name}» и среди {} региона «{}»; кассацию и другие регионы покажет вызов без court.",
+            if appeal.is_some() {
+                "актов апелляции"
+            } else {
+                "актов"
+            },
+            region.unwrap_or_default()
+        ));
+        queries.push((
+            Section::Regular,
+            SiteQuery {
+                area,
+                instance: appeal,
+                ..numbered
+            },
+        ));
+    } else {
+        notes.push(format!(
+            "номер искался только в суде «{name}»; другие инстанции покажет вызов без court."
+        ));
+    }
+    Some((section, name, search_all(inner, queries, clock).await))
+}
+
+/// Первые страницы выдачи по каждому запросу, одновременно.
+async fn search_all(
+    inner: &Arc<Inner>,
+    queries: Vec<(Section, SiteQuery)>,
+    clock: Clock,
+) -> Vec<Collected> {
+    join_all(queries.into_iter().map(|(section, query)| {
+        collect_pages(
+            inner.upstream.clone(),
+            CollectSpec::plain(
+                section,
+                Listing::Search(query),
+                Pos::FIRST,
+                usize::try_from(PAGES * super::common::PAGE_SIZE).unwrap_or(20),
+                PAGES,
+            ),
+            clock,
+            false,
+        )
+    }))
+    .await
+}
+
 async fn find(
     inner: Arc<Inner>,
     input: FindCaseInput,
     clock: Clock,
 ) -> Result<FindCaseOutput, ToolError> {
-    let cn = normalize_case_number(&input.case_number).ok_or_else(|| {
+    let cn = user_case_number(&input.case_number).ok_or_else(|| {
         ToolError::invalid("case_number: в номере дела нет цифр.")
             .with_action("Передайте номер вида «А60-5533/2025» или «2-12729/2025».")
     })?;
@@ -597,39 +856,97 @@ async fn find(
             ToolError::invalid("date: не дата. Формат: ГГГГ-ММ-ДД или ДД.ММ.ГГГГ.")
         })?),
     };
-    let court = clean(&input.court);
+    let mut court = clean(&input.court);
     let requisites = date.is_some() || court.is_some();
     let raw = RawFilters {
         case_number: Some(cn.clone()),
         ..Default::default()
     };
-    let plan = strict_sections(&scope_sections(input.scope, inner.cfg.profile), &raw, false)?;
-
-    let query = SiteQuery {
-        case_number: Some(cn.clone()),
-        ..Default::default()
-    };
-    let collected: Vec<Collected> = join_all(plan.sections.iter().map(|s| {
-        collect_pages(
-            inner.upstream.clone(),
-            CollectSpec::plain(
-                *s,
-                Listing::Search(query.clone()),
-                Pos::FIRST,
-                usize::try_from(PAGES * super::common::PAGE_SIZE).unwrap_or(20),
-                PAGES,
-            ),
-            clock,
-            false,
-        )
-    }))
-    .await;
+    let arbitral = is_arbitral_number(&cn);
+    let general = is_general_number(&cn);
+    let mut candidates = scope_sections(input.scope, inner.cfg.profile);
+    let mut foreign: Vec<SkippedSection> = Vec::new();
+    if candidates.len() > 1 && (arbitral || general) {
+        // Карточка другой ветви судов актом дела не признаётся
+        // ([`match_card`]): запросы к её разделам лишние.
+        candidates.retain(|&section| {
+            let fits = match section {
+                Section::Regular | Section::Magistrate => !arbitral,
+                Section::Arbitral => !general,
+                Section::Vsrf | Section::Law => true,
+            };
+            if !fits {
+                foreign.push(SkippedSection {
+                    section,
+                    reason: format!(
+                        "номер {}: актов этого дела в разделе быть не может; не опрашивался",
+                        if arbitral {
+                            "арбитражный"
+                        } else {
+                            "общей юрисдикции"
+                        }
+                    ),
+                    unsupported_filters: Vec::new(),
+                });
+            }
+            fits
+        });
+    }
+    if input.scope.and_then(Scope::section).is_none() && !candidates.contains(&Section::Vsrf) {
+        // Без этого «не найден» читался бы и как «нет в разделе ВС».
+        foreign.push(SkippedSection {
+            section: Section::Vsrf,
+            reason: "опрашивается только явно: scope=vsrf".to_string(),
+            unsupported_filters: Vec::new(),
+        });
+    }
+    let mut plan = strict_sections(&candidates, &raw, false)?;
+    plan.skipped.extend(foreign);
 
     let mut notes: Vec<String> = Vec::new();
+    let others = other_numbers(&input.case_number, &cn);
+    if !others.is_empty() {
+        notes.push(format!(
+            "case_number: в строке несколько номеров, искался {cn}; отдельным вызовом — {}.",
+            others.join(", ")
+        ));
+    }
+    let narrowed = match court.as_deref() {
+        Some(court) if general => {
+            search_in_court(&inner, &cn, court, &plan.sections, clock, &mut notes).await
+        }
+        _ => None,
+    };
+    let collected = match narrowed {
+        Some((section, exact, collected)) => {
+            // «Тарский горсуд» по словам с карточкой не совпадёт.
+            court = Some(exact);
+            for &s in &plan.sections {
+                if s != section && !collected.iter().any(|c| c.section == s) {
+                    plan.skipped.push(SkippedSection {
+                        section: s,
+                        reason: format!("суд задан и нашёлся в разделе {section}; не опрашивался"),
+                        unsupported_filters: Vec::new(),
+                    });
+                }
+            }
+            collected
+        }
+        None => {
+            let query = SiteQuery {
+                case_number: Some(cn.clone()),
+                ..Default::default()
+            };
+            let queries = plan.sections.iter().map(|s| (*s, query.clone())).collect();
+            search_all(&inner, queries, clock).await
+        }
+    };
+
     let mut errors: Vec<(Section, ToolError)> = Vec::new();
     let mut cards: Vec<Card> = Vec::new();
     let mut truncated = false;
     for c in collected {
+        notes.extend(gap_note(&c, ""));
         if let Some(e) = c.error {
             truncated = true;
             errors.push((c.section, e));
@@ -650,17 +967,17 @@ async fn find(
         }
     }
 
-    let mut sorted = Sorted::default();
+    let mut sorted = Sorted {
+        date,
+        court: court.clone(),
+        general,
+        cn: cn.clone(),
+        ..Sorted::default()
+    };
     for card in cards {
         match match_card(&card, &cn) {
             CardMatch::Found(m) => sorted.entries.push(Entry {
-                act: CaseAct {
-                    card,
-                    matched_by: m,
-                    header: None,
-                    requisite_match: None,
-                    related_from: None,
-                },
+                act: new_act(card, m),
                 read: false,
                 other_case: false,
             }),
@@ -669,13 +986,19 @@ async fn find(
         }
     }
 
+    // Чтений за вызов немного: ближайшие к искомой дате — первыми.
+    sorted.pending.sort_by_key(|c| days_from(date, c));
+
     // Тексты первых актов: документы дела и номер в шапке; затем шапки
     // карточек без номера дела; при сверке реквизитов — шапки ещё
-    // нескольких актов.
+    // нескольких актов. Дела разных судов с одним номером не читаются: какое
+    // из них нужно, неизвестно.
+    let found: Vec<&CaseAct> = sorted.entries.iter().map(|e| &e.act).collect();
+    let undecided = general && !requisites && mixed_cases(&found, &cn);
     let mut reads = read_round(
         &inner,
         &mut sorted,
-        READ_FOR_RELATED,
+        if undecided { 0 } else { READ_FOR_RELATED },
         &cn,
         &clock,
         &mut notes,
@@ -690,7 +1013,13 @@ async fn find(
         &mut notes,
     )
     .await;
-    if requisites && reads < READ_FOR_REQUISITES {
+    // Суд акта из блока документов виден только в тексте.
+    let courtless = general
+        && sorted
+            .entries
+            .iter()
+            .any(|e| !e.read && e.act.card.court.is_none());
+    if (requisites || courtless) && reads < READ_FOR_REQUISITES {
         reads += read_round(
             &inner,
             &mut sorted,
@@ -708,6 +1037,7 @@ async fn find(
         similar: other,
         pending,
         mut unchecked,
+        ..
     } = sorted;
     // Очередь пуста после чтения шапок; на всякий случай — тоже непроверенные.
     unchecked.extend(pending);
@@ -716,8 +1046,22 @@ async fn find(
     let mut similar: Vec<Card> = unchecked;
     similar.extend(other);
     let mut acts: Vec<CaseAct> = Vec::new();
+    // Дело то же и с другим номером в шапке: совпал УИД с актом названного
+    // суда или этот номер стоит в заголовке акта самого названного суда.
+    let named = |a: &CaseAct| {
+        court
+            .as_deref()
+            .is_some_and(|c| general && court_check(a, c) == Some(true))
+    };
+    let own: Vec<String> = entries
+        .iter()
+        .filter(|e| named(&e.act) && (!e.other_case || e.act.matched_by == MatchedBy::Title))
+        .filter_map(|e| e.act.uid.clone())
+        .collect();
     for e in entries {
-        if e.other_case {
+        let ours = (named(&e.act) && e.act.matched_by == MatchedBy::Title)
+            || e.act.uid.as_ref().is_some_and(|u| own.contains(u));
+        if e.other_case && !ours {
             similar.push(e.act.card);
         } else {
             acts.push(e.act);
@@ -727,6 +1071,29 @@ async fn find(
         for a in &mut acts {
             a.requisite_match = requisite_match(a, date, court.as_deref());
         }
+    }
+    let mut other_courts: Vec<Card> = Vec::new();
+    if general && let Some(court) = court.as_deref() {
+        let here = |a: &CaseAct| court_check(a, court) == Some(true);
+        let uids: Vec<String> = acts
+            .iter()
+            .filter(|a| here(a))
+            .filter_map(|a| a.uid.clone())
+            .collect();
+        let (same, other): (Vec<_>, Vec<_>) = acts
+            .into_iter()
+            .partition(|a| here(a) || a.uid.as_ref().is_some_and(|u| uids.contains(u)));
+        acts = same;
+        other_courts = other.into_iter().map(|a| a.card).collect();
+    }
+    let ambiguous = general && mixed_cases(&acts.iter().collect::<Vec<_>>(), &cn);
+    if ambiguous {
+        notes.insert(
+            0,
+            format!(
+                "номер {cn} уникален только внутри суда: здесь акты разных дел — не объединяйте их. Акты одного дела узнаются по одинаковому УИД; в court назовите суд первой инстанции."
+            ),
+        );
     }
     // По дате: из шапки, иначе из заголовка; без даты — в конце.
     acts.sort_by_key(|a| match order_date(a) {
@@ -751,7 +1118,16 @@ async fn find(
         notes.insert(0, n);
     }
     let status = if acts.is_empty() {
-        if !truncated {
+        // Номер в sudact есть, но у других судов: «в sudact не найден» — неправда.
+        if !other_courts.is_empty() {
+            notes.insert(
+                0,
+                format!(
+                    "дела {cn} в названном суде {}не найдено; акты с этим номером есть в других судах — other_courts.",
+                    if truncated { "в просмотренной части выдачи " } else { "" }
+                ),
+            );
+        } else if !truncated {
             notes.insert(0, NOT_FOUND_NOTE.to_string());
         }
         "not_found"
@@ -771,6 +1147,14 @@ async fn find(
         ));
         similar.truncate(MAX_SIMILAR);
     }
+    if other_courts.len() > MAX_SIMILAR {
+        truncated = true;
+        notes.push(format!(
+            "Другие суды с тем же номером показаны не все — первые {MAX_SIMILAR} из {}.",
+            other_courts.len()
+        ));
+        other_courts.truncate(MAX_SIMILAR);
+    }
     Ok(FindCaseOutput {
         source: SOURCE.to_string(),
         companion_hint: companion(inner.cfg.profile, &cn),
@@ -783,6 +1167,8 @@ async fn find(
                 a
             })
             .collect(),
+        ambiguous,
+        other_courts: other_courts.into_iter().map(trim_card).collect(),
         similar_numbers: similar.into_iter().map(trim_card).collect(),
         sections_skipped: plan.skipped,
         notes,
@@ -794,31 +1180,54 @@ async fn find(
 mod tests {
     use super::*;
 
+    fn court_same(act: &str, wanted: &str) -> bool {
+        court_name_matches(act, wanted) == Some(true)
+    }
+
     #[test]
     fn court_name_matching_ignores_endings() {
-        assert!(court_matches(
+        assert!(court_same(
             "Московский районный суд (Город Санкт-Петербург)",
             "Московский районный суд Санкт-Петербурга"
         ));
-        assert!(court_matches(
+        assert!(court_same(
             "Семнадцатый арбитражный апелляционный суд (17 ААС)",
             "17 ААС"
         ));
-        assert!(!court_matches(
+        assert!(!court_same(
             "Московский районный суд (Город Санкт-Петербург)",
             "Никулинский районный суд"
         ));
     }
 
+    /// Issue 15: А40-49326/2026, суд передан сокращением.
+    #[test]
+    fn court_abbreviation_matches_full_name() {
+        let act = "Арбитражный суд города Москвы";
+        assert!(court_same(act, "АСГМ"));
+        assert!(court_same(act, "Арбитражный суд г. Москвы"));
+        assert!(!court_same("Арбитражный суд Московской области", "АСГМ"));
+        assert!(!court_same(act, "АСМО"));
+        assert!(court_same("Московский городской суд", "Мосгорсуд"));
+        assert!(court_same(
+            "Второй кассационный суд общей юрисдикции",
+            "2 КСОЮ"
+        ));
+        assert!(court_same(
+            "Девятый арбитражный апелляционный суд (9 ААС)",
+            "9ААС"
+        ));
+    }
+
     #[test]
     fn court_numbers_are_significant_even_if_one_digit() {
-        assert!(court_matches(
+        assert!(court_same(
             "Девятый арбитражный апелляционный суд (9 ААС)",
             "9 ААС"
         ));
-        assert!(!court_matches("19 ААС", "9 ААС"));
-        assert!(!court_matches("Судебный участок № 123", "участок № 12"));
-        assert!(!court_matches("Судебный участок № 20", "участок № 2"));
+        assert!(!court_same("19 ААС", "9 ААС"));
+        assert!(!court_same("Судебный участок № 123", "участок № 12"));
+        assert!(!court_same("Судебный участок № 20", "участок № 2"));
     }
 
     #[test]
@@ -857,9 +1266,13 @@ mod tests {
         assert!(!same_case("А40-251346/2019", "А41-251346/2019"));
         assert!(!same_case("А40-1/2019", "А40-1/1919"));
         assert!(!same_case("А40-1/201", "А40-1/2001"));
-        // Общая юрисдикция не сворачивается.
+        // У общей юрисдикции участок и хвост номера не отбрасываются.
         assert!(!same_case("05-0300/15/2026", "05-0300/2015/2026"));
-        assert!(!same_case("2-567/25", "2-567/2025"));
+        assert!(!same_case("05-0300/15/2026", "5-300/15"));
+        assert!(!same_case("2-567/25", "2-567/2024"));
+        // Год из двух цифр — тот же номер: в эталонной выдаче у одного акта
+        // заголовок «02-6793/2025», а в тексте «2-6793/25».
+        assert!(same_case("2-6793/25", "02-6793/2025"));
         assert!(!same_case("2-567/2025-1", "2-567/2025"));
         assert!(same_case("02-0567/2025", "2-567/2025"));
         assert!(!mentions("Дело № А40-251346/2018", "А40-251346/19"));

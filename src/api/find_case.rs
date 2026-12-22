@@ -12,7 +12,8 @@ use crate::domain::{Card, DocId, Header};
 pub struct FindCaseInput {
     /// Номер дела: `А60-5533/2025`, `2-12729/2025`. Кириллица и латиница равнозначны.
     pub case_number: String,
-    /// Суд (для сверки реквизитов).
+    /// Суд. Номера общей юрисдикции («2-413/2026») повторяются в каждом суде:
+    /// с судом поиск идёт в нём, без суда в ответе будут акты разных дел.
     #[serde(default)]
     pub court: Option<String>,
     /// Дата акта (для сверки реквизитов): `ГГГГ-ММ-ДД` или `ДД.ММ.ГГГГ`.
@@ -32,7 +33,8 @@ pub enum MatchedBy {
     Snippet,
     /// Номер совпал в шапке текста.
     Header,
-    /// Акт из блока «документы по делу» другого акта этого дела.
+    /// Акт из блока «документы по делу» на странице другого акта. У дел общей
+    /// юрисдикции сайт сводит в нём одинаковые номера разных судов региона.
     Related,
 }
 
@@ -52,6 +54,9 @@ pub struct CaseAct {
     /// Из блока документов какого акта взят (для `matched_by = related`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub related_from: Option<DocId>,
+    /// УИД из фрагмента или шапки: один у актов всех инстанций одного дела.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
 }
 
 /// Ответ `sudact_find_case`.
@@ -64,6 +69,12 @@ pub struct FindCaseOutput {
     pub status: String,
     /// Акты дела по порядку.
     pub acts: Vec<CaseAct>,
+    /// В `acts` — акты разных дел с одинаковым номером.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous: bool,
+    /// Тот же номер в других судах, если суд задан: связь с делом не установлена.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_courts: Vec<Card>,
     /// Акты с другим номером и непроверенные карточки (см. notes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub similar_numbers: Vec<Card>,

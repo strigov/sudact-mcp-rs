@@ -23,6 +23,14 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
+fn gap_fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/sudact/2026-12-22/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
 fn law_fixture(name: &str) -> String {
     let path = format!(
         "{}/tests/fixtures/sudact/2026-12-10/{name}",
@@ -61,6 +69,37 @@ fn ajax_status_new_is_pending() {
         parse::interpret_ajax(Section::Regular, 1, &body),
         AjaxOutcome::Pending
     );
+}
+
+/// «Найден 251 документ»: на первой странице один акт, вторая пуста, на третьей
+/// снова акты. Пустая страница — не «ничего не найдено» и не конец выдачи.
+#[test]
+fn empty_page_inside_the_listing_is_a_gap() {
+    let short = page(parse::interpret_ajax(
+        Section::Magistrate,
+        1,
+        &gap_fixture("doc_ajax_magistrate_short_page1.json"),
+    ));
+    assert_eq!(short.cards.len(), 1);
+    assert_eq!(short.total, Some(TotalFound::exact(251)));
+    assert!(short.has_next && !short.is_gap());
+
+    let gap = |n: u32| {
+        page(parse::interpret_ajax(
+            Section::Magistrate,
+            n,
+            &gap_fixture("doc_ajax_magistrate_gap_page2.json"),
+        ))
+    };
+    for n in [1, 2, 25] {
+        let p = gap(n);
+        assert!(p.cards.is_empty() && !p.relaxed_fallback, "{n}");
+        assert_eq!(p.total, Some(TotalFound::exact(251)), "{n}");
+        assert!(p.is_gap() && p.has_next, "{n}");
+    }
+    // Последняя страница по числу найденного и страница за пределами выдачи.
+    assert!(gap(26).is_gap() && !gap(26).has_next);
+    assert!(!gap(27).is_gap() && !gap(27).has_next);
 }
 
 #[test]

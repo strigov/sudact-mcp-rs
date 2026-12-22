@@ -47,6 +47,10 @@ pub(crate) struct PartRun {
     pub missing: Vec<u32>,
     /// Ослабленная выдача вместо выдачи по запросу.
     pub relaxed: Vec<u32>,
+    /// Получены пустыми, хотя найденное там есть: сайт считает и акты,
+    /// которых не показывает.
+    #[serde(default)]
+    pub hollow: Vec<u32>,
     /// R_h — получено карточек с сайта.
     pub retrieved: u32,
     /// n_h — отобрано.
@@ -134,6 +138,7 @@ fn part_runs(tree: &Tree) -> Vec<PartRun> {
                 failed: Vec::new(),
                 missing: Vec::new(),
                 relaxed: Vec::new(),
+                hollow: Vec::new(),
                 retrieved: 0,
                 selected: 0,
                 weights: Vec::new(),
@@ -165,6 +170,15 @@ pub(crate) async fn collect(
         random_pages(p, cfg.per_page.max(1), &mut parts, f).await
     };
     for part in &mut parts {
+        part.hollow = part
+            .pages
+            .iter()
+            .copied()
+            .filter(|&pg| {
+                f.cached(&part.key, pg)
+                    .is_some_and(|sp| sp.status == PageStatus::Empty)
+            })
+            .collect();
         annotate(part);
     }
     coll.parts = parts;
@@ -369,6 +383,10 @@ fn dup_note(dups: u32) -> String {
     }
 }
 
+/// Столько пустых страниц подряд останавливают листание части. Две-три пустые
+/// внутри выдачи бывают: на «бензопила дефект возврат» пусты 2-я и 3-я из 81.
+const MAX_EMPTY_STREAK: u32 = 5;
+
 /// Полное листание частей (режимы `random`, `stratified`, `by_region`).
 async fn listing(p: &JobParams, parts: &mut [PartRun], f: &mut Fetcher) -> Collection {
     for pt in parts.iter_mut() {
@@ -388,9 +406,9 @@ async fn listing(p: &JobParams, parts: &mut [PartRun], f: &mut Fetcher) -> Colle
                 PageStatus::Failed => continue,
                 PageStatus::Empty | PageStatus::Relaxed => {
                     empty_streak += 1;
-                    if empty_streak >= 2 {
+                    if empty_streak >= MAX_EMPTY_STREAK {
                         pt.notes.push(format!(
-                            "листание остановлено: две пустые страницы подряд ({pg})"
+                            "листание остановлено: пустых страниц подряд — {empty_streak} (по {pg}-ю)"
                         ));
                         break;
                     }
@@ -560,6 +578,12 @@ fn annotate(pt: &mut PartRun) {
         notes.push(format!(
             "страницы {} не запрошены: задание остановлено",
             list(&pt.missing)
+        ));
+    }
+    if !pt.hollow.is_empty() {
+        notes.push(format!(
+            "страницы {} сайт отдал пустыми: часть найденного он считает, но не показывает",
+            list(&pt.hollow)
         ));
     }
     if !pt.relaxed.is_empty() {

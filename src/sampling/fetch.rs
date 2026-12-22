@@ -15,10 +15,13 @@
 //!   повторить позже.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -33,6 +36,10 @@ use crate::upstream::Upstream;
 
 /// Дольше этого задание не ждёт, даже если источник просит подождать.
 const MAX_PAUSE: Duration = Duration::from_secs(10 * 60);
+
+/// Поисков разведки плана одновременно. При запросе в секунду третий почти
+/// ничего не добавляет, а двух мало, чтобы помешать соседним вызовам.
+const PLAN_PARALLEL: usize = 2;
 
 /// Итог запроса страницы.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +325,10 @@ impl Fetcher {
     }
 
     fn stop(&mut self, h: Halt) {
-        if self.halt.is_none() {
+        // Отказ сайта и суточный потолок важнее вышедшего срока: повтор вызова,
+        // который советуют при сроке, здесь только навредит.
+        let refused = matches!(h, Halt::Blocked(_) | Halt::DailyCap(_));
+        if self.halt.is_none() || (refused && matches!(self.halt, Some(Halt::Deadline))) {
             self.halt = Some(h);
         }
     }
@@ -368,31 +378,106 @@ impl Fetcher {
         }
     }
 
-    /// Один запрос страницы к источнику с учётом срока и отмены.
-    async fn call_search(
+    /// Запрос страницы к источнику с учётом срока и отмены. Не держит `self`:
+    /// разведка плана ведёт два запроса сразу.
+    fn call_search(
         &self,
         req: SearchRequest,
-    ) -> Result<Result<SearchPage, UpstreamError>, Halt> {
-        match self.hard_deadline {
-            Some(hard) => {
-                // Запрос идёт отдельной задачей: если срок истёк, ответ всё равно
-                // попадёт в кэш страниц источника и пригодится следующему вызову.
-                let up = Arc::clone(&self.upstream);
-                let prio = self.prio;
-                let mut task = tokio::spawn(async move { up.search(&req, prio).await });
-                tokio::select! {
-                    r = &mut task => Ok(r.unwrap_or_else(|_| Err(UpstreamError::Unavailable {
-                        reason: "внутренняя ошибка запроса страницы".into(),
-                        retry_after: None,
-                    }))),
-                    _ = tokio::time::sleep_until(hard) => Err(Halt::Deadline),
-                    _ = self.cancel.cancelled() => Err(Halt::Cancelled),
+    ) -> impl Future<Output = Result<Result<SearchPage, UpstreamError>, Halt>> + use<> {
+        let up = Arc::clone(&self.upstream);
+        let (prio, hard, cancel) = (self.prio, self.hard_deadline, self.cancel.clone());
+        async move {
+            match hard {
+                Some(hard) => {
+                    // Запрос идёт отдельной задачей: если срок истёк, ответ всё равно
+                    // попадёт в кэш страниц источника и пригодится следующему вызову.
+                    let mut task = tokio::spawn(async move { up.search(&req, prio).await });
+                    tokio::select! {
+                        r = &mut task => Ok(r.unwrap_or_else(|_| Err(UpstreamError::Unavailable {
+                            reason: "внутренняя ошибка запроса страницы".into(),
+                            retry_after: None,
+                        }))),
+                        _ = tokio::time::sleep_until(hard) => Err(Halt::Deadline),
+                        _ = cancel.cancelled() => Err(Halt::Cancelled),
+                    }
+                }
+                None => tokio::select! {
+                    r = up.search(&req, prio) => Ok(r),
+                    _ = cancel.cancelled() => Err(Halt::Cancelled),
+                },
+            }
+        }
+    }
+
+    /// Заранее получает первые страницы частей плана, по [`PLAN_PARALLEL`]
+    /// сразу: пока один поиск ждёт готовности выдачи, идёт другой. Частота
+    /// запросов та же, исчезает пустое ожидание. Порядок обработки не меняется —
+    /// [`Self::page`] потом берёт готовое из памяти. Для задания (страницы
+    /// пишутся в хранилище) и для отчёта без запросов ничего не делает: сбор
+    /// идёт медленно намеренно (architecture.md, 5.7).
+    pub(crate) async fn prefetch(&mut self, wanted: Vec<(String, SiteQuery)>) {
+        if self.sink.is_some() || self.hard_deadline.is_none() || self.cancel.is_cancelled() {
+            return;
+        }
+        let mut wanted = wanted
+            .into_iter()
+            .filter(|(k, _)| self.cached(k, 1).is_none())
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut running = FuturesUnordered::new();
+        // Запросы, которым отказали, пока шёл соседний: после блокировки первый
+        // запрос — проба выключателя, и второй получает отказ не от сайта.
+        let mut postponed: Vec<(String, SiteQuery, UpstreamError)> = Vec::new();
+        let mut parallel = PLAN_PARALLEL;
+        loop {
+            while running.len() < parallel && self.halt.is_none() {
+                // Источник просил подождать: новое — только после паузы, а
+                // начатое сначала завершается.
+                if self.not_before.is_some()
+                    && (!running.is_empty() || !self.wait_not_before().await)
+                {
+                    break;
+                }
+                let (key, query) = match postponed.pop() {
+                    // Повтор после удачи соседа. Мягкий срок его не отменяет:
+                    // запрос начат вовремя, а отказ сайта уже опровергнут.
+                    Some((key, query, _)) => (key, query),
+                    None => match wanted.next() {
+                        Some(next) if self.charge_ok(self.page_cost) => next,
+                        _ => break,
+                    },
+                };
+                let call = self.call_search(SearchRequest::new(self.section, query.clone(), 1));
+                running.push(async move { (key, query, call.await) });
+            }
+            let Some((key, query, result)) = running.next().await else {
+                break;
+            };
+            match result {
+                Ok(Err(
+                    e @ (UpstreamError::Blocked { .. }
+                    | UpstreamError::Unavailable {
+                        retry_after: Some(_),
+                        ..
+                    }),
+                )) if !running.is_empty() => {
+                    // Решит соседний запрос: удастся он — этот повторится, нет —
+                    // план остановит его ошибка. До тех пор запросы по одному.
+                    parallel = 1;
+                    postponed.push((key, query, e));
+                }
+                result => {
+                    if matches!(&result, Ok(Ok(_))) {
+                        parallel = PLAN_PARALLEL;
+                    }
+                    self.settle(&key, 1, 0, result).await;
                 }
             }
-            None => tokio::select! {
-                r = self.upstream.search(&req, self.prio) => Ok(r),
-                _ = self.cancel.cancelled() => Err(Halt::Cancelled),
-            },
+        }
+        // Повторить не удалось (срок, остановка): отказ сайта не теряется, иначе
+        // план выдал бы блокировку за нехватку времени.
+        for (key, _, e) in postponed {
+            self.settle(&key, 1, 0, Ok(Err(e))).await;
         }
     }
 
@@ -417,7 +502,19 @@ impl Fetcher {
             return None;
         }
         let req = SearchRequest::new(self.section, query.clone(), page);
-        let result = match self.call_search(req).await {
+        let result = self.call_search(req).await;
+        self.settle(key, page, prev_attempts, result).await
+    }
+
+    /// Учитывает ответ источника: расход, остановки, запись страницы.
+    async fn settle(
+        &mut self,
+        key: &str,
+        page: u32,
+        prev_attempts: u32,
+        result: Result<Result<SearchPage, UpstreamError>, Halt>,
+    ) -> Option<StoredPage> {
+        let result = match result {
             Ok(r) => r,
             Err(h) => {
                 self.stop(h);
@@ -599,8 +696,134 @@ pub(crate) fn minutes_for(requests: u32, rate: f64) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use super::*;
-    use crate::domain::DocId;
+    use crate::domain::{CourtPage, DocId, EntityRef};
+
+    /// Ответы по словам запроса, по очереди: через сколько миллисекунд и какой.
+    struct Scripted(Mutex<HashMap<&'static str, VecDeque<(u64, Answer)>>>);
+
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Ok,
+        Blocked,
+    }
+
+    #[async_trait::async_trait]
+    impl Upstream for Scripted {
+        async fn search(
+            &self,
+            req: &SearchRequest,
+            _: Priority,
+        ) -> Result<SearchPage, UpstreamError> {
+            let word = req.query.text.clone().unwrap_or_default();
+            let next = self
+                .0
+                .lock()
+                .unwrap()
+                .get_mut(word.as_str())
+                .and_then(VecDeque::pop_front);
+            let (delay, answer) = next.expect("лишний запрос");
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            match answer {
+                Answer::Ok => Ok(SearchPage {
+                    section: req.section,
+                    page: 1,
+                    total: Some(TotalFound::ZERO),
+                    cards: Vec::new(),
+                    has_next: false,
+                    path: crate::domain::SearchPath::Ajax,
+                    relaxed_fallback: false,
+                }),
+                Answer::Blocked => Err(UpstreamError::Blocked {
+                    retry_after: Duration::from_secs(900),
+                }),
+            }
+        }
+        async fn decision(&self, _: &DocRef, _: Priority) -> Result<Decision, UpstreamError> {
+            unreachable!()
+        }
+        async fn article_variants(
+            &self,
+            _: Section,
+            _: &str,
+        ) -> Result<Vec<String>, UpstreamError> {
+            unreachable!()
+        }
+        async fn judge_variants(
+            &self,
+            _: Section,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Vec<String>, UpstreamError> {
+            unreachable!()
+        }
+        async fn judge_page(
+            &self,
+            _: &EntityRef,
+            _: u32,
+            _: Priority,
+        ) -> Result<SearchPage, UpstreamError> {
+            unreachable!()
+        }
+        async fn court_page(&self, _: &EntityRef, _: Priority) -> Result<CourtPage, UpstreamError> {
+            unreachable!()
+        }
+    }
+
+    /// Разведка двух частей: «а» получает отказ, пока идёт «б».
+    async fn two_parts(a: &[(u64, Answer)], b: (u64, Answer)) -> Fetcher {
+        let script = HashMap::from([
+            ("а", a.iter().copied().collect()),
+            ("б", VecDeque::from([b])),
+        ]);
+        let ms = Duration::from_millis;
+        let mut f = Fetcher::for_plan(
+            Arc::new(Scripted(Mutex::new(script))),
+            Section::Regular,
+            2,
+            ms(150),
+            ms(600),
+            CancellationToken::new(),
+        );
+        let part = |word: &str| {
+            let query = SiteQuery {
+                text: Some(word.to_string()),
+                ..Default::default()
+            };
+            (word.to_string(), query)
+        };
+        f.prefetch(vec![part("а"), part("б")]).await;
+        f
+    }
+
+    /// Отказ сайта, отложенный до ответа соседа, не теряется: ни когда сосед
+    /// удался уже после мягкого срока, ни когда он завис. «Не хватило времени»
+    /// вместо блокировки звало бы повторить вызов.
+    #[tokio::test]
+    async fn postponed_block_is_not_lost() {
+        use Answer::{Blocked, Ok};
+        for (a, b) in [
+            (&[(20, Blocked), (0, Blocked)][..], (250, Ok)),
+            (&[(20, Blocked)][..], (5_000, Ok)),
+        ] {
+            let f = two_parts(a, b).await;
+            assert!(matches!(f.halt, Some(Halt::Blocked(_))), "{:?}", f.halt);
+        }
+    }
+
+    /// Отказ был не от сайта (шла проба выключателя): после удачи соседа часть
+    /// повторяется, хотя мягкий срок уже вышел.
+    #[tokio::test]
+    async fn postponed_part_is_retried_after_the_soft_deadline() {
+        use Answer::{Blocked, Ok};
+        let f = two_parts(&[(20, Blocked), (0, Ok)], (250, Ok)).await;
+        assert!(f.halt.is_none(), "{:?}", f.halt);
+        assert!(f.cached("а", 1).is_some() && f.cached("б", 1).is_some());
+    }
 
     #[test]
     fn card_rec_keeps_title_date() {

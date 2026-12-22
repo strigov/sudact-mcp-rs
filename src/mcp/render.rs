@@ -34,7 +34,7 @@ use serde_json::Value;
 use super::acts;
 use crate::api::*;
 use crate::domain::{
-    Card, Header, LawNav, PageLinks, Quoted, Section, ToolError, case_numbers_match,
+    Card, Header, LawNav, PageLinks, Quoted, Section, ToolError, case_numbers_match, related_title,
 };
 use crate::parse::parts::GAP;
 
@@ -278,21 +278,55 @@ pub fn short_title(title: &str, case_number: Option<&str>) -> String {
     }
 }
 
+/// Что показывать в карточке.
+#[derive(Clone, Copy)]
+struct CardLook {
+    /// Называть раздел.
+    section: bool,
+    /// Заголовок без цепочки номеров ([`short_title`]).
+    short: bool,
+    /// Показывать фрагмент.
+    snippet: bool,
+}
+
+impl CardLook {
+    /// Выдача одного раздела.
+    const LISTED: CardLook = CardLook {
+        section: false,
+        short: true,
+        snippet: true,
+    };
+    /// Кандидаты из разных разделов.
+    const MIXED: CardLook = CardLook {
+        section: true,
+        ..CardLook::LISTED
+    };
+    /// Акт дела: заголовок целиком — по нему видно, почему акт привязан.
+    const CASE: CardLook = CardLook {
+        short: false,
+        ..CardLook::MIXED
+    };
+    /// Строка выборки: кодировать её по фрагменту нельзя, нужен текст.
+    const ROW: CardLook = CardLook {
+        snippet: false,
+        ..CardLook::LISTED
+    };
+}
+
 /// Карточка выдачи: метка, заголовок сайта, суд, категория или суть спора,
-/// номер дела, ссылка, фрагмент. `short` — заголовок без цепочки номеров
-/// ([`short_title`]). У законодательства — место в акте и только ссылка:
+/// номер дела, ссылка, фрагмент — по `look`. У законодательства — место в акте и только ссылка:
 /// `doc_id` — путь из неё.
-fn push_card(o: &mut String, mark: &str, c: &Card, show_section: bool, short: bool) {
+fn push_card(o: &mut String, mark: &str, c: &Card, look: CardLook) {
     let title = if c.sudact_title.trim().is_empty() {
         "(без заголовка)".to_string()
-    } else if short {
+    } else if look.short {
         short_title(&c.sudact_title, c.case_number.as_deref())
     } else {
         one_line(&c.sudact_title)
     };
     ln!(o, "{mark} {title}");
     let mut facts: Vec<String> = Vec::new();
-    if show_section {
+    if look.section {
         facts.push(format!("раздел: {}", c.section.as_str()));
     }
     match (&c.court_canonical, &c.court) {
@@ -324,7 +358,7 @@ fn push_card(o: &mut String, mark: &str, c: &Card, show_section: bool, short: bo
     } else {
         ln!(o, "   {} (doc_id: {})", c.url, c.doc_id);
     }
-    if !c.snippet.trim().is_empty() {
+    if look.snippet && !c.snippet.trim().is_empty() {
         ln!(o, "   Фрагмент: «{}»", one_line(&c.snippet));
     }
 }
@@ -383,6 +417,36 @@ fn push_header(o: &mut String, h: &Header, indent: &str) {
     }
 }
 
+/// Реквизиты одной строкой, без цитат: для поиска по тексту и продолжения,
+/// где шапка уже показана или не нужна.
+fn push_header_line(o: &mut String, h: &Header) {
+    let facts: Vec<String> = [
+        h.court.as_ref().map(|q| one_line(&q.value)),
+        h.case_number
+            .as_ref()
+            .map(|q| format!("дело № {}", q.value)),
+        h.act_kind.as_ref().map(|q| one_line(&q.value)),
+        h.date_resolutive
+            .as_ref()
+            .map(|q| format!("резолютивная часть объявлена {}", q.value)),
+        h.date_full
+            .as_ref()
+            .map(|q| format!("изготовлено в полном объёме {}", q.value)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let facts = if facts.is_empty() {
+        "не извлечены".to_string()
+    } else {
+        facts.join("; ")
+    };
+    ln!(o, "Реквизиты из шапки: {facts} (цитаты — view = head).");
+}
+
+/// Участников одной роли в ответе; остальные — числом.
+const PARTICIPANTS_SHOWN: usize = 5;
+
 fn push_links(o: &mut String, links: &PageLinks) {
     if links.court.is_none() && links.judges.is_empty() && links.participants.is_empty() {
         return;
@@ -395,8 +459,24 @@ fn push_links(o: &mut String, links: &PageLinks) {
     for j in &links.judges {
         ln!(o, "- судья: {} — {}", one_line(&j.name), j.url);
     }
+    let mut per_role: Vec<(&str, usize)> = Vec::new();
     for (role, p) in &links.participants {
-        ln!(o, "- {}: {} — {}", one_line(role), one_line(&p.name), p.url);
+        let i = match per_role.iter().position(|(r, _)| *r == role.as_str()) {
+            Some(i) => i,
+            None => {
+                per_role.push((role, 0));
+                per_role.len() - 1
+            }
+        };
+        per_role[i].1 += 1;
+        if per_role[i].1 <= PARTICIPANTS_SHOWN {
+            ln!(o, "- {}: {} — {}", one_line(role), one_line(&p.name), p.url);
+        }
+    }
+    for (role, n) in per_role {
+        if n > PARTICIPANTS_SHOWN {
+            ln!(o, "- {}: и ещё {}", one_line(role), n - PARTICIPANTS_SHOWN);
+        }
     }
 }
 
@@ -432,8 +512,9 @@ fn push_error_tail(o: &mut String, indent: &str, e: &ToolError) {
 
 // ---------------------------------------------------------------- sudact_search
 
-/// Акты серии под показанной карточкой: номер дела и `doc_id` каждого.
-fn push_twins(o: &mut String, twins: &[Twin]) {
+/// Акты серии под показанной карточкой: номер дела и `doc_id` каждого. Раздел
+/// назван один на строку: без него `doc_id` пришлось бы искать перебором.
+fn push_twins(o: &mut String, section: Section, twins: &[Twin]) {
     if twins.is_empty() {
         return;
     }
@@ -446,7 +527,7 @@ fn push_twins(o: &mut String, twins: &[Twin]) {
         .collect();
     ln!(
         o,
-        "   Ещё {} того же суда с почти тем же фрагментом: {}",
+        "   Ещё {} того же суда с почти тем же фрагментом (section={section}): {}",
         acts_word_count(twins.len()),
         items.join("; ")
     );
@@ -475,6 +556,9 @@ fn push_section(o: &mut String, s: &SectionResult, proceeding: Option<Proceeding
                 "найдено {found}{scanned}; среди просмотренных нет дел этого вида ({})",
                 p.as_str()
             ),
+            _ if s.total_found.is_some_and(|n| n > 0) => {
+                format!("найдено {found}, но просмотренные страницы сайт отдал пустыми")
+            }
             _ => "в sudact не найдено".to_string(),
         },
         SectionStatus::Error => match &s.error {
@@ -513,7 +597,7 @@ fn push_section(o: &mut String, s: &SectionResult, proceeding: Option<Proceeding
                 "По точному запросу не найдено. Ниже не результат, а первые акты, которые sudact предлагает по ослабленному запросу (какие условия он снял, сайт не сообщает):"
             );
             for c in &s.relaxed_preview {
-                push_card(o, "~", c, false, true);
+                push_card(o, "~", c, CardLook::LISTED);
             }
         }
     }
@@ -524,9 +608,9 @@ fn push_section(o: &mut String, s: &SectionResult, proceeding: Option<Proceeding
         );
     }
     for (i, c) in s.results.iter().enumerate() {
-        push_card(o, &format!("{}.", i + 1), c, false, true);
+        push_card(o, &format!("{}.", i + 1), c, CardLook::LISTED);
         if let Some(series) = s.series.iter().find(|x| x.doc_id == c.doc_id) {
-            push_twins(o, &series.twins);
+            push_twins(o, s.section, &series.twins);
         }
     }
 }
@@ -649,6 +733,12 @@ impl Render for FindCandidatesOutput {
                                     fmt_total(s.total_found, s.total_is_lower_bound)
                                 )
                             }
+                            SectionStatus::Empty if s.total_found.is_some_and(|n| n > 0) => {
+                                format!(
+                                    "найдено {}, просмотренные страницы пусты",
+                                    fmt_total(s.total_found, s.total_is_lower_bound)
+                                )
+                            }
                             SectionStatus::Empty => "в sudact не найдено".into(),
                             SectionStatus::Error => match &s.error {
                                 Some(e) => format!("ошибка {}", e.code.as_str()),
@@ -691,7 +781,7 @@ impl Render for FindCandidatesOutput {
         if !self.candidates.is_empty() {
             ln!(o);
             for (i, c) in self.candidates.iter().enumerate() {
-                push_card(&mut o, &format!("{}.", i + 1), &c.card, true, false);
+                push_card(&mut o, &format!("{}.", i + 1), &c.card, CardLook::MIXED);
                 let m: Vec<String> = c.matched_queries.iter().map(|q| q.to_string()).collect();
                 ln!(
                     o,
@@ -814,6 +904,18 @@ fn push_law_toc(o: &mut String, nav: &LawNav) {
     }
 }
 
+/// Сколько актов блока «документы по делу» остаётся в ответе, где не хватает
+/// места на текст.
+const RELATED_KEPT: usize = 20;
+
+impl DecisionOutput {
+    /// Поиск по тексту или окно не с начала: акт уже открывали, и цитаты
+    /// реквизитов со ссылками на страницы только повторили бы прежний ответ.
+    fn reads_on(&self) -> bool {
+        self.text.is_none() || self.offset > 0
+    }
+}
+
 impl Render for DecisionOutput {
     fn render(&self) -> String {
         let mut o = String::new();
@@ -855,7 +957,11 @@ impl Render for DecisionOutput {
         // У закона реквизитов шапки нет: пустой перечень не выводится.
         if !law {
             ln!(o);
-            push_header(&mut o, &self.header, "");
+            if self.reads_on() {
+                push_header_line(&mut o, &self.header);
+            } else {
+                push_header(&mut o, &self.header, "");
+            }
         }
 
         // Пустой текст узла законодательства (только оглавление) — без блока текста.
@@ -919,7 +1025,12 @@ impl Render for DecisionOutput {
         }
         if !self.related.is_empty() {
             ln!(o);
-            ln!(o, "Другие акты этого дела ({}):", self.related.len());
+            ln!(
+                o,
+                "{} ({}):",
+                related_title(self.section),
+                self.related.len()
+            );
             for r in &self.related {
                 ln!(
                     o,
@@ -930,7 +1041,9 @@ impl Render for DecisionOutput {
                 );
             }
         }
-        push_links(&mut o, &self.links);
+        if !self.reads_on() {
+            push_links(&mut o, &self.links);
+        }
         push_list(&mut o, "Примечания", &self.notes);
         o.trim().to_string()
     }
@@ -970,6 +1083,10 @@ impl Render for DecisionOutput {
             self.notes.push(String::new());
         }
 
+        // Длинный список актов с тем же номером текста не вытесняет.
+        while self.related.len() > RELATED_KEPT && char_len(&self.render()) > max {
+            self.related.pop();
+        }
         if let Some(full) = self.text.take() {
             // Оценка места под текст: всё остальное плюс запас на примечание и строку продолжения.
             self.text = Some(String::new());
@@ -998,8 +1115,8 @@ impl Render for DecisionOutput {
             // Сначала убираем вспомогательные ссылки. Для поиска оставляем
             // путь к первому скрытому совпадению даже после усечения MCP.
             if o.related.pop().is_some()
-                || o.links.participants.pop().is_some()
-                || o.links.judges.pop().is_some()
+                || (!o.reads_on()
+                    && (o.links.participants.pop().is_some() || o.links.judges.pop().is_some()))
             {
                 return true;
             }
@@ -1086,19 +1203,53 @@ pub fn decision_is_complete(d: &DecisionOutput) -> bool {
 
 // ---------------------------------------------------------------- sudact_find_case
 
-fn matched_by_label(m: MatchedBy) -> &'static str {
+fn matched_by_label(m: MatchedBy, section: Section) -> &'static str {
     match m {
         MatchedBy::Title => "номер в заголовке сайта",
         MatchedBy::Snippet => "номер во фрагменте выдачи",
         MatchedBy::Header => "номер в шапке текста",
+        MatchedBy::Related if matches!(section, Section::Regular | Section::Magistrate) => {
+            "тот же номер в блоке сайта «документы по делу»"
+        }
         MatchedBy::Related => "из документов дела другого акта",
+    }
+}
+
+/// Тот же номер в других судах: название суда здесь важнее фрагмента.
+fn push_other_courts(o: &mut String, cards: &[Card]) {
+    if cards.is_empty() {
+        return;
+    }
+    ln!(o);
+    ln!(
+        o,
+        "Тот же номер в других судах ({}) — обычно это другие дела; дело то же, если совпали УИД и стороны:",
+        cards.len()
+    );
+    for c in cards {
+        ln!(
+            o,
+            "- {} — {} — {} (doc_id: {})",
+            short_title(&c.sudact_title, None),
+            c.court
+                .as_deref()
+                .map_or_else(|| "суд не указан".to_string(), one_line),
+            c.url,
+            c.doc_id
+        );
     }
 }
 
 impl Render for FindCaseOutput {
     fn render(&self) -> String {
         let mut o = String::new();
-        if self.status == "not_found" && self.truncated {
+        if self.status == "not_found" && !self.other_courts.is_empty() {
+            ln!(
+                o,
+                "Дело {}: в названном суде не найдено; тот же номер есть в других судах",
+                self.case_number
+            );
+        } else if self.status == "not_found" && self.truncated {
             ln!(
                 o,
                 "Дело {}: в просмотренной части выдачи совпадений нет",
@@ -1111,6 +1262,13 @@ impl Render for FindCaseOutput {
                 o,
                 "Дело {}: акты найдены, карточки не поместились в ответ",
                 self.case_number
+            );
+        } else if self.ambiguous {
+            ln!(
+                o,
+                "Номер {}: акты разных дел — {}",
+                self.case_number,
+                self.acts.len()
             );
         } else {
             ln!(
@@ -1127,19 +1285,26 @@ impl Render for FindCaseOutput {
         }
         for (i, a) in self.acts.iter().enumerate() {
             ln!(o);
-            push_card(&mut o, &format!("{}.", i + 1), &a.card, true, false);
-            let mut facts = vec![format!("привязка: {}", matched_by_label(a.matched_by))];
+            push_card(&mut o, &format!("{}.", i + 1), &a.card, CardLook::CASE);
+            let mut facts = vec![format!(
+                "привязка: {}",
+                matched_by_label(a.matched_by, a.card.section)
+            )];
             if let Some(from) = &a.related_from {
                 facts.push(format!("из акта {from}"));
             }
+            if let Some(uid) = &a.uid {
+                facts.push(format!("УИД {uid}"));
+            }
             if let Some(m) = a.requisite_match {
-                facts.push(format!("совпадение по суду и дате: {}", yes_no(m)));
+                facts.push(format!("реквизиты совпали с переданными: {}", yes_no(m)));
             }
             ln!(o, "   {}", facts.join("; "));
             if let Some(h) = &a.header {
                 push_header(&mut o, h, "   ");
             }
         }
+        push_other_courts(&mut o, &self.other_courts);
         if !self.similar_numbers.is_empty() {
             ln!(o);
             ln!(
@@ -1174,7 +1339,7 @@ impl Render for FindCaseOutput {
         self.notes.push(String::new());
         let (mut acts, mut similar) = (0usize, 0usize);
         shrink(self, max, |o| {
-            if o.similar_numbers.pop().is_some() {
+            if o.similar_numbers.pop().is_some() || o.other_courts.pop().is_some() {
                 similar += 1;
             } else if o.acts.pop().is_some() {
                 acts += 1;
@@ -1182,7 +1347,7 @@ impl Render for FindCaseOutput {
                 return false;
             }
             o.notes[note] = format!(
-                "ответ усечён: не показано актов дела — {acts}, похожих номеров — {similar}; задайте один раздел в scope или продолжите через sudact_search с case_number и cursor."
+                "ответ усечён: не показано актов дела — {acts}, похожих номеров и других судов — {similar}; задайте один раздел в scope или продолжите через sudact_search с case_number и cursor."
             );
             true
         })
@@ -1648,7 +1813,7 @@ impl Render for SampleStatusOutput {
 
 fn push_row(o: &mut String, r: &SampleRow) {
     ln!(o);
-    push_card(o, &format!("{}.", r.index), &r.card, false, false);
+    push_card(o, &format!("{}.", r.index), &r.card, CardLook::ROW);
     ln!(
         o,
         "   Часть «{}»; вес {}",

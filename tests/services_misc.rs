@@ -67,6 +67,32 @@ async fn find_court_autocomplete_first() {
     assert!(fake.searches().is_empty(), "трёх вариантов достаточно");
 }
 
+/// Одного точного названия достаточно: полнотекстовый поиск его не уточнит.
+/// Арбитражный суд спрашивается только в арбитражном разделе.
+#[tokio::test]
+async fn find_court_single_variant_needs_no_search() {
+    let fake = FakeUpstream::empty();
+    let name = "9 ААС (Девятый арбитражный апелляционный суд)";
+    fake.with_courts(Section::Arbitral, "9 ААС", &[name]);
+    let out = services(&fake, Profile::None)
+        .find_court(
+            FindCourtInput {
+                name: "9ААС".into(),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.courts.len(), 1);
+    assert_eq!(out.courts[0].name, name);
+    assert!(fake.searches().is_empty(), "поиск по выдаче не нужен");
+    assert_eq!(
+        fake.court_calls(),
+        vec![(Section::Arbitral, "9 ААС".to_string())]
+    );
+}
+
 #[tokio::test]
 async fn find_court_directory_then_site() {
     let fake = FakeUpstream::new(|r| {

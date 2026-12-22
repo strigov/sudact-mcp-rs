@@ -108,6 +108,7 @@ async fn log_has_one_event_per_request_and_no_query() {
             rate_per_sec: 1000.0,
             burst: 100,
             poll_initial: std::time::Duration::from_millis(5),
+            poll_step: std::time::Duration::from_millis(5),
             ..UpstreamConfig::default()
         },
         Interpreters {

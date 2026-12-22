@@ -32,7 +32,7 @@
 
 use std::fmt::Write as _;
 
-use crate::domain::{Decision, LawNav, Quoted, Section};
+use crate::domain::{Decision, LawNav, Quoted, Section, related_title};
 use crate::parse::text::byte_offset;
 
 /// Примечание в шапке YAML.
@@ -300,6 +300,7 @@ fn push_related(o: &mut String, d: &Decision, style: Style) {
         return;
     }
     heading(o, "Документы дела", style);
+    remark(o, &format!("{}.", related_title(d.section)), style);
     for r in &d.related {
         let title = one_line(&r.title);
         if title.is_empty() {

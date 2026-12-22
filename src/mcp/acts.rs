@@ -21,7 +21,7 @@ use rmcp::model::{Resource, ResourceTemplate};
 use crate::domain::{DocId, Section};
 
 /// Начало адреса ресурса акта.
-pub const ACT_URI_PREFIX: &str = "sudact://act/";
+pub use crate::domain::ids::ACT_URI_PREFIX;
 
 /// Шаблон адреса для `resources/templates/list`.
 pub const ACT_URI_TEMPLATE: &str = "sudact://act/{section}/{doc_id}";

@@ -44,8 +44,12 @@ pub struct UpstreamConfig {
     /// Тайм-аут одного запроса целиком, вместе с чтением тела.
     pub request_timeout: Duration,
     pub connect_timeout: Duration,
-    /// Первая пауза опроса `doc_ajax`; дальше растёт в 1,2 раза, не больше 5 с.
+    /// Пауза между ответом «поиск принят» и первым опросом `doc_ajax`. Выдача
+    /// готова через 2–3 с после запроса (research.md, 7.1е): опрос раньше
+    /// почти всегда впустую, позже — лишнее ожидание.
     pub poll_initial: Duration,
+    /// Пауза перед вторым опросом; дальше растёт в 1,5 раза, не больше 5 с.
+    pub poll_step: Duration,
     /// Предел ожидания готовой выдачи после ответа «поиск принят».
     pub poll_max_wait: Duration,
     /// Суточный потолок запросов (сутки — по UTC).
@@ -76,7 +80,8 @@ impl Default for UpstreamConfig {
             retry_delays: vec![Duration::from_secs(1), Duration::from_secs(3)],
             request_timeout: Duration::from_secs(15),
             connect_timeout: Duration::from_secs(10),
-            poll_initial: Duration::from_secs(2),
+            poll_initial: Duration::from_millis(2400),
+            poll_step: Duration::from_millis(800),
             poll_max_wait: Duration::from_secs(30),
             daily_cap: 3000,
             breaker_failures: 5,
@@ -115,7 +120,7 @@ impl UpstreamConfig {
             "число одновременных запросов к sudact должно быть не меньше 1"
         );
         ensure!(
-            !self.poll_initial.is_zero(),
+            !self.poll_initial.is_zero() && !self.poll_step.is_zero(),
             "пауза опроса doc_ajax должна быть больше нуля"
         );
         ensure!(
@@ -151,7 +156,8 @@ mod tests {
         );
         assert_eq!(c.request_timeout, Duration::from_secs(15));
         assert_eq!(c.connect_timeout, Duration::from_secs(10));
-        assert_eq!(c.poll_initial, Duration::from_secs(2));
+        assert_eq!(c.poll_initial, Duration::from_millis(2400));
+        assert_eq!(c.poll_step, Duration::from_millis(800));
         assert_eq!(c.poll_max_wait, Duration::from_secs(30));
         assert_eq!(c.daily_cap, 3000);
         assert_eq!(c.breaker_failures, 5);
@@ -178,6 +184,7 @@ mod tests {
         assert!(bad(|c| c.burst = 0));
         assert!(bad(|c| c.max_connections = 0));
         assert!(bad(|c| c.poll_initial = Duration::ZERO));
+        assert!(bad(|c| c.poll_step = Duration::ZERO));
         assert!(bad(|c| c.request_timeout = Duration::ZERO));
         assert!(bad(|c| c.connect_timeout = Duration::ZERO));
         assert!(bad(|c| c.user_agent = " ".into()));

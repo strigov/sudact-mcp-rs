@@ -1105,7 +1105,9 @@ async fn series_of_similar_acts_take_one_slot() {
     assert_eq!(shown[..3], ["2-0/2026", "2-4/2026", "2-5/2026"]);
     let text = out.render();
     assert!(
-        text.contains("Ещё 3 акта того же суда с почти тем же фрагментом: 2-1/2026"),
+        text.contains(
+            "Ещё 3 акта того же суда с почти тем же фрагментом (section=regular): 2-1/2026"
+        ),
         "{text}"
     );
     // Курсор продолжает с карточки после последней показанной.
@@ -1498,9 +1500,10 @@ async fn court_is_replaced_by_autocomplete_name() {
     );
 }
 
-/// «Арбитражный суд …» сайт не знает: вторая попытка — «АС …».
+/// «Арбитражный суд …» сайт не знает: сразу спрашивается «АС …», и только в
+/// арбитражном разделе, даже если раздел не задан.
 #[tokio::test]
-async fn full_arbitration_court_name_falls_back_to_short_form() {
+async fn full_arbitration_court_name_is_asked_in_short_form() {
     let fake = FakeUpstream::new(|r| Ok(paged(r, 5)));
     fake.with_courts(
         Section::Arbitral,
@@ -1511,7 +1514,6 @@ async fn full_arbitration_court_name_falls_back_to_short_form() {
     svc.search(
         SearchInput {
             court: Some("Арбитражный суд Свердловской области".into()),
-            scope: Some(Scope::Arbitral),
             ..q("неустойка")
         },
         token(),
@@ -1520,13 +1522,7 @@ async fn full_arbitration_court_name_falls_back_to_short_form() {
     .unwrap();
     assert_eq!(
         fake.court_calls(),
-        vec![
-            (
-                Section::Arbitral,
-                "Арбитражный суд Свердловской области".to_string()
-            ),
-            (Section::Arbitral, "АС Свердловской области".to_string()),
-        ]
+        vec![(Section::Arbitral, "АС Свердловской области".to_string())]
     );
     assert!(
         fake.searches()
@@ -1614,4 +1610,469 @@ async fn court_found_in_one_section_skips_others() {
         "{:?}",
         out.sections_skipped
     );
+}
+
+/// Статья с кодексом в тексте запроса уходит в фильтр: словами сайт её не находит.
+#[tokio::test]
+async fn article_in_query_moves_to_the_filter() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 3)));
+    fake.with_articles(&[ART_333]);
+    let svc = services(&fake, Profile::None);
+    let out = svc
+        .search(
+            SearchInput {
+                scope: Some(Scope::Regular),
+                ..q("неустойка ст. 333 ГК РФ")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let sent = fake.searches();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].query.text.as_deref(), Some("неустойка"));
+    assert_eq!(sent[0].query.article.as_deref(), Some(ART_333));
+    assert_eq!(out.article.as_deref(), Some(ART_333));
+    assert!(
+        out.hints[0].contains("перенесена из query в article")
+            && out.hints[0].contains("искалось «неустойка»"),
+        "{:?}",
+        out.hints
+    );
+
+    // В запросе одна статья: остаётся поиск по ней.
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 3)));
+    fake.with_articles(&[ART_333]);
+    let out = services(&fake, Profile::None)
+        .search(q("ст. 333 ГК"), token())
+        .await
+        .unwrap();
+    assert!(
+        fake.searches()
+            .iter()
+            .all(|r| r.query.text.is_none() && r.query.article.as_deref() == Some(ART_333))
+    );
+    assert!(
+        out.hints[0].contains("только по article"),
+        "{:?}",
+        out.hints
+    );
+}
+
+/// Сайт статью не узнал или узнал неоднозначно: ищется запрос, каким его
+/// передали, а не ошибка на параметр, которого в вызове не было.
+#[tokio::test]
+async fn article_in_query_stays_when_the_site_does_not_know_it() {
+    for variants in [
+        &[][..],
+        &["Статья 333.1. Одно(НК РФ)", "Статья 333.2. Другое(НК РФ)"][..],
+    ] {
+        let fake = FakeUpstream::empty();
+        fake.with_articles(variants);
+        let out = services(&fake, Profile::None)
+            .search(q("неустойка ст. 333 ГК"), token())
+            .await
+            .unwrap();
+        assert!(
+            fake.searches().iter().all(|r| {
+                r.query.text.as_deref() == Some("неустойка ст. 333 ГК") && r.query.article.is_none()
+            }),
+            "{variants:?}"
+        );
+        assert!(out.article.is_none() && out.article_variants.is_empty());
+        assert_eq!(out.hints.len(), 1, "{:?}", out.hints);
+        assert!(out.hints[0].contains("передайте её в параметр article"));
+    }
+}
+
+/// Юридическая запись статьи приводится к виду сайта; о части и пункте,
+/// которых в фильтре нет, сказано в примечании.
+#[tokio::test]
+async fn article_part_is_dropped_with_a_note() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 3)));
+    let fraud = "Статья 159. Мошенничество(УК РФ)";
+    fake.with_articles(&[fraud]);
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                article: Some("ч. 1 ст. 159 УК РФ".into()),
+                scope: Some(Scope::Regular),
+                ..Default::default()
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.article.as_deref(), Some(fraud));
+    assert_eq!(fake.article_calls.lock().unwrap()[0].1, "159 УК РФ");
+    assert!(
+        out.notes.iter().any(|n| n.contains("част")),
+        "{:?}",
+        out.notes
+    );
+}
+
+/// Суд арбитражный, а регион арбитражу не подходит: виноват регион, а не суд.
+#[tokio::test]
+async fn court_lost_to_area_is_explained() {
+    let fake = FakeUpstream::empty();
+    fake.with_courts(Section::Arbitral, "9 ААС", &[AAS9]);
+    let e = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                court: Some("9 ААС".into()),
+                area: Some("Алтайский край".into()),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnknownFilterValue);
+    assert!(
+        e.message.contains("ищется в разделе arbitral") && e.message.contains("area"),
+        "{}",
+        e.message
+    );
+    assert!(
+        e.action.as_deref().unwrap_or_default().contains("area"),
+        "{:?}",
+        e.action
+    );
+    assert!(fake.searches().is_empty());
+}
+
+/// Апелляцию и кассацию арбитража sudact не размечает: при отборе гражданских
+/// дел такие карточки показываются с примечанием, а не пропадают.
+#[tokio::test]
+async fn civil_keeps_unlabelled_commercial_cards() {
+    let fake = FakeUpstream::new(|r| {
+        let mut p = paged(r, 6);
+        for (i, c) in p.cards.iter_mut().enumerate() {
+            c.category = match i % 3 {
+                0 => Some("Гражданские".into()),
+                1 => Some("Административные".into()),
+                _ => None,
+            };
+        }
+        Ok(p)
+    });
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                scope: Some(Scope::Arbitral),
+                proceeding: Some(Proceeding::Civil),
+                ..q("поставка")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    let s = &out.sections[0];
+    assert_eq!(s.results.len(), 4);
+    assert_eq!(s.rejected.get("Административные"), Some(&2));
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("без категории (2)") && n.contains("arbitral")),
+        "{:?}",
+        out.notes
+    );
+}
+
+/// «Омская область» — не часть «Костромской»: у мировых судей такого
+/// региона нет, и чужой регион вместо него не подставляется.
+#[tokio::test]
+async fn area_is_matched_by_words() {
+    let fake = FakeUpstream::empty();
+    let svc = services(&fake, Profile::None);
+    for area in ["Омская", "Омская область", "Алания"] {
+        svc.search(
+            SearchInput {
+                scope: Some(Scope::Regular),
+                area: Some(area.into()),
+                ..q("неустойка")
+            },
+            token(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{area}: {}", e.message));
+    }
+}
+
+/// Ответ MCP ограничен: при четырёх разделах limit = 50 не поместился бы, и
+/// курсор увёл бы мимо срезанных карточек. Берётся столько, сколько войдёт.
+#[tokio::test]
+async fn limit_is_divided_between_sections_and_cursor_skips_nothing() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 40)));
+    let svc = services(&fake, Profile::None);
+    let input = SearchInput {
+        scope: Some(Scope::All),
+        limit: Some(50),
+        ..q("неустойка")
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = None;
+    let mut calls = 0;
+    loop {
+        let out = svc
+            .search_within(
+                SearchInput {
+                    cursor: cursor.clone(),
+                    ..input.clone()
+                },
+                Some(40_000),
+                token(),
+            )
+            .await
+            .unwrap();
+        calls += 1;
+        if calls == 1 {
+            assert_eq!(out.sections.len(), 4);
+            assert!(out.sections.iter().all(|s| s.results.len() == 15));
+            assert!(
+                out.notes
+                    .iter()
+                    .any(|n| n.contains("limit = 50 при 4 разделах") && n.contains("взято по 15")),
+                "{:?}",
+                out.notes
+            );
+        }
+        seen.extend(
+            out.sections
+                .iter()
+                .flat_map(|s| s.results.iter().map(|c| c.doc_id.to_string())),
+        );
+        cursor = out.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let total = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!((total, seen.len()), (160, 160));
+
+    // Один раздел и вызов без предела ответа берут, сколько просили.
+    for (scope, room) in [(Scope::Regular, Some(40_000)), (Scope::All, None)] {
+        let out = svc
+            .search_within(
+                SearchInput {
+                    scope: Some(scope),
+                    ..input.clone()
+                },
+                room,
+                token(),
+            )
+            .await
+            .unwrap();
+        assert!(out.sections.iter().all(|s| s.results.len() == 40));
+    }
+}
+
+/// Регион вместо судебного округа: арбитраж пропущен, а ответ называет округ и
+/// говорит, как спросить арбитраж.
+#[tokio::test]
+async fn region_for_arbitral_names_the_district() {
+    let fake = FakeUpstream::empty();
+    let svc = services(&fake, Profile::None);
+    let ask = |scope| SearchInput {
+        scope: Some(scope),
+        area: Some("Свердловская область".into()),
+        ..q("неустойка")
+    };
+    let out = svc.search(ask(Scope::All), token()).await.unwrap();
+    let s = out
+        .sections_skipped
+        .iter()
+        .find(|s| s.section == Section::Arbitral)
+        .unwrap();
+    assert!(
+        s.reason.contains("Уральский судебный округ") && s.reason.contains("scope=arbitral"),
+        "{}",
+        s.reason
+    );
+    let e = svc.search(ask(Scope::Arbitral), token()).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnknownFilterValue);
+    assert_eq!(e.suggestions, vec!["Уральский судебный округ"]);
+}
+
+/// Без текста запроса карточки короче, но при четырёх разделах и они не
+/// помещаются все: предел действует, и курсор ведёт к следующей.
+#[tokio::test]
+async fn limit_is_divided_without_query_text_too() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 60)));
+    fake.with_articles(&[ART_333]);
+    let out = services(&fake, Profile::None)
+        .search_within(
+            SearchInput {
+                article: Some("333 ГК".into()),
+                limit: Some(50),
+                ..Default::default()
+            },
+            Some(40_000),
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.sections.len(), 4);
+    assert!(
+        out.sections.iter().all(|s| s.results.len() == 32),
+        "{:?}",
+        out.sections
+            .iter()
+            .map(|s| s.results.len())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Статью из query перенёс сервер: советы называют её явно, иначе «тот же
+/// вызов без query» был бы пустым.
+#[tokio::test]
+async fn next_steps_name_the_moved_article() {
+    let fake = FakeUpstream::empty();
+    fake.with_articles(&[ART_333]);
+    let out = services(&fake, Profile::None)
+        .search(q("неустойка аренда склад 333 ГК"), token())
+        .await
+        .unwrap();
+    for step in [
+        "без query, article: «333 ГК»: все акты с упоминанием статьи",
+        "query короче: два самых характерных слова из «неустойка аренда склад», article: «333 ГК»",
+    ] {
+        assert!(
+            out.next_steps.iter().any(|s| s == step),
+            "{:?}",
+            out.next_steps
+        );
+    }
+}
+
+/// Часть после номера статьи — не номер статьи.
+#[tokio::test]
+async fn part_after_the_article_is_not_the_article() {
+    let fake = FakeUpstream::new(|r| Ok(paged(r, 3)));
+    let fraud = "Статья 159. Мошенничество(УК РФ)";
+    fake.with_articles(&["Статья 1. Уголовное законодательство(УК РФ)", fraud]);
+    let out = services(&fake, Profile::None)
+        .search(q("мошенничество ст. 159 ч. 1 УК РФ"), token())
+        .await
+        .unwrap();
+    assert_eq!(out.article.as_deref(), Some(fraud));
+    assert!(
+        fake.searches()
+            .iter()
+            .all(|r| r.query.text.as_deref() == Some("мошенничество"))
+    );
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("часть и пункт не учтены"))
+    );
+}
+
+/// Выдача, где страницы `hollow` пусты: сайт считает найденными и акты,
+/// которых не показывает.
+fn with_gaps(total: u64, hollow: &'static [u32]) -> std::sync::Arc<FakeUpstream> {
+    FakeUpstream::new(move |r| {
+        let n = if hollow.contains(&r.page) { 0 } else { 8 };
+        let more = u64::from(r.page) * 10 < total;
+        Ok(page(r.section, r.page, n, total, more))
+    })
+}
+
+/// Пустая страница внутри выдачи — не её конец: листание идёт дальше.
+#[tokio::test]
+async fn empty_pages_inside_the_listing_are_passed() {
+    let input = SearchInput {
+        scope: Some(Scope::Regular),
+        limit: Some(10),
+        ..q("бензопила дефект возврат")
+    };
+    let fake = with_gaps(807, &[2, 3]);
+    let out = services(&fake, Profile::None)
+        .search(input.clone(), token())
+        .await
+        .unwrap();
+    assert_eq!(fake.pages_of(Section::Regular), [1, 2, 3, 4]);
+    assert_eq!(out.sections[0].results.len(), 10);
+    assert!(out.next_cursor.is_some());
+    let note = out.notes.iter().find(|n| n.contains("верхняя граница"));
+    assert!(
+        note.is_some_and(|n| n.contains("— 2, 3.")),
+        "{:?}",
+        out.notes
+    );
+
+    // Пусто и после запаса страниц: найденное не объявляется отсутствующим.
+    let fake = with_gaps(807, &[1, 2, 3, 4, 5, 6]);
+    let out = services(&fake, Profile::None)
+        .search(input, token())
+        .await
+        .unwrap();
+    assert_eq!(fake.pages_of(Section::Regular), [1, 2, 3, 4]);
+    let s = &out.sections[0];
+    assert_eq!((s.status, s.total_found), (SectionStatus::Empty, Some(807)));
+    assert!(out.next_cursor.is_some());
+    assert!(out.next_steps[0].contains("cursor"), "{:?}", out.next_steps);
+    let (text, _) = sudact_mcp::mcp::render::respond(out, 40_000).unwrap();
+    assert!(text.contains("найдено 807, но"), "{text}");
+    assert!(!text.contains("в sudact не найдено"), "{text}");
+}
+
+/// В обзоре нескольких разделов сверх обычного берётся одна страница.
+#[tokio::test]
+async fn overview_passes_one_empty_page() {
+    let fake = with_gaps(807, &[1, 2, 3, 4, 5, 6]);
+    services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                scope: Some(Scope::All),
+                limit: Some(10),
+                ..q("бензопила дефект возврат")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.pages_of(Section::Regular), [1, 2, 3]);
+}
+
+/// В обзоре нескольких разделов неполная страница не добирается: ради пары
+/// карточек ждал бы весь ответ. Один раздел добирает `limit` до конца.
+#[tokio::test]
+async fn overview_does_not_wait_for_a_few_more_cards() {
+    for (scope, first, pages) in [
+        (Scope::All, 7, vec![1]),
+        (Scope::All, 1, vec![1]),
+        (Scope::All, 0, vec![1, 2]),
+        (Scope::Regular, 7, vec![1, 2]),
+    ] {
+        let fake = FakeUpstream::new(move |r| {
+            if r.section != Section::Regular {
+                return Ok(empty(r.section, r.page));
+            }
+            let n = if r.page == 1 { first } else { 10 };
+            Ok(page(r.section, r.page, n, 500, true))
+        });
+        let out = services(&fake, Profile::None)
+            .search(
+                SearchInput {
+                    scope: Some(scope),
+                    limit: Some(10),
+                    ..q("протечка кровли")
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fake.pages_of(Section::Regular), pages, "{scope:?}, {first}");
+        let shown = out
+            .sections
+            .iter()
+            .find(|s| s.section == Section::Regular)
+            .map(|s| s.results.len());
+        assert_eq!(shown, Some(if pages.len() == 1 { first } else { 10 }));
+        assert!(out.next_cursor.is_some());
+    }
 }
