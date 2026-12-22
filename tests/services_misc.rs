@@ -903,3 +903,38 @@ async fn empty_pages_do_not_exceed_the_call_budget() {
         assert_eq!(fake.searches().len(), pages as usize);
     }
 }
+
+/// Запас страниц достаётся той формулировке, которой он нужен.
+#[tokio::test]
+async fn spare_pages_go_to_the_query_with_gaps() {
+    let queries = ["б1", "б2", "б3", "б4", "б5", "б6", "б7", "пропуски"];
+    let fake = FakeUpstream::new(|r| {
+        let hollow = r.query.text.as_deref() == Some("пропуски") && matches!(r.page, 2 | 3);
+        Ok(page(
+            r.section,
+            r.page,
+            if hollow { 0 } else { 8 },
+            800,
+            true,
+        ))
+    });
+    let out = services(&fake, Profile::None)
+        .find_candidates(
+            FindCandidatesInput {
+                scope: Some(Scope::Regular),
+                ..cand_input(&queries)
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    // 8 × 2 по плану и две страницы за пустые 2-ю и 3-ю.
+    assert_eq!(out.requests_used, 18);
+    let pages: Vec<u32> = fake
+        .searches()
+        .iter()
+        .filter(|r| r.query.text.as_deref() == Some("пропуски"))
+        .map(|r| r.page)
+        .collect();
+    assert_eq!(pages, [1, 2, 3, 4]);
+}

@@ -10,6 +10,7 @@ use std::time::Duration;
 use futures::future::try_join_all;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -573,6 +574,8 @@ pub(crate) struct CollectSpec {
     pub max_pages: u32,
     /// Столько пустых страниц внутри выдачи в `max_pages` не входят.
     pub gap_pages: u32,
+    /// Общий запас таких страниц на несколько листаний одного вызова.
+    pub gap_pool: Option<Arc<Semaphore>>,
     /// Брать только карточки этого вида производства; остальные в `want` не входят.
     pub proceeding: Option<Proceeding>,
     /// Сводить серии однотипных актов: акт того же суда с почти тем же
@@ -597,6 +600,7 @@ impl CollectSpec {
             enough: want,
             max_pages,
             gap_pages: GAP_PAGES,
+            gap_pool: None,
             proceeding: None,
             collapse: false,
         }
@@ -720,9 +724,10 @@ pub(crate) async fn collect_pages(
     let mut exhausted = false;
     // Признаки взятых карточек, в том же порядке, что `out.cards`.
     let mut keys: Vec<Option<SeriesKey>> = Vec::new();
+    // Сколько страниц сверх `max_pages` разрешено за пройденные пустые.
+    let mut extra = 0u32;
     loop {
-        let gaps = u32::try_from(out.gaps.len()).unwrap_or(u32::MAX);
-        let allowed = spec.max_pages.saturating_add(gaps.min(spec.gap_pages));
+        let allowed = spec.max_pages.saturating_add(extra);
         if out.cards.len() >= spec.want.min(spec.enough) || out.pages_requested >= allowed {
             break;
         }
@@ -784,6 +789,12 @@ pub(crate) async fn collect_pages(
         }
         if page.is_gap() {
             out.gaps.push(pos.page);
+            let granted = extra < spec.gap_pages
+                && spec
+                    .gap_pool
+                    .as_ref()
+                    .is_none_or(|pool| pool.try_acquire().map(|page| page.forget()).is_ok());
+            extra += u32::from(granted);
         }
         let avail = page.cards.len();
         let skip = usize::try_from(pos.skip).unwrap_or(usize::MAX).min(avail);

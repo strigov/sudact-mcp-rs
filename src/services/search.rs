@@ -800,6 +800,7 @@ async fn search(
             max_pages: max_pages(limit, start).saturating_add(extra).min(MAX_PAGE),
             // В обзоре нескольких разделов лишняя пауза задерживает все.
             gap_pages: if active > 1 { 1 } else { GAP_PAGES },
+            gap_pool: None,
             proceeding: input.proceeding,
             collapse: true,
         });

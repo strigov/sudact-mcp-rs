@@ -1590,8 +1590,8 @@ async fn unsure_court_name_does_not_hide_the_act() {
         (ADYGEA, "ВС Республики Адыгея", true),
         (ADYGEA, "ВС Адыгеи", true),
         (
-            "Верховный Суд Республики Татарстан (Республика Татарстан)",
-            "ВС РТ",
+            "Верховный Суд Республики Коми (Республика Коми)",
+            "ВС РК",
             false,
         ),
         (
@@ -1681,4 +1681,48 @@ async fn own_case_and_a_magistrate_appeal_in_one_court() {
     let out = find(&fake, REPEATED, Some(TARA)).await;
     assert_eq!(sorted_ids(&out), ["TaraAppeal01", "TaraFirst001"]);
     assert!(out.ambiguous, "{:?}", out.notes);
+}
+
+/// Окружной военный суд как первая инстанция: свой номер, другое дело.
+#[tokio::test]
+async fn district_military_court_as_the_first_instance() {
+    let fake = site(|s, _, _| {
+        if s != REG {
+            return vec![];
+        }
+        let title = "Приговор № 1-105/2026 от 1 июля 2026 г.";
+        [
+            (
+                "Garrison0001",
+                "Краснодарский гарнизонный военный суд (Краснодарский край)",
+            ),
+            (
+                "SouthMilit01",
+                "Южный окружной военный суд (Ростовская область)",
+            ),
+        ]
+        .map(|(doc, court)| site_card(REG, doc, title, court, ""))
+        .to_vec()
+    });
+    let out = find(&fake, "1-105/2026", None).await;
+    assert!(out.ambiguous, "{:?}", out.notes);
+}
+
+/// «ВС РТ» — не башкирский суд.
+#[tokio::test]
+async fn region_abbreviation_does_not_match_another_region() {
+    const BASHKIRIA: &str = "Верховный Суд Республики Башкортостан (Республика Башкортостан)";
+    let fake = site(|s, _, _| {
+        if s != REG {
+            return vec![];
+        }
+        let title = "Определение № 33-1056/2026 от 1 октября 2026 г.";
+        vec![site_card(REG, "HigherAct001", title, BASHKIRIA, "")]
+    });
+    fake.with_courts(REG, "неизвестный", &[]);
+    for court in ["ВС РТ", "Верховный суд РТ", "ВС РК"] {
+        let out = find(&fake, "33-1056/2026", Some(court)).await;
+        assert_eq!(out.status, "not_found", "{court}");
+        assert_eq!(out.other_courts.len(), 1, "{court}");
+    }
 }

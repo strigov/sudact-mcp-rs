@@ -725,17 +725,23 @@ fn different_cases(a: &CaseAct, b: &CaseAct, cn: &str) -> bool {
         return norm_name(x) != norm_name(y);
     }
     // У судов с номером («Второй кассационный суд …») и у военных судов выше
-    // гарнизонного регион — место суда.
-    let wide = |c: &str| {
-        let c = norm_name(c);
+    // гарнизонного регион — место суда. Окружной военный суд бывает и первой
+    // инстанцией: тогда искомый номер — его собственный.
+    let own_number = |x: &CaseAct| {
+        own_index(&x.card) == number_index(cn)
+            && !x.card.sudact_title.to_lowercase().starts_with("апелляц")
+    };
+    let wide = |x: &CaseAct, court: &str| {
+        let c = norm_name(court);
         c.contains("общей юрисдикции")
             || c.contains("военный")
+                && !own_number(x)
                 && ["окружной", "апелляционный", "кассационный"]
                     .iter()
                     .any(|w| c.contains(w))
     };
-    !wide(x)
-        && !wide(y)
+    !wide(a, x)
+        && !wide(b, y)
         && matches!((court_region(x), court_region(y)), (Some(p), Some(q)) if norm_name(p) != norm_name(q))
 }
 
