@@ -2076,3 +2076,57 @@ async fn overview_does_not_wait_for_a_few_more_cards() {
         assert!(out.next_cursor.is_some());
     }
 }
+
+/// Последняя страница пуста, и выдача на ней кончилась: продолжение не обещается.
+#[tokio::test]
+async fn empty_last_page_does_not_promise_more() {
+    let fake = with_gaps(5, &[1]);
+    let out = services(&fake, Profile::None)
+        .search(
+            SearchInput {
+                scope: Some(Scope::Magistrate),
+                ..q("бензопила дефект возврат")
+            },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.next_cursor, None);
+    let note = out
+        .notes
+        .iter()
+        .find(|n| n.contains("верхняя граница"))
+        .unwrap();
+    assert!(!note.contains("не конец выдачи"), "{note}");
+}
+
+/// Курсор прежней версии не принимается: позиции в нём значили другое.
+#[tokio::test]
+async fn cursor_of_another_version_is_rejected() {
+    let fake = with_gaps(807, &[]);
+    let svc = services(&fake, Profile::None);
+    let input = SearchInput {
+        scope: Some(Scope::Regular),
+        ..q("бензопила дефект возврат")
+    };
+    let cursor = svc
+        .search(input.clone(), token())
+        .await
+        .unwrap()
+        .next_cursor
+        .unwrap();
+    let old = String::from_utf8(hex::decode(&cursor).unwrap())
+        .unwrap()
+        .replacen("\"v\":2", "\"v\":1", 1);
+    let e = svc
+        .search(
+            SearchInput {
+                cursor: Some(hex::encode(old)),
+                ..input
+            },
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("другой версии"), "{}", e.message);
+}

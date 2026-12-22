@@ -873,3 +873,33 @@ fn guide_topics() {
     assert_eq!(e.code, ErrorCode::InvalidArgument);
     assert!(e.suggestions.contains(&"overview".to_string()));
 }
+
+/// Пустые страницы внутри выдачи проходятся из остатка бюджета вызова, а не
+/// сверх него.
+#[tokio::test]
+async fn empty_pages_do_not_exceed_the_call_budget() {
+    for (queries, scope, pages) in [
+        // 8 × 2 = 16 по плану, 4 страницы запаса.
+        (
+            &["а1", "а2", "а3", "а4", "а5", "а6", "а7", "а8"][..],
+            Scope::Regular,
+            20,
+        ),
+        // Одна пара: 2 по плану и не больше двух пустых сверх.
+        (&["а1"][..], Scope::Regular, 4),
+    ] {
+        let fake = FakeUpstream::new(|r| Ok(page(r.section, r.page, 0, 800, true)));
+        let out = services(&fake, Profile::None)
+            .find_candidates(
+                FindCandidatesInput {
+                    scope: Some(scope),
+                    ..cand_input(queries)
+                },
+                token(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.requests_used, pages, "{queries:?}");
+        assert_eq!(fake.searches().len(), pages as usize);
+    }
+}

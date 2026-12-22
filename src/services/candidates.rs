@@ -16,9 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::common::{
-    Article, Clock, CollectSpec, Listing, PAGE_SIZE, Pos, brief, call_timeout, canonical_article,
-    clean, collect_pages, date_suspect, gap_note, resolve_courts, resolve_sections, scope_sections,
-    strict_sections, trim_card, with_cancel,
+    Article, Clock, CollectSpec, GAP_PAGES, Listing, PAGE_SIZE, Pos, brief, call_timeout,
+    canonical_article, clean, collect_pages, date_suspect, gap_note, resolve_courts,
+    resolve_sections, scope_sections, strict_sections, trim_card, with_cancel,
 };
 use super::search::effective_limit;
 use crate::api::{
@@ -192,19 +192,26 @@ async fn find(
     }
     let want = limit.min(pages_per * page_size);
     let max_pages = u32::try_from(pages_per).unwrap_or(1);
+    // Пустые страницы внутри выдачи проходятся из остатка того же бюджета.
+    let mut spare = u32::try_from(PAGE_BUDGET.saturating_sub(units.len() * pages_per)).unwrap_or(0);
 
     // Медленная пара не должна задерживать запуск следующих. Перед слиянием
     // восстановим порядок плана, от него зависит порядок при равном hit_count.
     let mut results: Vec<_> = stream::iter(units.into_iter().enumerate().map(|(order, u)| {
         let up = inner.upstream.clone();
+        let gap_pages = spare.min(GAP_PAGES);
+        spare -= gap_pages;
         async move {
-            let spec = CollectSpec::plain(
-                u.section,
-                Listing::Search(u.site),
-                Pos::FIRST,
-                want,
-                max_pages,
-            );
+            let spec = CollectSpec {
+                gap_pages,
+                ..CollectSpec::plain(
+                    u.section,
+                    Listing::Search(u.site),
+                    Pos::FIRST,
+                    want,
+                    max_pages,
+                )
+            };
             (order, u.query, collect_pages(up, spec, clock, true).await)
         }
     }))

@@ -60,6 +60,31 @@ static AFTER_ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("regex")
 });
 
+/// После сокращения назван другой кодекс с тем же именем: московский КоАП,
+/// кодексы РСФСР. Сайт знает только действующие федеральные, и статья с тем же
+/// номером в них — о другом: «ст. 8.14 КоАП г. Москвы» — парковка, в
+/// федеральном — водопользование.
+fn another_code(code: &str, after: &str) -> bool {
+    static SOVIET: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^\s*(?:РСФСР|СССР)\b").expect("regex"));
+    static REGIONAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^\s*(?:(?:г\.|г\s|гор\.|города\s)\s*[а-яё]|москвы\b|санкт|спб\b|севастополя\b|республики\b|р[тдбкмх]\b|[а-яё-]+(?:ской|цкой)\s+(?:области|обл\b)|[а-яё-]+(?:ского|цкого)\s+края\b|[а-яё-]+\s+(?:автономно(?:го|й)|ао\b))",
+        )
+        .expect("regex")
+    });
+    SOVIET.is_match(after) || code.to_lowercase() == "коап" && REGIONAL.is_match(after)
+}
+
+/// Между номером статьи и кодексом назван другой закон: «ст. 13 Закона о защите
+/// прав потребителей, ст. 333 ГК РФ» — 13 не из ГК.
+static ANOTHER_LAW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)закон|\bфз\b|\bзозпп\b|\bзпп\b|\bзоб\b|\bосаго\b|пленум|постановлени|конституци|\bправил|\bустав|положени[яе]|\bприказ|инструкци|регламент",
+    )
+    .expect("regex")
+});
+
 /// Запись, которую автодополнение понимает и так: «333 ГК», «159 УК РФ».
 static SITE_FORM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
@@ -89,9 +114,12 @@ pub fn is_site_form(input: &str) -> bool {
 /// Приводит запись статьи к виду автодополнения. `None` — номера или кодекса в
 /// записи нет либо кодексов несколько: ввод остаётся как есть.
 pub fn article_term(input: &str) -> Option<ArticleTerm> {
-    let mut codes = CODE.find_iter(input).map(|m| m.as_str().to_uppercase());
-    let code = codes.next()?;
-    if codes.any(|c| c != code) {
+    let codes: Vec<regex::Match> = CODE.find_iter(input).collect();
+    let code = codes.first()?.as_str().to_uppercase();
+    if codes
+        .iter()
+        .any(|c| c.as_str().to_uppercase() != code || another_code(c.as_str(), &input[c.end()..]))
+    {
         return None;
     }
     // Номер части, главы, параграфа номером статьи не считается: «ч. 1 УК РФ»
@@ -109,10 +137,25 @@ pub fn article_term(input: &str) -> Option<ArticleTerm> {
         .captures_iter(input)
         .filter_map(|c| c.get(1).map(|m| m.start()))
         .collect();
-    let found = numbers
+    // Номер статьи другого закона, названного рядом, не берётся.
+    let of_code: Vec<&regex::Match> = numbers
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| {
+            let next = numbers.get(i + 1).map_or(input.len(), |n| n.start());
+            let end = codes
+                .iter()
+                .map(|c| c.start())
+                .find(|c| *c >= m.end())
+                .map_or(next, |c| c.min(next));
+            !ANOTHER_LAW.is_match(&input[m.end()..end])
+        })
+        .map(|(_, m)| m)
+        .collect();
+    let found = of_code
         .iter()
         .find(|m| after_word.contains(&m.start()))
-        .or_else(|| numbers.first())?;
+        .or_else(|| of_code.first())?;
     let others_dropped = numbers.len() > 1;
     let number = found.as_str();
     let term = match code.as_str() {
@@ -172,6 +215,11 @@ pub fn not_found_action(input: &str) -> &'static str {
             .any(|w| w == "фз");
     if law && !CODE.is_match(input) {
         "Автодополнение sudact знает статьи кодексов, а не федеральных законов: ищите словами в query, например «субсидиарная ответственность контролирующих»."
+    } else if CODE
+        .find_iter(input)
+        .any(|c| another_code(c.as_str(), &input[c.end()..]))
+    {
+        "Автодополнение sudact знает только действующие федеральные кодексы: статью регионального КоАП или кодекса РСФСР ищите словами в query, например «неоплата парковки»."
     } else {
         "Уточните номер и кодекс, например «333 ГК»; в query статью не переносите."
     }
@@ -237,6 +285,9 @@ pub fn split_article(query: &str) -> Option<(String, String)> {
     }
     let m = c.get(0)?;
     let (before, after) = (&query[..m.start()], &query[m.end()..]);
+    if c.name("rf").is_none() && another_code(c.name("code")?.as_str(), after) {
+        return None;
+    }
     if let Some(number) = c.name("bare") {
         let named = c.name("rf").is_none()
             && c.name("code")
@@ -494,5 +545,73 @@ mod tests {
         ] {
             assert_eq!(split_article(query), None, "{query}");
         }
+    }
+
+    /// Московский КоАП и кодексы РСФСР сайт не знает: статья с тем же номером
+    /// из федерального кодекса — о другом.
+    #[test]
+    fn regional_and_soviet_codes_are_not_replaced() {
+        for input in [
+            "ст. 8.14 КоАП г. Москвы",
+            "ст. 8.14 КоАП города Москвы",
+            "8.14 КоАП Москвы",
+            "ст. 3.18 КоАП Московской области",
+            "ст. 2.2 КоАП Республики Татарстан",
+            "ст. 37 КоАП Санкт-Петербурга",
+            "ст. 54 ЖК РСФСР",
+        ] {
+            assert_eq!(article_term(input), None, "{input}");
+            assert_eq!(split_article(&format!("неоплата {input}")), None, "{input}");
+            assert!(not_found_action(input).contains("регионального"), "{input}");
+        }
+        // Место после федерального кодекса — просто слова запроса.
+        for (query, rest, article) in [
+            (
+                "неустойка 333 ГК РФ Москва",
+                "неустойка Москва",
+                "333 ГК РФ",
+            ),
+            (
+                "опьянение 12.8 КоАП РФ Москвы",
+                "опьянение Москвы",
+                "12.8 КоАП РФ",
+            ),
+            (
+                "опьянение 12.8 КоАП гражданин",
+                "опьянение гражданин",
+                "12.8 КоАП",
+            ),
+        ] {
+            assert_eq!(
+                split_article(query),
+                Some((rest.into(), article.into())),
+                "{query}"
+            );
+        }
+    }
+
+    /// Номер статьи другого закона с кодексом не склеивается.
+    #[test]
+    fn article_of_another_law_is_skipped() {
+        for (input, term) in [
+            (
+                "ст. 13 Закона о защите прав потребителей, ст. 333 ГК РФ",
+                "333 ГК РФ",
+            ),
+            ("ст. 13 ЗоЗПП и ст. 333 ГК РФ", "333 ГК РФ"),
+            ("ст. 14 Закона об ОСАГО, ст. 1081 ГК РФ", "1081 ГК РФ"),
+            (
+                "ст. 333 ГК РФ, ст. 13 Закона о защите прав потребителей",
+                "333 ГК РФ",
+            ),
+        ] {
+            let t = article_term(input).unwrap();
+            assert_eq!(t.term, term, "{input}");
+            assert!(t.others_dropped, "{input}");
+        }
+        assert_eq!(
+            article_term("ст. 13 Закона о введении в действие ГК РФ"),
+            None
+        );
     }
 }

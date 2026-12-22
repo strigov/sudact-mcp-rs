@@ -1559,3 +1559,126 @@ async fn uid_and_short_court_name_in_the_request() {
         }
     }
 }
+
+/// Соседний районный суд той же области — не названный суд, хотя имя
+/// названного совпадает с именем области.
+#[tokio::test]
+async fn neighbour_court_of_the_region_is_another_court() {
+    const NOVGOROD: &str = "Новгородский районный суд (Новгородская область)";
+    const BOROVICHI: &str = "Боровичский районный суд (Новгородская область)";
+    let fake = site(|s, court, area| match (s, court, area) {
+        (Section::Regular, None, true) => vec![site_card(
+            REG,
+            "Borovichi001",
+            "Апелляционное определение № 11-5/2026 от 1 октября 2026 г.",
+            BOROVICHI,
+            "Дело № 11-5/2026 (№ 2-413/2026)",
+        )],
+        _ => vec![],
+    });
+    fake.with_courts(REG, "Новгородский районный суд", &[NOVGOROD]);
+    let out = find(&fake, REPEATED, Some("Новгородский районный суд")).await;
+    assert_eq!(out.status, "not_found", "{:?}", out.acts);
+    assert_eq!(out.other_courts[0].doc_id.as_str(), "Borovichi001");
+}
+
+/// «ВС Республики …» — тот же суд, а суд, который с названным не сравнить, из
+/// ответа не пропадает: «в названном суде не найдено» о нём сказать нельзя.
+#[tokio::test]
+async fn unsure_court_name_does_not_hide_the_act() {
+    for (card_court, court, sure) in [
+        (ADYGEA, "ВС Республики Адыгея", true),
+        (ADYGEA, "ВС Адыгеи", true),
+        (
+            "Верховный Суд Республики Татарстан (Республика Татарстан)",
+            "ВС РТ",
+            false,
+        ),
+        (
+            "Ленинский районный суд (Омская область)",
+            "Ленинский районный суд города Омска",
+            false,
+        ),
+    ] {
+        let fake = site(move |s, _, _| {
+            if s != REG {
+                return vec![];
+            }
+            let title = "Определение № 33-1056/2026 от 1 октября 2026 г.";
+            vec![site_card(REG, "HigherAct001", title, card_court, "")]
+        });
+        fake.with_courts(REG, "неизвестный", &[]);
+        let out = find(&fake, "33-1056/2026", Some(court)).await;
+        assert_eq!(act_ids(&out), ["HigherAct001"], "{court}: {:?}", out.notes);
+        assert!(out.other_courts.is_empty(), "{court}");
+        let noted = out.notes.iter().any(|n| n.contains("сверьте суд в акте"));
+        assert_eq!(noted, !sure, "{court}: {:?}", out.notes);
+    }
+}
+
+/// Окружной военный суд охватывает несколько регионов: разные регионы ещё не
+/// разные дела, и тексты читаются.
+#[tokio::test]
+async fn district_military_court_serves_several_regions() {
+    const GARRISON: &str = "Омский гарнизонный военный суд (Омская область)";
+    const DISTRICT: &str = "2-й Восточный окружной военный суд (Новосибирская область)";
+    let fake = site(|s, _, _| {
+        if s != REG {
+            return vec![];
+        }
+        vec![
+            site_card(
+                REG,
+                "Garrison0001",
+                "Решение № 2А-15/2026 от 1 июля 2026 г.",
+                GARRISON,
+                "",
+            ),
+            site_card(
+                REG,
+                "MilitaryApp1",
+                "Апелляционное определение № 33А-7/2026 от 1 октября 2026 г.",
+                DISTRICT,
+                "Дело № 33а-7/2026 (№ 2а-15/2026)",
+            ),
+        ]
+    });
+    let uid = "55GV0001-01-2026-000019-75";
+    for (doc, court, number) in [
+        ("Garrison0001", GARRISON, "2а-15/2026"),
+        ("MilitaryApp1", DISTRICT, "33а-7/2026 (№ 2а-15/2026)"),
+    ] {
+        let text =
+            format!("УИД {uid}\nДело № {number}\nОПРЕДЕЛЕНИЕ\nУСТАНОВИЛ:\nоп\nОПРЕДЕЛИЛ:\nитог");
+        full_text(&fake, REG, doc, court, &text);
+    }
+    let out = find(&fake, "2а-15/2026", None).await;
+    assert_eq!(sorted_ids(&out), ["Garrison0001", "MilitaryApp1"]);
+    assert!(!out.ambiguous, "{:?}", out.notes);
+    assert!(out.acts.iter().all(|a| a.uid.as_deref() == Some(uid)));
+}
+
+/// Свое дело районного суда и его же пересмотр решения мирового судьи с тем же
+/// номером — разные дела, если УИД не говорит обратного.
+#[tokio::test]
+async fn own_case_and_a_magistrate_appeal_in_one_court() {
+    let fake = site(|s, court, _| {
+        if s != REG || court.is_none() {
+            return vec![];
+        }
+        vec![
+            site_card(REG, "TaraFirst001", TARA_TITLE, TARA, ""),
+            site_card(
+                REG,
+                "TaraAppeal01",
+                "Апелляционное определение № 11-5/2026 от 1 октября 2026 г.",
+                TARA,
+                "Дело № 11-5/2026 (№ 2-413/2026)",
+            ),
+        ]
+    });
+    fake.with_courts(REG, TARA, &[TARA]);
+    let out = find(&fake, REPEATED, Some(TARA)).await;
+    assert_eq!(sorted_ids(&out), ["TaraAppeal01", "TaraFirst001"]);
+    assert!(out.ambiguous, "{:?}", out.notes);
+}

@@ -49,8 +49,9 @@ pub(crate) const DEFAULT_LIMIT: u32 = 10;
 /// Предел карточек на раздел.
 pub(crate) const MAX_LIMIT: u32 = 50;
 
-/// Версия формата курсора.
-const CURSOR_VERSION: u32 = 1;
+/// Версия курсора. Растёт и тогда, когда меняется смысл позиций: курсоры 0.4.0
+/// теряли разделы с пустой страницей внутри выдачи и считали их исчерпанными.
+const CURSOR_VERSION: u32 = 2;
 
 /// Содержимое курсора: версия, отпечаток параметров, позиции разделов.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,7 +87,10 @@ fn decode_cursor(cursor: &str, fp: &str) -> Result<CursorData, ToolError> {
     let bytes = hex::decode(cursor.trim()).map_err(|_| bad())?;
     let data: CursorData = serde_json::from_slice(&bytes).map_err(|_| bad())?;
     if data.v != CURSOR_VERSION {
-        return Err(bad());
+        return Err(ToolError::invalid(
+            "cursor получен от другой версии сервера: продолжить по нему нельзя.",
+        )
+        .with_action("Повторите запрос без cursor."));
     }
     if data.fp != fp {
         return Err(ToolError::invalid(

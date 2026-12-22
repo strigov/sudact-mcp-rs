@@ -71,6 +71,11 @@ pub fn expand_court(term: &str) -> Option<String> {
     if let Some((_, full)) = ABBREVIATIONS.iter().find(|(k, _)| *k == key) {
         return Some((*full).to_string());
     }
+    // «ВС РФ», «ВС Республики Адыгея».
+    if words.starts_with("вс ") {
+        let rest: Vec<&str> = term.split_whitespace().skip(1).collect();
+        return Some(format!("Верховный Суд {}", rest.join(" ")));
+    }
     // «Тарский горсуд», «Ленинский райсуд»: сайт знает только полные слова.
     static SHORT: &[(&str, &str)] = &[
         ("горсуд", "городской суд"),
@@ -191,6 +196,13 @@ pub fn court_region(court: &str) -> Option<&str> {
     (!region.is_empty()).then_some(region)
 }
 
+/// Сокращения регионов в названиях судов: «Верховный Суд РТ», «ВС РД».
+/// Однозначны не все («РК» — Карелия, Коми, Калмыкия, Крым), поэтому не
+/// раскрываются.
+pub const REGION_ABBREVIATIONS: &[&str] = &[
+    "рт", "рд", "рб", "рк", "рм", "рх", "ра", "ри", "рс", "чр", "ур", "кбр", "кчр",
+];
+
 /// Название в скобках в конце, если это имя суда для фильтра: карточка пишет
 /// «Арбитражный суд города Москвы (АС города Москвы)», «… округа (ФАС СЗО)»,
 /// «Семнадцатый арбитражный апелляционный суд (17 ААС)».
@@ -298,7 +310,11 @@ fn spelled_out(name: &str) -> String {
         None => name.to_string(),
     };
     name.split_whitespace()
-        .map(|w| if w == "обл" { "области" } else { w })
+        .map(|w| match w {
+            "обл" => "области",
+            "рф" => "российской федерации",
+            w => w,
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -328,6 +344,9 @@ pub fn pick_by_words(court: &str, variants: &[String]) -> CourtPick {
     fit.truncate(MAX_COURT_VARIANTS);
     match fit.len() {
         0 => CourtPick::NotFound,
+        // Список обрезан сайтом: одноимённый суд того же региона мог остаться за
+        // пределом («Октябрьский районный суд Ростовской области» — не ростовский).
+        1 if variants.len() >= MAX_COURT_VARIANTS => CourtPick::NotFound,
         1 => CourtPick::Found(fit.remove(0)),
         _ => CourtPick::Ambiguous(fit),
     }
@@ -345,6 +364,24 @@ pub fn court_name_matches(act_court: &str, wanted: &str) -> Option<bool> {
     };
     let act = spelled_out(&norm(act_court));
     let act_words: Vec<&str> = act.split_whitespace().collect();
+    // Имя суда — слово перед его видом: «Новгородский районный суд». Регион в
+    // названии соседнего суда («Боровичский районный суд Новгородской области») —
+    // не имя.
+    let named = |words: &[&str], i: usize| {
+        words.get(i + 1).is_some_and(|next| {
+            [
+                "районн",
+                "межрайонн",
+                "городск",
+                "областн",
+                "краев",
+                "гарнизонн",
+                "окружн",
+            ]
+            .iter()
+            .any(|kind| next.starts_with(kind))
+        })
+    };
     // «АСГМ» — ни одного общего слова с «Арбитражный суд города Москвы».
     let wanted = norm(expand_court(wanted).as_deref().unwrap_or(wanted));
     if wanted == "ас мо" {
@@ -377,7 +414,8 @@ pub fn court_name_matches(act_court: &str, wanted: &str) -> Option<bool> {
     let mut checked = false;
     let mut city = false;
     let mut region_only = false;
-    for word in wanted.split_whitespace() {
+    let wanted_words: Vec<&str> = wanted.split_whitespace().collect();
+    for (i, word) in wanted_words.iter().copied().enumerate() {
         // «города», «г.» есть не в каждой записи: «АС Санкт-Петербурга …».
         // Само название города сверяется строже, иначе «Москвы» подойдёт к
         // «Московской области».
@@ -398,8 +436,18 @@ pub fn court_name_matches(act_court: &str, wanted: &str) -> Option<bool> {
             } else {
                 stem(word)
             };
-            let mut same = act_words.iter().filter(|a| a.starts_with(&stem)).peekable();
+            let own = named(&wanted_words, i);
+            let mut same = act_words
+                .iter()
+                .enumerate()
+                .filter(|(j, a)| a.starts_with(&stem) && (!own || named(&act_words, *j)))
+                .map(|(_, a)| a)
+                .peekable();
             if same.peek().is_none() {
+                // «ВС РТ»: сокращение региона с полным названием не сравнить.
+                if REGION_ABBREVIATIONS.contains(&word) {
+                    return None;
+                }
                 return Some(false);
             }
             // Город сверяется с городом, а не с названием области: «г. Кирова» —
@@ -846,5 +894,84 @@ mod tests {
         ] {
             assert_eq!(court_terms(own)[0], "АС Санкт-Петербурга", "{own}");
         }
+    }
+
+    /// Список из десяти вариантов обрезан сайтом: единственный подходящий в нём —
+    /// ещё не единственный.
+    #[test]
+    fn cut_list_does_not_prove_the_only_court() {
+        let mut variants = v(&["Октябрьский районный суд г. Ростова-на-Дону (Ростовская область)"]);
+        let wanted = "Октябрьский районный суд Ростовской области";
+        assert!(matches!(
+            pick_by_words(wanted, &variants),
+            CourtPick::Found(_)
+        ));
+        for i in 0..9 {
+            variants.push(format!(
+                "Октябрьский районный суд г. Город{i} (Омская область)"
+            ));
+        }
+        assert_eq!(pick_by_words(wanted, &variants), CourtPick::NotFound);
+    }
+
+    /// Имя суда не сверяется с названием региона.
+    #[test]
+    fn court_named_after_its_region() {
+        let wanted = "Новгородский районный суд (Новгородская область)";
+        for other in [
+            "Боровичский районный суд (Новгородская область)",
+            "Боровичский районный суд Новгородской области",
+        ] {
+            assert_eq!(court_name_matches(other, wanted), Some(false), "{other}");
+        }
+        for same in [
+            wanted,
+            "Новгородский районный суд Новгородской области",
+            "Новгородского районного суда Новгородской области",
+        ] {
+            assert_eq!(court_name_matches(same, wanted), Some(true), "{same}");
+        }
+        assert_eq!(
+            court_name_matches(
+                "Тарский городской суд (Омская область)",
+                "Омская область, Тарский городской суд"
+            ),
+            Some(true)
+        );
+    }
+
+    /// «ВС» — Верховный Суд; «РТ» с полным названием не сравнить.
+    #[test]
+    fn supreme_court_abbreviation() {
+        let adygea = "Верховный Суд Республики Адыгея (Республика Адыгея)";
+        for wanted in ["ВС Республики Адыгея", "ВС Адыгеи"] {
+            assert_eq!(court_name_matches(adygea, wanted), Some(true), "{wanted}");
+        }
+        for act in ["Верховный Суд РФ", "Верховный Суд Российской Федерации"]
+        {
+            for wanted in [
+                "ВС РФ",
+                "Верховный Суд РФ",
+                "Верховный Суд Российской Федерации",
+            ] {
+                assert_eq!(
+                    court_name_matches(act, wanted),
+                    Some(true),
+                    "{act}, {wanted}"
+                );
+            }
+        }
+        assert_eq!(
+            court_name_matches("Верховный Суд Республики Татарстан", "ВС РТ"),
+            None
+        );
+        assert_eq!(
+            court_name_matches("Омский областной суд", "ВС РТ"),
+            Some(false)
+        );
+        assert_eq!(
+            court_terms("ВС Республики Адыгея"),
+            v(&["Верховный Суд Республики Адыгея"])
+        );
     }
 }

@@ -700,14 +700,40 @@ fn different_cases(a: &CaseAct, b: &CaseAct, cn: &str) -> bool {
     if let (Some(x), Some(y)) = (&a.uid, &b.uid) {
         return x != y;
     }
+    // Своё дело районного суда и его же пересмотр решения мирового судьи с тем
+    // же номером: собственное решение суд не пересматривает.
+    let numbered = |x: &CaseAct| {
+        let titled = find_case_numbers(&x.card.sudact_title);
+        x.card
+            .case_number
+            .iter()
+            .chain(&titled)
+            .any(|n| same_case(n, cn))
+    };
+    if court(a).is_some()
+        && court(a) == court(b)
+        && (first(a) && numbered(a) && reviews(&b.card, cn)
+            || first(b) && numbered(b) && reviews(&a.card, cn))
+        && card_court(&a.card).is_some_and(is_first_instance)
+    {
+        return true;
+    }
     let (Some(x), Some(y)) = (card_court(&a.card), card_court(&b.card)) else {
         return false;
     };
     if first(a) && first(b) {
         return norm_name(x) != norm_name(y);
     }
-    // У судов с номером («Второй кассационный суд …») регион — место суда.
-    let wide = |c: &str| norm_name(c).contains("общей юрисдикции");
+    // У судов с номером («Второй кассационный суд …») и у военных судов выше
+    // гарнизонного регион — место суда.
+    let wide = |c: &str| {
+        let c = norm_name(c);
+        c.contains("общей юрисдикции")
+            || c.contains("военный")
+                && ["окружной", "апелляционный", "кассационный"]
+                    .iter()
+                    .any(|w| c.contains(w))
+    };
     !wide(x)
         && !wide(y)
         && matches!((court_region(x), court_region(y)), (Some(p), Some(q)) if norm_name(p) != norm_name(q))
@@ -1074,7 +1100,19 @@ async fn find(
     }
     let mut other_courts: Vec<Card> = Vec::new();
     if general && let Some(court) = court.as_deref() {
-        let here = |a: &CaseAct| court_check(a, court) == Some(true);
+        // Уверенного совпадения нет ни у кого: акт, суд которого с названным не
+        // сравнить, остаётся в ответе — «в названном суде не найдено» о нём
+        // сказать нельзя.
+        let sure = acts.iter().any(|a| court_check(a, court) == Some(true));
+        if !sure && acts.iter().any(|a| court_check(a, court).is_none()) {
+            notes.push(
+                "court: по названию не установить, тот ли это суд; сверьте суд в акте.".to_string(),
+            );
+        }
+        let here = |a: &CaseAct| match court_check(a, court) {
+            Some(same) => same,
+            None => !sure,
+        };
         let uids: Vec<String> = acts
             .iter()
             .filter(|a| here(a))
