@@ -1,0 +1,84 @@
+# Перезапуск задач, которым GitHub не выдал машину. Такая задача ждёт 15 минут
+# и отменяется, не выполнив ни одного шага, а весь прогон считается упавшим
+# (actions/runner-images#15291; чаще всего macOS arm64, она нужна release.yml).
+#
+# Если хоть одна задача упала по-настоящему, прогон не трогаем: ошибка в коде
+# не должна прятаться за перезапусками.
+#
+# Срабатывает только из ветки по умолчанию. Код репозитория не скачивает.
+name: rerun-no-runner
+
+on:
+  workflow_run:
+    workflows: [ci, release]
+    types: [completed]
+
+permissions:
+  actions: write # перезапуск прогона
+
+# Один наблюдатель на прогон. Все попытки ведёт он сам, в цикле: документация
+# не обещает нового события workflow_run после перезапуска с GITHUB_TOKEN.
+concurrency:
+  group: rerun-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: Перезапуск без машины
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Перезапуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          MAX_RERUNS: "8"
+          POLL_SECONDS: "60"
+        run: |
+          api="repos/$GH_REPO/actions"
+          reruns=0
+          # Сбой одного запроса не обрывает наблюдение: пауза и новый круг.
+          # Общий предел — timeout-minutes.
+          while :; do
+            state=$(gh api "$api/runs/$RUN_ID" --jq '"\(.status) \(.conclusion)"') \
+              || { sleep "$POLL_SECONDS"; continue; }
+            case "$state" in
+              "completed failure") ;;
+              completed*) echo "Прогон завершён: ${state#completed }."; exit 0 ;;
+              *) sleep "$POLL_SECONDS"; continue ;;
+            esac
+
+            # Упавшие задачи: «шагов<TAB>название»; 0 шагов — машину не выдали.
+            failed=$(gh api --paginate "$api/runs/$RUN_ID/jobs?filter=latest&per_page=100" --jq '
+              .jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
+              | "\(if (.runner_name // "") == "" then (.steps | length) else 1 end)\t\(.name)"') \
+              || { sleep "$POLL_SECONDS"; continue; }
+            printf 'Не прошли:\n%s\n' "$failed"
+            if [ -z "$failed" ] || printf '%s\n' "$failed" | grep -qv '^0'; then
+              echo "Есть настоящая ошибка, перезапуск не нужен."
+              exit 0
+            fi
+
+            # Перезапуск старого прогона отменил бы более новый: в ci.yml у них
+            # общая группа concurrency.
+            newest=$(gh api --method GET "$api/workflows/$WORKFLOW_ID/runs" \
+              -f branch="$HEAD_BRANCH" -F per_page=1 --jq '.workflow_runs[0].id') \
+              || { sleep "$POLL_SECONDS"; continue; }
+            if [ "$newest" != "$RUN_ID" ]; then
+              echo "В ветке есть более новый прогон: $newest."
+              exit 0
+            fi
+
+            if [ "$reruns" -ge "$MAX_RERUNS" ]; then
+              echo "::error::GitHub не выдал машину после $reruns перезапусков"
+              exit 1
+            fi
+            reruns=$((reruns + 1))
+            echo "Перезапуск $reruns из $MAX_RERUNS."
+            gh run rerun "$RUN_ID" --failed || echo "::warning::перезапуск не принят, повтор через $POLL_SECONDS с"
+            sleep "$POLL_SECONDS"
+          done

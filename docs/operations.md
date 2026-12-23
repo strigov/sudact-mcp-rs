@@ -12,6 +12,7 @@
 | [`deploy/caddy/Caddyfile`](../deploy/caddy/Caddyfile) | HTTPS, маршруты, ограничение секретного пути по адресам Anthropic, ссылки выгрузок `/x/` |
 | [`deploy/deploy.sh`](../deploy/deploy.sh) | Доставка бинарника на VPS, перезапуск, проверка, откат |
 | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | CI: форматирование, clippy, тесты, cargo-deny |
+| [`.github/workflows/rerun-no-runner.yml`](../.github/workflows/rerun-no-runner.yml) | Перезапуск задач CI и выпуска, которым GitHub не выдал машину |
 | [`.github/workflows/release.yml`](../.github/workflows/release.yml) | Выпуск по тегу: статический бинарник под musl и контрольная сумма |
 | [`deny.toml`](../deny.toml) | Разрешённые лицензии, запреты, источники, исключения по уязвимостям |
 
@@ -390,6 +391,8 @@ DEPLOY_HOST=vps.example.ru deploy/deploy.sh rollback
 ### 12.3. Сборка и выпуск
 
 - **CI** (`ci.yml`) на каждый пуш в `main`, на пул-реквест и раз в неделю по расписанию: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo deny check`. Версия Rust закреплена в файле (1.97.0) и поднимается отдельным коммитом. Новая уязвимость в зависимостях не блокирует пул-реквест, но роняет CI на `main` и по расписанию.
+- **macOS в CI — на Intel** (`macos-15-intel`). Машин macOS arm64 у GitHub не хватает: задача ждёт 15 минут и отменяется, не начавшись, а прогон считается упавшим ([actions/runner-images#15291](https://github.com/actions/runner-images/issues/15291)). Код под arm64 проверяет там же `clippy --target aarch64-apple-darwin`; собирается и запускается он в `release.yml`, на arm64.
+- **Перезапуск без машины** (`rerun-no-runner.yml`): если в прогоне `ci` или `release` не прошли только задачи, не выполнившие ни одного шага, он перезапускается сам, до 8 раз. Прогон с настоящей ошибкой не перезапускается, прогон при более новом в той же ветке — тоже.
 - **`deny.toml`**: разрешены MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, MPL-2.0, Zlib — ровно то, что встречается в дереве (проверено `cargo metadata` и `cargo deny` 0.22.2). Новая лицензия роняет CI: её читают и добавляют осознанно. OpenSSL и `native-tls` запрещены: статическая сборка держится на rustls. Исключения по уязвимостям — только с номером и причиной; сейчас одно — `RUSTSEC-2026-0543` (chrono не сопровождается; уязвимости нет, крейт приходит через `rmcp` и `schemars`).
 - **Выпуск** (`release.yml`): тег `vX.Y.Z`, совпадающий с версией в `Cargo.toml`, — `git tag v0.2.0 && git push origin v0.2.0`. Собирается статический бинарник, проверяется отсутствие загрузчика, считается SHA-256; выпуск получает файлы `sudact-mcp-rs-x86_64-unknown-linux-musl` и `….sha256`. Тег с дефисом (`v0.2.0-rc.1`) даёт предварительный выпуск.
 

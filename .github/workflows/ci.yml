@@ -87,12 +87,16 @@ jobs:
 
   # Пакет .mcpb и плагин несут бинарники под macOS и Windows: сборка не должна
   # впервые сломаться при выпуске.
+  #
+  # macOS здесь и в autostart — на Intel: машин macOS arm64 у GitHub не хватает,
+  # задача ждёт 15 минут и отменяется, не начавшись (actions/runner-images#15291).
+  # Код под arm64 проверяет clippy с --target; собирает и запускает его release.yml.
   portable:
     name: Сборка (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2025]
+        os: [macos-15-intel, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
@@ -111,6 +115,11 @@ jobs:
       # sudact-mcp-rs-bg) на Linux не компилируется вовсе.
       - name: cargo clippy
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: cargo clippy (macOS arm64)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo clippy --all-targets --locked --target aarch64-apple-darwin -- -D warnings
       - name: cargo build
         run: cargo build --locked
       - name: Проверка запуска
@@ -129,8 +138,8 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-          - os: macos-15
-            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
           - os: windows-2025
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
